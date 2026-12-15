@@ -1,0 +1,135 @@
+using System.IO;
+using System.IO.Pipes;
+using Luma.Core;
+using Luma.Core.Hardware;
+using Luma.Windows.Hardware;
+using Luma.Windows.Services;
+
+namespace Luma.DesktopTests;
+
+internal static class PanelChecks
+{
+    internal static async Task LocalPipe()
+    {
+        Guid id = Guid.NewGuid();
+        using var deadline = new CancellationTokenSource(6000);
+        var ct = deadline.Token;
+        using var server = PanelWire.Listen(id);
+        var accepting = PanelWire.Accept(server, Environment.ProcessId, ct);
+        using var client = await PanelWire.Connect(id, Environment.ProcessId, ct);
+        using var host = await accepting;
+        var settings = new Preferences { Screen = new() { Enabled = true } };
+        var state = Automation.Evaluate(settings, DateTime.Now, TimeSpan.Zero, false);
+        var health = new ScreenReport(true, true, "connected", MonitorSample.Example);
+        var packet = new PanelPacket(PanelOp.Welcome)
+        {
+            Position = new(5, 150, 120, 875, 590, false), Settings = settings, State = state,
+            Folder = Path.GetTempPath(), Screen = health, Color = new Rgb(252, 11, 127),
+            Devices = new(ConnectionState.Ready, "ready", [new("aura-test", "灯带", "", 12, DeviceClass.Strip)])
+        };
+        // The owner may still have a preview from a retiring window. The initial
+        // state must never introduce binary data before the view starts observing.
+        var prior = ScreenPreview.Publish(null, 320, new byte[TrccProtocol.PixelBytes]);
+        host.Send(packet with { Screen = health with { Preview = prior } });
+        var hello = await client.Receive(ct);
+        if (hello.Settings?.Validate().Current != settings.Current || hello.Position != packet.Position ||
+            hello.Color != packet.Color || hello.State != state || hello.Screen != health ||
+            hello.Devices?.Devices.Single().Category != DeviceClass.Strip)
+            throw new Exception("Invalid initial view state.");
+        var remote = new PanelClient(client, hello);
+        var view = new Session(remote, hello);
+        if (view.IsPreviewSession || !view.HasScreen || view.DataFolder != packet.Folder)
+            throw new Exception("View started with incorrect capabilities.");
+        view.TestHeaders(true);
+        if (await host.Receive(ct) is not { Op: PanelOp.HeaderTest, Number: 1, Settings: null })
+            throw new Exception("Header test must be a transient command.");
+        host.Send(new(PanelOp.Devices) { Devices = packet.Devices, HeaderTest = HeaderPhase.Colors });
+        view.Receive(await client.Receive(ct));
+        if (view.HeaderTest != HeaderPhase.Colors || !view.CanTestHeaders)
+            throw new Exception("Active ARGB identification state lost.");
+        view.TestHeaders(false);
+        if (await host.Receive(ct) is not { Op: PanelOp.HeaderTest, Number: 0 })
+            throw new Exception("Cannot cancel ARGB identification.");
+        view.Receive(new(PanelOp.Devices) { Devices = packet.Devices });
+        if (view.HeaderTest != HeaderPhase.None) throw new Exception("ARGB identification stuck.");
+        var board = new LightDevice("sdk-board", "Aura", "ASUS", 3, DeviceClass.Motherboard)
+        {
+            Headers = [new(1, 1, "header1", 3, 0, 240)]
+        };
+        var deviceState = new PanelPacket(PanelOp.Devices)
+        {
+            Devices = new(ConnectionState.Ready, "ready",
+                [board, new LightDevice("ram", "ENE DRAM", "", 8, DeviceClass.Memory) { MemoryAddress = 0x73 }])
+        };
+        host.Send(deviceState);
+        view.Receive(await client.Receive(ct));
+        if (view.CanTestHeaders || !view.CanConfigureHeaders || view.Report.Devices[1].MemoryAddress != 0x73)
+            throw new Exception("Header or DIMM details were lost between tray and panel.");
+        view.ConfigureHeaders(board.Id, [new(1, 1, 0, 0)]);
+        view.ConfigureHeaders(board.Id, [new(1, 1, 0, 241)]);
+        view.ConfigureHeaders(board.Id, [new(1, 1, 0, 120)]);
+        if (await host.Receive(ct) is not { Op: PanelOp.ConfigureHeaders, Text: "sdk-board",
+            Lengths: [{ Zone: 1, Number: 1, Before: 0, After: 120 }], Settings: null })
+            throw new Exception("Only changed, valid header lengths may be sent to the owner.");
+        host.Send(deviceState with { ChangingHeaders = true });
+        view.Receive(await client.Receive(ct));
+        if (view.CanConfigureHeaders || !view.ChangingHeaders) throw new Exception("Concurrent edits enabled.");
+        view.Receive(deviceState);
+        var brightness = view.Settings.Current with { Brightness = 63 };
+        view.Edit(brightness);
+        var request = await host.Receive(ct);
+        if (request is not { Op: PanelOp.Edit, Number: 1, Settings.Current.Brightness: 63 })
+            throw new Exception("Missing user edit.");
+        view.Receive(packet with { Op = PanelOp.State, Number = 0 });
+        if (view.Settings.Current.Brightness != 63) throw new Exception("Late state reverted a pending edit.");
+        byte[] frame = new byte[TrccProtocol.PixelBytes];
+        var copied = new byte[frame.Length];
+        foreach (int width in new[] { 320, 320, 240, 320 })
+        {
+            Random.Shared.NextBytes(frame);
+            var image = ScreenPreview.Publish(null, width, frame);
+            host.Send(new(PanelOp.Screen) { Paused = true, Screen = health with { Preview = image, Position = 365 } });
+            var screen = await client.Receive(ct);
+            view.Receive(screen);
+            if (!view.ClipPaused || view.Screen.Preview?.PixelWidth != width || view.Screen.Position != 365)
+                throw new Exception("Frame metadata lost");
+            view.Screen.Preview.CopyTo(copied);
+            if (!frame.AsSpan().SequenceEqual(copied)) throw new Exception("Frame payload changed.");
+        }
+        view.RestartClip();
+        if ((await host.Receive(ct)).Op != PanelOp.RestartClip)
+            throw new Exception("Replaying the same clip must clear pause in the owner.");
+        var action = remote.StartAsync();
+        if (!remote.Busy || (await host.Receive(ct)).Op != PanelOp.StartEngine)
+            throw new Exception("Background engine command not delivered.");
+        view.Receive(new(PanelOp.EngineDone) { Engine = new(false, false, true, "ready") });
+        await action.WaitAsync(ct);
+        if (!remote.Running || remote.Busy) throw new Exception("Engine status lost.");
+        await view.DisposeAsync();
+        if ((await host.Receive(ct)).Op != PanelOp.Save) throw new Exception("Expected a final save.");
+    }
+
+    internal static async Task Guard()
+    {
+        using var deadline = new CancellationTokenSource(5000);
+        var id = Guid.NewGuid();
+        using var listener = PanelWire.Listen(id);
+        var accept = PanelWire.Accept(listener, -1, deadline.Token);
+        using var impostor = new NamedPipeClientStream(".", PanelWire.Name(id), PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await impostor.ConnectAsync(deadline.Token);
+        try { using var wrong = await accept; throw new Exception("Unexpected client was accepted."); }
+        catch (IOException) { }
+
+        var second = Guid.NewGuid();
+        using var server = PanelWire.Listen(second);
+        var connect = PanelWire.Accept(server, Environment.ProcessId, deadline.Token);
+        using var peer = new NamedPipeClientStream(".", PanelWire.Name(second), PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await peer.ConnectAsync(deadline.Token);
+        using var channel = await connect;
+        await peer.WriteAsync(new byte[] { 42, 0, 0, 0, 5, 0, 0, 0 }, deadline.Token);
+        try { _ = await channel.Receive(deadline.Token); throw new Exception("Invalid frame width accepted."); }
+        catch (InvalidDataException) { }
+    }
+}

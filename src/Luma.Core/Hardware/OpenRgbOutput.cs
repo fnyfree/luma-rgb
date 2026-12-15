@@ -1,0 +1,438 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading.Channels;
+
+namespace Luma.Core.Hardware;
+
+/// <summary>IPv4 loopback only. SDK 6 uses stable wire IDs and per-request results. Older peers use indices.</summary>
+public sealed partial class OpenRgbOutput : IHeaderOutput
+{
+    private readonly TcpClient _socket = new() { NoDelay = true };
+    private readonly List<Endpoint> _endpoints = [];
+    private readonly List<SkippedLight> _skipped = [];
+    // Reuse a single send buffer for the header and typical color payload. With
+    // TCP_NODELAY, splitting every frame causes two socket submissions per device.
+    private readonly byte[] _outgoing = new byte[4096];
+    private readonly byte[] _incoming = new byte[16];
+    private readonly byte[] _ack = new byte[8];
+    private byte[]? _readAhead;
+    private ReadOnlyMemory<byte> _pending;
+    private readonly Dictionary<int, int> _counts = [];
+    private byte[]? _notification;
+    private readonly record struct Reply(int Id, int Code, int Status);
+    private Channel<Reply>? _replies;
+    private int _expecting;
+    private volatile bool _disconnected;
+    private NetworkStream _stream = null!;
+    private long _nextModeWrite;
+
+    private sealed record Endpoint(int Index, LightDevice Info, SdkWrite[] Writes)
+    {
+        internal Rgb? Last;
+        internal HeaderPhase Phase;
+        internal bool Failed;
+        internal uint Mask;
+        internal string[]? LastExclusions;
+
+        internal uint Disabled(string[] excluded)
+        {
+            if (Info.Sections.Length == 0 || excluded.Length == 0) return 0;
+            if (ReferenceEquals(LastExclusions, excluded)) return Mask;
+            uint disabled = 0;
+            for (int i = 0; i < Info.Sections.Length; i++)
+                if (excluded.Contains(Info.Sections[i].Id)) disabled |= 1u << i;
+            return disabled;
+        }
+    }
+
+    private OpenRgbOutput() { }
+    public int Version { get; private set; }
+    public IReadOnlyList<LightDevice> Devices { get; private set; } = [];
+    public IReadOnlyList<SkippedLight> Skipped { get; private set; } = [];
+    public string Description => $"OpenRGB v{Version}  ·  {Devices.Count} 台设备";
+    public bool OnlyMemory { get; private set; }
+    // True only for a complete, current SDK 6 inventory. Include skipped and hidden
+    // controllers in the check: they may still own a physical transport.
+    public bool ExcludesMotherboards { get; private set; }
+    public bool IsAvailable
+    {
+        get
+        {
+            try
+            {
+                if (_disconnected || _socket.Client is not { Connected: true } socket) return false;
+                // SDK 6 broadcasts frame notifications even with client flags set to zero.
+                // Only the receive loop may consume those notifications and acknowledgements.
+                return Version >= 6 || !socket.Poll(0, SelectMode.SelectRead);
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException) { return false; }
+        }
+    }
+
+    public static async Task<OpenRgbOutput> ConnectAsync(int port, CancellationToken cancellation, bool allowEmpty = false)
+    {
+        var client = new OpenRgbOutput();
+        try
+        {
+            await client._socket.ConnectAsync(IPAddress.Loopback, port, cancellation).ConfigureAwait(false);
+            client._stream = client._socket.GetStream();
+            await client.DiscoverAsync(cancellation).ConfigureAwait(false);
+            if (!allowEmpty && client.Devices.Count + client.Skipped.Count == 0)
+                throw new IOException("引擎已连接，尚未发现设备。请检查硬件权限或驱动。");
+            if (client.Version >= 6) client.StartReader();
+            return client;
+        }
+        catch (SocketException ex)
+        {
+            client.Dispose();
+            throw new IOException($"OpenRGB 暂未连接，请检查扩展引擎或本机端口 {port}。", ex);
+        }
+        catch { client.Dispose(); throw; }
+    }
+
+    private async Task DiscoverAsync(CancellationToken ct)
+    {
+        await SendAsync(0, 40, BitConverter.GetBytes(6), ct).ConfigureAwait(false);
+        Version = Math.Min(6, Number(await ReceiveAsync(0, 40, ct).ConfigureAwait(false)));
+        if (Version < 1) throw new InvalidDataException("需要 OpenRGB SDK 协议版本 1 或更高。");
+        if (Version >= 6)
+        {
+            // Keep legacy reads exact: IsAvailable uses socket.Poll to detect unsolicited
+            // changes on those versions. SDK 6 has a single dedicated notification reader.
+            _readAhead = new byte[4096];
+            await ReceiveAsync(0, 51, ct).ConfigureAwait(false); // server name
+            await AckAsync(0, 40, ct).ConfigureAwait(false);
+            // No subscriptions, remote config, profile management or local-client privileges.
+            await SendAsync(0, 52, new byte[4], ct).ConfigureAwait(false);
+            _ = Number(await ReceiveAsync(0, 53, ct).ConfigureAwait(false));
+            await AckAsync(0, 52, ct).ConfigureAwait(false);
+        }
+        await SendAsync(0, 50, "Luma RGB\0"u8.ToArray(), ct).ConfigureAwait(false);
+        await AckAsync(0, 50, ct).ConfigureAwait(false);
+        await SendAsync(0, 0, [], ct).ConfigureAwait(false);
+        var ids = await ReceiveAsync(0, 0, ct).ConfigureAwait(false);
+        await AckAsync(0, 0, ct).ConfigureAwait(false);
+        int count = ids.Length >= 4 ? BinaryPrimitives.ReadInt32LittleEndian(ids) : -1;
+        if (count is < 0 or > 128 || ids.Length != (Version >= 6 ? 4 + 4 * count : 4))
+            throw new InvalidDataException("OpenRGB 设备列表无效。");
+        OnlyMemory = count > 0;
+        ExcludesMotherboards = Version == 6 && count > 0;
+        var seen = new HashSet<int>();
+        var keyCounts = new Dictionary<string, int>();
+        var request = Version >= 6 ? Array.Empty<byte>() : BitConverter.GetBytes(Version);
+        int remaining = 16 * 1024 * 1024;
+        int sectionBudget = 512;
+        for (int i = 0; i < count; i++)
+        {
+            int id = Version >= 6 ? BinaryPrimitives.ReadInt32LittleEndian(ids.AsSpan(4 + 4 * i)) : i;
+            if (!seen.Add(id)) throw new InvalidDataException("OpenRGB 返回重复设备编号。");
+            await SendAsync(id, 1, request, ct).ConfigureAwait(false);
+            var body = await ReceiveAsync(id, 1, ct).ConfigureAwait(false);
+            await AckAsync(id, 1, ct).ConfigureAwait(false);
+            if ((remaining -= body.Length) < 0) throw new InvalidDataException("设备列表过大。");
+            OpenRgbController controller;
+            try { controller = OpenRgbController.Parse(body, Version); }
+            catch (Exception e) when (e is EndOfStreamException or InvalidDataException)
+            {
+                // Packet boundaries and ACK have already been verified. This descriptor alone is unusable.
+                OnlyMemory = false;
+                ExcludesMotherboards = false;
+                _skipped.Add(new(new($"invalid-{i}", $"OpenRGB 设备 {i + 1}", "", 0), "设备描述格式不兼容。"));
+                continue;
+            }
+            var device = controller.Device;
+            _counts[id] = device.LedCount;
+            OnlyMemory &= device.Category == DeviceClass.Memory;
+            ExcludesMotherboards &= device.Category is not (DeviceClass.Motherboard or DeviceClass.Other);
+            int copies = keyCounts.GetValueOrDefault(device.Id) + 1;
+            keyCounts[device.Id] = copies;
+            if (device.Sections.Length > sectionBudget) device = device with { Sections = [], Headers = [] };
+            sectionBudget -= device.Sections.Length;
+            if (copies > 1) device = device with
+            {
+                Id = $"{device.Id}-{copies}",
+                Sections = device.Sections.Select(s => s with { Id = $"{s.Id}-{copies}" }).ToArray(),
+                Headers = []
+            };
+            if (controller.Reason != null) _skipped.Add(new(device, controller.Reason));
+            else _endpoints.Add(new(id, device, controller.Writes));
+        }
+        // An identity collision cannot be resolved safely on a later, fresh SDK connection.
+        for (int i = 0; i < _endpoints.Count; i++)
+        {
+            var endpoint = _endpoints[i];
+            if (endpoint.Info.Headers.Length != 0 && keyCounts[endpoint.Info.Id] > 1)
+                _endpoints[i] = endpoint with { Info = endpoint.Info with { Headers = [] } };
+        }
+        Snapshot();
+    }
+
+    private void Snapshot()
+    {
+        Devices = _endpoints.Where(e => !e.Failed).Select(e => e.Info).ToArray();
+        Skipped = _skipped.ToArray();
+    }
+
+    public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation) =>
+        ApplyFrameAsync(color, excluded, HeaderPhase.None, null, cancellation);
+
+    public ValueTask ApplyAsync(Rgb color, string[] excluded, HeaderPhase phase, CancellationToken cancellation) =>
+        ApplyFrameAsync(color, excluded, phase, null, cancellation);
+
+    /// <summary>Address one known controller without sending a mode, color or blackout to its peers.</summary>
+    public ValueTask ApplyDeviceAsync(string deviceId, Rgb color, CancellationToken cancellation)
+    {
+        if (!Devices.Any(d => d.Id == deviceId)) throw new IOException("请选择当前已连接的设备。");
+        return ApplyFrameAsync(color, [], HeaderPhase.None, deviceId, cancellation);
+    }
+
+    private async ValueTask ApplyFrameAsync(Rgb color, string[] excluded, HeaderPhase phase, string? deviceId,
+        CancellationToken cancellation)
+    {
+        if (!IsAvailable) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
+        bool changed = false, wroteMode = false;
+        foreach (var endpoint in _endpoints)
+        {
+            if (endpoint.Failed || deviceId != null && endpoint.Info.Id != deviceId) continue;
+            var disabled = excluded.Contains(endpoint.Info.Id);
+            var current = disabled ? Rgb.Black : color;
+            var test = disabled || endpoint.Info.Headers.Length == 0 ? HeaderPhase.None : phase;
+            var mask = endpoint.Disabled(excluded);
+            if (endpoint.Last == current && endpoint.Mask == mask && endpoint.Phase == test)
+            {
+                endpoint.LastExclusions = excluded;
+                continue;
+            }
+            if (endpoint.Info.UniformColor)
+            {
+                // Hardware effects use a slower control path. Backpressure coalesces intermediate
+                // animation frames while preserving the final intent. Blackout never waits here.
+                long wait = _nextModeWrite - Environment.TickCount64;
+                if (!wroteMode && current != Rgb.Black && wait > 0)
+                    await Task.Delay((int)Math.Min(100, wait), cancellation).ConfigureAwait(false);
+                wroteMode = true;
+            }
+            try
+            {
+                foreach (var write in endpoint.Writes)
+                {
+                    if (write.Once && endpoint.Last.HasValue) continue;
+                    write.Paint(current, endpoint.Info.Sections, mask);
+                    if (test != HeaderPhase.None && write.Code == 1050)
+                        PaintHeaders(write, endpoint.Info.Headers, test, excluded);
+                    if (_disconnected) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
+                    if (_replies != null && Interlocked.Exchange(ref _expecting, 1) != 0)
+                        throw new InvalidOperationException("OpenRGB 输出必须依次发送。");
+                    await SendAsync(endpoint.Index, write.Code, write.Body, cancellation).ConfigureAwait(false);
+                    await AckAsync(endpoint.Index, write.Code, cancellation).ConfigureAwait(false);
+                }
+                endpoint.Last = current;
+                endpoint.Phase = test;
+                endpoint.LastExclusions = excluded;
+                endpoint.Mask = mask;
+            }
+            catch (RejectedCommand e)
+            {
+                endpoint.Failed = true;
+                changed = true;
+                _skipped.Add(new(endpoint.Info, e.Message));
+                if (deviceId != null) { Snapshot(); throw; }
+            }
+        }
+        if (wroteMode) _nextModeWrite = Environment.TickCount64 + 100;
+        if (changed) Snapshot();
+        if (Devices.Count == 0) throw new IOException("没有设备接受本次调色，请检查设备报告。");
+    }
+
+    private static void PaintHeaders(SdkWrite frame, SdkHeader[] headers, HeaderPhase phase, string[] excluded)
+    {
+        foreach (var header in headers)
+        {
+            if (header.Count == 0 || excluded.Contains(header.Section)) continue;
+            var rgb = AuraProtocol.HeaderColor((byte)(header.Number - 1), phase, default);
+            var pixels = frame.Body.AsSpan(frame.ColorStart + header.First * 4, header.Count * 4);
+            for (int i = 0; i < pixels.Length; i += 4)
+            {
+                pixels[i] = rgb.R;
+                pixels[i + 1] = rgb.G;
+                pixels[i + 2] = rgb.B;
+            }
+        }
+    }
+
+    private sealed class RejectedCommand(int status) : IOException($"OpenRGB 拒绝了调色请求（代码 {status}）。");
+
+    private async ValueTask AckAsync(int index, int code, CancellationToken ct)
+    {
+        if (Version < 6) return;
+        Reply reply;
+        if (_replies == null)
+        {
+            if (await HeaderAsync(index, 10, ct).ConfigureAwait(false) != 8)
+                throw new InvalidDataException("OpenRGB 应答长度无效。");
+            reply = await ReadReplyAsync(index, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            try { reply = await _replies.Reader.ReadAsync(ct).ConfigureAwait(false); }
+            catch (ChannelClosedException e)
+            {
+                throw new IOException(e.InnerException?.Message ?? "OpenRGB 已断开连接。", e.InnerException);
+            }
+        }
+        if (reply.Id != index || reply.Code != code)
+            throw new InvalidDataException("OpenRGB 应答与命令不符。");
+        if (reply.Status == 4) throw new IOException("设备编号已更改，正在重新连接。");
+        if (reply.Status != 0) throw new RejectedCommand(reply.Status);
+    }
+
+    private async ValueTask<Reply> ReadReplyAsync(int id, CancellationToken ct)
+    {
+        await ReadExactAsync(_ack, ct).ConfigureAwait(false);
+        return new(id, BinaryPrimitives.ReadInt32LittleEndian(_ack), BinaryPrimitives.ReadInt32LittleEndian(_ack.AsSpan(4)));
+    }
+
+    private void StartReader()
+    {
+        _replies = Channel.CreateBounded<Reply>(new BoundedChannelOptions(1)
+            { SingleWriter = true, SingleReader = true });
+        _ = ReadUpdatesAsync(_replies.Writer);
+    }
+
+    private async Task ReadUpdatesAsync(ChannelWriter<Reply> writer)
+    {
+        try
+        {
+            while (true)
+            {
+                var (id, code, size) = await NextHeaderAsync(default).ConfigureAwait(false);
+                if (code != 10 || size != 8 || Interlocked.Exchange(ref _expecting, 0) == 0)
+                    throw new InvalidDataException("OpenRGB 设备列表或应答已改变，正在重新连接。");
+                var reply = await ReadReplyAsync(id, default).ConfigureAwait(false);
+                if (!writer.TryWrite(reply)) throw new InvalidDataException("OpenRGB 返回重复应答。");
+            }
+        }
+        catch (Exception e)
+        {
+            _disconnected = true;
+            writer.TryComplete(e);
+            _socket.Dispose();
+        }
+    }
+
+    private ValueTask SendAsync(int index, int code, byte[] body, CancellationToken ct)
+    {
+        "ORGB"u8.CopyTo(_outgoing);
+        BinaryPrimitives.WriteInt32LittleEndian(_outgoing.AsSpan(4), index);
+        BinaryPrimitives.WriteInt32LittleEndian(_outgoing.AsSpan(8), code);
+        BinaryPrimitives.WriteInt32LittleEndian(_outgoing.AsSpan(12), body.Length);
+        if (body.Length > _outgoing.Length - 16) return SendLargeAsync(body, ct);
+        body.AsSpan().CopyTo(_outgoing.AsSpan(16));
+        return _stream.WriteAsync(_outgoing.AsMemory(0, 16 + body.Length), ct);
+    }
+
+    private async ValueTask SendLargeAsync(byte[] body, CancellationToken ct)
+    {
+        await _stream.WriteAsync(_outgoing.AsMemory(0, 16), ct).ConfigureAwait(false);
+        await _stream.WriteAsync(body, ct).ConfigureAwait(false);
+    }
+
+    // Discovery hands this same byte stream to ReadUpdatesAsync, including any partial
+    // notification following the last descriptor ACK. Never wait for a full buffer.
+    private async ValueTask ReadExactAsync(Memory<byte> target, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!_pending.IsEmpty)
+        {
+            int take = Math.Min(_pending.Length, target.Length);
+            _pending[..take].CopyTo(target);
+            _pending = _pending[take..];
+            target = target[take..];
+        }
+        if (target.IsEmpty) return;
+        if (_readAhead is not { } buffer || target.Length >= buffer.Length)
+        {
+            await _stream.ReadExactlyAsync(target, ct).ConfigureAwait(false);
+            return;
+        }
+        int count = await _stream.ReadAtLeastAsync(buffer, target.Length, throwOnEndOfStream: true,
+            cancellationToken: ct).ConfigureAwait(false);
+        buffer.AsMemory(0, target.Length).CopyTo(target);
+        _pending = buffer.AsMemory(target.Length, count - target.Length);
+    }
+
+    private async ValueTask<int> HeaderAsync(int index, int code, CancellationToken ct)
+    {
+        var (actualId, actualCode, size) = await NextHeaderAsync(ct).ConfigureAwait(false);
+        if (actualId != index || actualCode != code)
+            throw new InvalidDataException("OpenRGB 设备或应答已变动，请重新连接。");
+        return size;
+    }
+
+    private async ValueTask<(int Id, int Code, int Size)> NextHeaderAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            await ReadExactAsync(_incoming, ct).ConfigureAwait(false);
+            int id = BinaryPrimitives.ReadInt32LittleEndian(_incoming.AsSpan(4));
+            int code = BinaryPrimitives.ReadInt32LittleEndian(_incoming.AsSpan(8));
+            int size = BinaryPrimitives.ReadInt32LittleEndian(_incoming.AsSpan(12));
+            if (!_incoming.AsSpan(0, 4).SequenceEqual("ORGB"u8) || size is < 0 or > 4_194_304)
+                throw new InvalidDataException("OpenRGB 数据包无效。");
+            // The SDK listener can open before the initial USB scan finishes. Drop
+            // that partial inventory, but leave the engine running for a fresh scan.
+            if (id == 0 && (code is 100 or 101 or 103 && size == 0 ||
+                code == 102 && size is >= 11 and <= 65545))
+                throw new DeviceBusyException("OpenRGB 正在更新设备列表，稍后将自动重新连接。");
+            if (Version < 6 || code != 1150) return (id, code, size);
+
+            // 1150 SignalUpdate may arrive before an ACK, after one, or while the
+            // scene is static. A zone resize, hidden controller or other layout
+            // change MUST still force re-discovery before the next write.
+            if (size < 10) throw new InvalidDataException("OpenRGB 状态通知过短。");
+            _notification ??= new byte[4096];
+            await ReadExactAsync(_notification.AsMemory(0, 10), ct).ConfigureAwait(false);
+            int reason = BinaryPrimitives.ReadInt32LittleEndian(_notification.AsSpan(4));
+            int colors = BinaryPrimitives.ReadUInt16LittleEndian(_notification.AsSpan(8));
+            bool resizing = reason == 3 && _resizeTarget?.Index == id && size >= 16;
+            if (BinaryPrimitives.ReadInt32LittleEndian(_notification) != size || (!resizing && reason is not (0 or 1)) ||
+                (reason == 0 && (size != 10 + colors * 4 || _counts.TryGetValue(id, out var old) && old != colors)) ||
+                (reason == 1 && size < 16))
+                throw new InvalidDataException($"OpenRGB 灯区已改变（{reason}），正在重新连接。");
+            int left = size - 10;
+            while (left > 0)
+            {
+                int chunk = Math.Min(left, _notification.Length);
+                await ReadExactAsync(_notification.AsMemory(0, chunk), ct).ConfigureAwait(false);
+                left -= chunk;
+            }
+        }
+    }
+
+    private async ValueTask<byte[]> ReceiveAsync(int index, int code, CancellationToken ct)
+    {
+        int size = await HeaderAsync(index, code, ct).ConfigureAwait(false);
+        var data = new byte[size];
+        await ReadExactAsync(data, ct).ConfigureAwait(false);
+        return data;
+    }
+
+    private static int Number(ReadOnlySpan<byte> bytes) =>
+        bytes.Length == 4 ? BinaryPrimitives.ReadInt32LittleEndian(bytes) : throw new InvalidDataException("整数长度错误。");
+
+    public static LightDevice ParseController(byte[] bytes) => ParseController(bytes, out _);
+
+    public static LightDevice ParseController(byte[] bytes, out string? reason, int version = 1)
+    {
+        var parsed = OpenRgbController.Parse(bytes, version);
+        reason = parsed.Reason;
+        return parsed.Device;
+    }
+
+    public void Dispose()
+    {
+        _disconnected = true;
+        _socket.Dispose();
+    }
+}

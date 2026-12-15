@@ -1,0 +1,30 @@
+{
+  "format": "luma-rgb",
+  "version": 1,
+  "scenes": [
+    {
+      "name": "日光工作台",
+      "color": "#FFE3BC",
+      "secondary": "#FFC878",
+      "effect": "solid",
+      "brightness": 64,
+      "speed": 40
+    },
+    {
+      "name": "静谧深海",
+      "color": "#2686FF",
+      "secondary": "#3FF7C0",
+      "effect": "fade",
+      "brightness": 48,
+      "speed": 23
+    },
+    {
+      "name": "月光呼吸",
+      "color": "#909AFF",
+      "secondary": "#E6AEFF",
+      "effect": "breathe",
+      "brightness": 18,
+      "speed": 16
+    }
+  ]
+}

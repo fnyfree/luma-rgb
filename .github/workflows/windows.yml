@@ -1,0 +1,37 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build, test, render and verify archives
+        shell: pwsh
+        run: ./scripts/build.ps1 -Package -Render
+      - name: Validate Store package without signing or installing
+        shell: pwsh
+        run: ./scripts/store.ps1 -Check
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Luma-Windows
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/EXECUTABLES.sha256
+            artifacts/screens/*.png
+          if-no-files-found: error
+          retention-days: 7

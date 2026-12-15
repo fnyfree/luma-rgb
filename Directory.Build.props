@@ -1,0 +1,26 @@
+<Project>
+  <PropertyGroup>
+    <Version>1.2.4</Version>
+    <Authors>Luma RGB contributors</Authors>
+    <Product>Luma RGB</Product>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <UseSharedCompilation>false</UseSharedCompilation>
+    <BuildInParallel>false</BuildInParallel>
+    <RestoreDisableParallel>true</RestoreDisableParallel>
+    <DebugType>embedded</DebugType>
+    <IncludeWindowsSDKRefFrameworkReferences Condition="'$(LumaCompact)' == 'true'">false</IncludeWindowsSDKRefFrameworkReferences>
+    <DefineConstants Condition="'$(LumaCompact)' == 'true'">$(DefineConstants);LUMA_COMPACT</DefineConstants>
+  </PropertyGroup>
+  <!-- A source archive might be unpacked inside another Git checkout. Its status and remote
+       must not change our release binaries or embed unrelated local paths. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
+    <EmbedUntrackedSources>false</EmbedUntrackedSources>
+    <EnableSourceLink>false</EnableSourceLink>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,128 @@
+{
+  "Engine": {
+    "Name": "OpenRGB_1.1_Windows_64_8e16de2.msi",
+    "Version": "1.1",
+    "Size": 23345664,
+    "Hash": "A4CE48A5E1532750AD4F5248424D42F7F2C710775CEE88DB070CCDB63C549CAA",
+    "Url": "https://codeberg.org/OpenRGB/OpenRGB/releases/download/release_1.1/OpenRGB_1.1_Windows_64_8e16de2.msi"
+  },
+  "Driver": {
+    "Name": "PawnIO_setup.exe",
+    "Version": "2.2.0",
+    "Size": 3410960,
+    "Hash": "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032",
+    "Url": "https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe"
+  },
+  "Files": {
+    "OpenRGB00": {
+      "Path": "OpenRGB.exe",
+      "Size": 10542080,
+      "Hash": "E26AE71162795A8ABCFB90C05C1572A00BA06CA63B886ACA57392A0138963B1E"
+    },
+    "OpenRGB1": {
+      "Path": "LedsValve.bin",
+      "Size": 43796,
+      "Hash": "1C1809281AE6F3E3C5B362F1536C0E6706013E6E33BFBA66CAD74636E61436D6"
+    },
+    "OpenRGB2": {
+      "Path": "LpcIO.bin",
+      "Size": 18076,
+      "Hash": "B3896A1CAB0D808FCA31FE2EBCAE045D59DAC690DA87B17C858BB8DA357EB45E"
+    },
+    "OpenRGB3": {
+      "Path": "PawnIOLib.dll",
+      "Size": 4096,
+      "Hash": "C6E7C2F54643EF9CB51B9A3EC7B0EFC9E204803C206F33014E39F281546EA9B4"
+    },
+    "OpenRGB4": {
+      "Path": "Qt6Core.dll",
+      "Size": 6070272,
+      "Hash": "8632F4A9F57355680F1B0DE5013EB4657B1038B0CEDC7C0534DB827F73162014"
+    },
+    "OpenRGB5": {
+      "Path": "Qt6Core5Compat.dll",
+      "Size": 859648,
+      "Hash": "0D949A077144CFE2FECD4A030A3A6FBF0D651501E1B39BBDAAA11F56C74C25A2"
+    },
+    "OpenRGB6": {
+      "Path": "Qt6Gui.dll",
+      "Size": 8933376,
+      "Hash": "1C6AB7A785ADE7A8964F67CCE21E6099B1209301498726019189EA0023E6F24C"
+    },
+    "OpenRGB7": {
+      "Path": "Qt6OpenGL.dll",
+      "Size": 1964544,
+      "Hash": "BFB1BE764C0E9D75682319B14D8BA0493D89A52D1680E1CC914525EA1AD944FB"
+    },
+    "OpenRGB8": {
+      "Path": "Qt6Widgets.dll",
+      "Size": 6447616,
+      "Hash": "BAF97DFDB7FE72A14E1675F37B21CC8634C7EC26CC9082F4883AA7492292A1DB"
+    },
+    "OpenRGB9": {
+      "Path": "SmbusI801.bin",
+      "Size": 55540,
+      "Hash": "A0F7D066E7EFDA28C0E754C1F52DBD8DC280D388BA8575B514A80CB67490530C"
+    },
+    "OpenRGB10": {
+      "Path": "SmbusIntelSkylakeIMC.bin",
+      "Size": 19828,
+      "Hash": "2E2D6C1E541FDFE598AA8DF4D334E11C491C8A84F23E8256DD18119DD420DBD2"
+    },
+    "OpenRGB11": {
+      "Path": "SmbusNCT6793.bin",
+      "Size": 21244,
+      "Hash": "DB068C6A87C0066EBFB7F691D88422FEE8AF350898E7A7F0DB100FD6632BAB17"
+    },
+    "OpenRGB12": {
+      "Path": "SmbusPIIX4.bin",
+      "Size": 42404,
+      "Hash": "91F9B4B1C39E3D399CE48477A89D8F6BD3E58A2241064A4DAEC3A1513DFF56E5"
+    },
+    "OpenRGB13": {
+      "Path": "dxcompiler.dll",
+      "Size": 12602944,
+      "Hash": "6EC587D1952778A41A5A90647B39D0C86958E7DABF87FA1CF2B14408BFE1E8DE"
+    },
+    "OpenRGB14": {
+      "Path": "dxil.dll",
+      "Size": 1225280,
+      "Hash": "A0CFAF3E930894E9B5D48EFCACAED6ACE5C645BAD3C4E99B4A23C9831A078120"
+    },
+    "OpenRGB15": {
+      "Path": "hidapi-hotplug.dll",
+      "Size": 45056,
+      "Hash": "263A662B014A7082871BB3E46F4D3C4790D7ED253768DCD585264FD598892DFB"
+    },
+    "OpenRGB16": {
+      "Path": "imageformats/qgif.dll",
+      "Size": 35840,
+      "Hash": "9CB2A7645576E72DB54F957E9431B6145DAF55BB83F4879CC01F864D4AF96621"
+    },
+    "OpenRGB17": {
+      "Path": "imageformats/qico.dll",
+      "Size": 33792,
+      "Hash": "41038802DAF3A01D4701F88E2C7730C41A9E7E63FA8C985E2EF4A9A9370B2D6E"
+    },
+    "OpenRGB18": {
+      "Path": "imageformats/qjpeg.dll",
+      "Size": 564736,
+      "Hash": "C6D100F40B051A1750CDA26C46B66694B8854EAE01DE45A0D4510B779B5EA88D"
+    },
+    "OpenRGB19": {
+      "Path": "libusb-1.0.dll",
+      "Size": 157696,
+      "Hash": "A8C91F0FF68FB7802A9F4416728F0EEB4D99AF4CEAA4EF7DFE9374E76E375018"
+    },
+    "OpenRGB20": {
+      "Path": "platforms/qwindows.dll",
+      "Size": 892928,
+      "Hash": "D858A41E1617052F113442EA755696BC6DBE8030E64266E3FF3DC27FDDEA6BEF"
+    },
+    "OpenRGB21": {
+      "Path": "styles/qmodernwindowsstyle.dll",
+      "Size": 209920,
+      "Hash": "518118BBE1EBA484B431A5EFF1A212A1FFE8B92305DB18A3476A6A6217A78C9F"
+    }
+  }
+}

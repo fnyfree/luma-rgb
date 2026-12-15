@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Luma.Core/Luma.Core.csproj" />
+    <Project Path="src/Luma.Windows/Luma.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Luma.Tests/Luma.Tests.csproj" />
+    <Project Path="tests/Luma.DesktopTests/Luma.DesktopTests.csproj" />
+  </Folder>
+</Solution>

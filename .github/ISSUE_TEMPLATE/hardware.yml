@@ -1,0 +1,45 @@
+name: 设备兼容与实测反馈
+description: 报告无法连接、颜色异常、退出后未恢复，或补充已经验证的机型。
+title: "[设备] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提交成功和失败的实测结果。请勿附上账号、序列号、完整日志、个人配置或他人的图片。无需为填写报告拆机、安装驱动、禁用安全保护或停止系统服务。
+  - type: input
+    id: model
+    attributes:
+      label: 设备品牌和完整型号
+      description: 若已知，可同时填写主板、集线器或水冷屏型号及硬件版本。
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Luma 版本、Windows 版本及连接方式
+      description: 可在「设备 → 设备报告」预览。检查内容后，再粘贴愿意公开的部分。
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 实际观察到哪一步
+      options:
+        - 无法识别设备
+        - 识别型号但没有已连接的灯区
+        - 已连接，尚未观察实体效果
+        - 已连接，实体没有变化
+        - 只有部分区域跟随，或颜色、顺序不符
+        - 可以实际变色、熄灭、恢复
+        - 水冷屏显示或媒体播放问题
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: observation
+    attributes:
+      label: 操作顺序、预期和实测现象
+      description: 可说明其他灯控程序是否在运行。若为风扇灯，可记录测试按钮对应的颜色、熄灭和恢复情况。若为水冷屏，可说明分辨率、素材格式、播放时长和故障出现时间。
+    validations:
+      required: true

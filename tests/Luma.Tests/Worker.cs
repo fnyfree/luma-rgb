@@ -1,0 +1,393 @@
+using System.Collections.Concurrent;
+
+namespace Luma.Tests;
+
+internal static class Worker
+{
+    private sealed class FakeTime : TimeProvider
+    {
+        private long _seconds;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddSeconds(Interlocked.Read(ref _seconds));
+        public void Advance(int seconds) => Interlocked.Add(ref _seconds, seconds);
+    }
+
+    private sealed class Backend : IOutputFactory
+    {
+        internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError;
+        internal int Opens, Disposals, Conflicts;
+        internal readonly ConcurrentQueue<Rgb> Colors = [];
+        internal readonly ConcurrentQueue<HeaderPhase> Phases = [];
+        internal readonly TaskCompletionSource Wait = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly ConcurrentQueue<DeviceReport> Reports = [];
+        internal readonly FakeTime Time = new();
+
+        public string? Conflict(OutputKind kind)
+        {
+            Interlocked.Increment(ref Conflicts);
+            return Busy ? "in use" : null;
+        }
+        public async Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken cancellation)
+        {
+            Interlocked.Increment(ref Opens);
+            if (WaitForConnection)
+            {
+                Entered.TrySetResult();
+                await Wait.Task.WaitAsync(cancellation);
+            }
+            return new Output(this);
+        }
+
+        private sealed class Output(Backend parent) : IHeaderOutput
+        {
+            public IReadOnlyList<LightDevice> Devices { get; } = [new("a", "Test", "Mock", 2)];
+            public string Description => "Mock";
+            public bool IsAvailable => true;
+            public ValueTask ApplyAsync(Rgb color, string[] excluded, HeaderPhase phase, CancellationToken cancellation)
+            {
+                parent.Phases.Enqueue(phase);
+                return ApplyAsync(color, excluded, cancellation);
+            }
+            public async ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
+            {
+                if (parent.Fail) throw new IOException("connection unavailable");
+                if (parent.Block)
+                {
+                    parent.Entered.TrySetResult();
+                    try { await parent.Wait.Task.WaitAsync(cancellation); }
+                    catch (OperationCanceledException) when (parent.AbortAsIoError)
+                    {
+                        throw new IOException("The I/O operation has been aborted.");
+                    }
+                }
+                parent.Colors.Enqueue(excluded.Contains("a") ? Rgb.Black : color);
+            }
+
+            public void Dispose() => Interlocked.Increment(ref parent.Disposals);
+        }
+    }
+
+    private static async Task Until(Func<bool> check)
+    {
+        using var timeout = new CancellationTokenSource(3000);
+        while (!check()) await Task.Delay(5, timeout.Token);
+    }
+
+    private sealed class Routes : IOutputFactory, IOutputPlanner
+    {
+        internal readonly Backend Board = new(), Gpu = new();
+        internal readonly ConcurrentQueue<DeviceReport> Reports = [];
+        internal volatile bool Signal, SkipBoard;
+        internal Action? Scanning;
+        internal int Scans;
+        private Backend Select(OutputKind kind) => kind == OutputKind.Colorful ? Gpu : Board;
+        public string? Conflict(OutputKind kind) => Select(kind).Conflict(kind);
+        public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken token) =>
+            Select(settings.Output).ConnectAsync(settings, token);
+        public OutputPlan Plan(Preferences settings, bool refresh)
+        {
+            Interlocked.Increment(ref Scans);
+            Scanning?.Invoke();
+            return Signal ? OutputPlan.Paused("SignalRGB") :
+                SkipBoard ? new([OutputKind.Colorful]) : new([OutputKind.Aura, OutputKind.Colorful]);
+        }
+    }
+
+    public static void Register(Action<string, Func<Task>> test)
+    {
+        var settings = new Preferences();
+        test("Direct ARGB receives diagnostic phases while the independent GPU keeps its color", async () =>
+        {
+            var routes = new Routes();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, new FakeTime());
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Colors.Count == 1 && routes.Gpu.Colors.Count == 1);
+            int writes = 1;
+            foreach (var phase in new[] { HeaderPhase.Colors, HeaderPhase.Dark, HeaderPhase.None, HeaderPhase.Colors })
+            {
+                router.Send(settings, Rgb.White, phase: phase);
+                writes++;
+                await Until(() => routes.Board.Colors.Count == writes);
+                Equal(phase, routes.Board.Phases.Last());
+            }
+            Equal(1, routes.Gpu.Colors.Count);
+            Equal(HeaderPhase.None, routes.Gpu.Phases.Single());
+            Equal(1, routes.Board.Opens);
+            using (await router.PauseAsync("切换设备", default)) { }
+            await Until(() => routes.Board.Colors.Count == writes + 1);
+            Equal(HeaderPhase.None, routes.Board.Phases.Last());
+        });
+        test("An SDK-only route forwards both fan test phases and restores a static scene", async () =>
+        {
+            var sdk = new Backend();
+            await using var router = new OutputRouter(sdk, sdk.Reports.Enqueue, new FakeTime());
+            var current = settings with { Output = OutputKind.OpenRgb };
+            int frames = 0;
+            foreach (var phase in new[] { HeaderPhase.None, HeaderPhase.Colors, HeaderPhase.Dark, HeaderPhase.None })
+            {
+                router.Send(current, Rgb.White, phase: phase);
+                frames++;
+                await Until(() => sdk.Colors.Count == frames);
+                Equal(phase, sdk.Phases.Last());
+            }
+            Equal(1, sdk.Opens);
+            True(sdk.Colors.All(c => c == Rgb.White));
+        });
+        test("Engine startup waits for both transports to drain and replays only the latest intent", async () =>
+        {
+            var routes = new Routes();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, new FakeTime());
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Colors.Count == 1 && routes.Gpu.Colors.Count == 1);
+            using (await router.PauseAsync("切换设备", default))
+            {
+                Equal(1, routes.Board.Disposals);
+                Equal(1, routes.Gpu.Disposals);
+                await ThrowsAsync<InvalidOperationException>(() => router.PauseAsync("重复", default));
+                for (int i = 0; i < 100; i++) router.Send(settings, new Rgb((byte)i, 99, 18));
+                router.Send(settings, Rgb.Black);
+                await Task.Delay(20);
+                Equal(1, routes.Board.Opens);
+                Equal(1, routes.Gpu.Opens);
+            }
+            await Until(() => routes.Gpu.Colors.Count == 2 && routes.Board.Colors.Count == 2);
+            Equal(Rgb.Black, routes.Board.Colors.Last());
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+        });
+        test("A cancelled pause and a pause before the first frame do not strand the router", async () =>
+        {
+            var routes = new Routes();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue);
+            await ThrowsAsync<OperationCanceledException>(() => router.PauseAsync("取消", new CancellationToken(true)));
+            using (await router.PauseAsync("切换设备", default))
+            {
+                router.Send(settings, Rgb.White);
+                await Task.Delay(20);
+                Equal(0, routes.Gpu.Opens);
+            }
+            await Until(() => routes.Gpu.Colors.Count == 1);
+        });
+        test("An animation changing during discovery reuses the scan and only sends the latest color", async () =>
+        {
+            var routes = new Routes();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, new FakeTime());
+            routes.Scanning = () =>
+            {
+                routes.Scanning = null;
+                router.Send(settings, Rgb.Black);
+            };
+            router.Send(settings, Rgb.White, true);
+            await Until(() => routes.Board.Colors.Count > 0 && routes.Gpu.Colors.Count > 0);
+            Equal(1, routes.Scans);
+            Equal(Rgb.Black, routes.Board.Colors.Single());
+            Equal(Rgb.Black, routes.Gpu.Colors.Single());
+        });
+        test("A handshake finishing while the router checks a new blackout never flashes white", async () =>
+        {
+            var routes = new Routes();
+            routes.Board.WaitForConnection = true;
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Entered.Task.IsCompleted);
+            var scanning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var release = new ManualResetEventSlim();
+            routes.Scanning = () =>
+            {
+                scanning.TrySetResult();
+                if (!release.Wait(2500)) throw new TimeoutException();
+            };
+            time.Advance(3);
+            router.Send(settings, Rgb.Black);
+            try
+            {
+                await scanning.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                routes.Board.Wait.SetResult();
+                await Task.Delay(40);
+            }
+            finally { release.Set(); }
+            await Until(() => routes.Board.Colors.Contains(Rgb.Black));
+            Equal(Rgb.Black, routes.Board.Colors.Single());
+        });
+        test("SignalRGB exit replays an unchanged scene to all available outputs", async () =>
+        {
+            var routes = new Routes();
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Reports.Any(r => r.Devices.Count == 2));
+            routes.Signal = true;
+            time.Advance(3);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Disposals == 1 && routes.Gpu.Disposals == 1);
+            Equal(ConnectionState.Paused, routes.Reports.Last().State);
+            routes.Signal = false;
+            time.Advance(1);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Colors.Count == 2 && routes.Gpu.Colors.Count == 2);
+            True(routes.Gpu.Colors.All(x => x == Rgb.White));
+            Equal(2, routes.Board.Opens);
+        });
+        test("Only the failed output retries while the remaining lights stay live", async () =>
+        {
+            var routes = new Routes();
+            routes.Gpu.Fail = true;
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Reports.Any(r => r.State == ConnectionState.Ready && r.Devices.Count == 1 &&
+                r.Sources.Any(s => s.Kind == OutputKind.Colorful && s.State == ConnectionState.Unavailable)));
+            router.Send(settings, Rgb.Black);
+            await Until(() => routes.Board.Colors.Count == 2);
+            Equal(Rgb.Black, routes.Board.Colors.Last());
+            routes.Gpu.Fail = false;
+            time.Advance(9);
+            router.Send(settings, Rgb.Black);
+            await Until(() => routes.Reports.Any(r => r.Devices.Count == 2));
+            Equal(1, routes.Board.Opens);
+            Equal(Rgb.Black, routes.Gpu.Colors.Single());
+        });
+        test("Route change cancels a stalled handshake without a stale color or disconnecting its peer", async () =>
+        {
+            var routes = new Routes();
+            routes.Board.WaitForConnection = true;
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Entered.Task.IsCompleted && routes.Gpu.Colors.Count == 1);
+            routes.SkipBoard = true;
+            time.Advance(3);
+            router.Send(settings, Rgb.Black);
+            await Until(() => routes.Gpu.Colors.Count == 2);
+            Equal(0, routes.Board.Colors.Count);
+            Equal(1, routes.Gpu.Opens);
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+        });
+        test("Preview releases all active outputs and shutdown drains the last blackout", async () =>
+        {
+            var routes = new Routes();
+            var router = new OutputRouter(routes, routes.Reports.Enqueue);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Reports.Any(r => r.Devices.Count == 2));
+            router.Send(settings with { Output = OutputKind.Preview }, Rgb.White);
+            await Until(() => routes.Gpu.Disposals == 1 && routes.Board.Disposals == 1);
+            Equal(ConnectionState.Preview, routes.Reports.Last().State);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Colors.Count == 2 && routes.Gpu.Colors.Count == 2);
+            router.Send(settings, Rgb.Black);
+            await router.DisposeAsync();
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+            Equal(Rgb.Black, routes.Board.Colors.Last());
+        });
+        test("Shutdown bounds hung IO and tolerates native cancellation errors", async () =>
+        {
+            var b = new Backend { Block = true, AbortAsIoError = true };
+            var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await b.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Equal(1, b.Disposals);
+            Equal(0, b.Colors.Count);
+        });
+        test("Switching to preview during connection never lights the old device", async () =>
+        {
+            var b = new Backend { WaitForConnection = true };
+            await using (var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time))
+            {
+                worker.Send(settings, Rgb.White);
+                await b.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                worker.Send(settings with { Output = OutputKind.Preview }, Rgb.Black);
+                b.Wait.SetResult();
+            }
+            Equal(0, b.Colors.Count);
+            Equal(1, b.Disposals);
+        });
+        test("Blackout supersedes stale color while a slow device connects", async () =>
+        {
+            var b = new Backend { WaitForConnection = true };
+            await using (var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time))
+            {
+                worker.Send(settings, Rgb.White);
+                await b.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                worker.Send(settings, Rgb.Black);
+                b.Wait.SetResult();
+            }
+            Equal(Rgb.Black, b.Colors.Single());
+            True(b.Reports.Any(s => s.State == ConnectionState.Ready));
+        });
+        test("Preview makes no connection, even with refresh", async () =>
+        {
+            var b = new Backend();
+            await using (var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time))
+            {
+                worker.Send(settings with { Output = OutputKind.Preview }, Rgb.White, true);
+                await Until(() => b.Reports.Any(s => s.State == ConnectionState.Preview));
+            }
+            Equal(0, b.Opens);
+            Equal(0, b.Colors.Count);
+        });
+        test("Constant scene deduplicates writes, refresh sends the same color", async () =>
+        {
+            var b = new Backend();
+            await using (var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time))
+            {
+                worker.Send(settings, Rgb.White);
+                await Until(() => b.Colors.Count == 1);
+                for (int i = 0; i < 250; i++) worker.Send(settings, Rgb.White);
+                worker.Send(settings, Rgb.White, true);
+                await Until(() => b.Colors.Count == 2);
+                worker.Send(settings with { Excluded = ["a"] }, Rgb.White);
+            }
+            True(b.Colors.SequenceEqual(new[] { Rgb.White, Rgb.White, Rgb.Black }));
+            Equal(2, b.Opens);
+            Equal(2, b.Disposals);
+        });
+        test("Busy protection, recovery and loss of access while running", async () =>
+        {
+            var b = new Backend { Busy = true };
+            await using var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Reports.Any(s => s.State == ConnectionState.Paused));
+            Equal(0, b.Opens);
+            b.Busy = false;
+            b.Time.Advance(9);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Reports.Any(s => s.State == ConnectionState.Ready));
+            Equal(1, b.Colors.Count);
+            b.Busy = true;
+            b.Time.Advance(5);
+            worker.Send(settings, Rgb.Black);
+            await Until(() => b.Disposals == 1);
+            Equal(1, b.Colors.Count);
+        });
+        test("Failed writes back off and recover after eight seconds", async () =>
+        {
+            var b = new Backend { Fail = true };
+            await using var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Reports.Any(s => s.State == ConnectionState.Unavailable));
+            Equal(1, b.Opens);
+            for (int i = 0; i < 100; i++) worker.Send(settings, Rgb.White);
+            b.Fail = false;
+            b.Time.Advance(9);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Reports.Any(s => s.State == ConnectionState.Ready));
+            Equal(2, b.Opens);
+            Equal(1, b.Colors.Count);
+        });
+        test("Slow device coalesces 10,000 stale frames and drains final blackout on exit", async () =>
+        {
+            var b = new Backend { Block = true };
+            await using (var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time))
+            {
+                worker.Send(settings, Rgb.White);
+                await b.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                for (var i = 0; i < 10_000; i++) worker.Send(settings, new Rgb((byte)i, 15, 20));
+                worker.Send(settings, Rgb.Black);
+                b.Wait.SetResult();
+            }
+            True(b.Colors.SequenceEqual(new[] { Rgb.White, Rgb.Black }));
+            Equal(1, b.Disposals);
+        });
+    }
+}

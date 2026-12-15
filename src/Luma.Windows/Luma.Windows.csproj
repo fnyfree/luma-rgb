@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.22000.0</SupportedOSPlatformVersion>
+    <AssemblyName>Luma</AssemblyName>
+    <RootNamespace>Luma.Windows</RootNamespace>
+    <AssemblyTitle>Luma RGB</AssemblyTitle>
+    <Description>Windows 11 本地灯光控制</Description>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="Exists('Assets/Luma.ico')">Assets/Luma.ico</ApplicationIcon>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <IncludeWindowsSDKRefFrameworkReferences>false</IncludeWindowsSDKRefFrameworkReferences>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Luma.Core/Luma.Core.csproj" />
+    <InternalsVisibleTo Include="Luma.DesktopTests" />
+    <EmbeddedResource Include="Hardware/Components.json" LogicalName="Luma.Hardware.Components.json" />
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+    <!-- Bound the short-lived allocation budget on large-cache CPUs. This is not
+         a limit on live objects or media size. Let the runtime choose collection times. -->
+    <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="6291456" />
+    <Resource Include="Assets/Luma.ico" Condition="Exists('Assets/Luma.ico')" />
+  </ItemGroup>
+</Project>

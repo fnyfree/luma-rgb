@@ -1,0 +1,14 @@
+**/bin/
+**/obj/
+.vs/
+.idea/
+.tools/
+artifacts/
+dist/
+*.user
+*.suo
+*.pfx
+*.cer
+*.log
+*.tmp
+TestResults/

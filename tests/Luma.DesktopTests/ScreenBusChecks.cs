@@ -1,0 +1,103 @@
+using System.Diagnostics;
+using System.IO;
+using Luma.Core;
+using Luma.Core.Hardware;
+using Luma.Windows.Hardware;
+using Luma.Windows.Services;
+
+namespace Luma.DesktopTests;
+
+internal static class ScreenBusChecks
+{
+    private sealed class SimulatedBus : IScreenBus
+    {
+        internal volatile bool Attached = true, Competing;
+        internal int Opens, Active, Writes, MaxActive, OwnerThread;
+        internal volatile bool WrongThread;
+        internal volatile bool Black;
+
+        public bool Present() => Attached;
+        public bool Busy() => Competing;
+        public IScreenPanel Connect(CancellationToken token)
+        {
+            if (!Attached || Competing) throw new IOException();
+            Opens++;
+            MaxActive = Math.Max(MaxActive, Interlocked.Increment(ref Active));
+            return new Panel(this);
+        }
+
+        private sealed class Panel(SimulatedBus bus) : IScreenPanel
+        {
+            public byte Model => 51;
+            public void Display(byte[] frame, CancellationToken cancellation)
+            {
+                int thread = Environment.CurrentManagedThreadId;
+                int owner = Interlocked.CompareExchange(ref bus.OwnerThread, thread, 0);
+                if (Thread.CurrentThread.IsThreadPoolThread || (owner != 0 && owner != thread))
+                    bus.WrongThread = true;
+                if (!bus.Attached) throw new IOException("Simulated unplug");
+                if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2)
+                    throw new InvalidDataException("Unexpected packet");
+                bus.Black = frame.AsSpan(20).IndexOfAnyExcept((byte)0) == -1;
+                Interlocked.Increment(ref bus.Writes);
+            }
+            public void Dispose() => Interlocked.Decrement(ref bus.Active);
+        }
+    }
+
+    public static async Task Exercise()
+    {
+        var usb = new SimulatedBus();
+        ScreenReport report = ScreenReport.Initial;
+        ScreenReport Read() => Volatile.Read(ref report);
+        await using var worker = new ScreenRuntime(r => Volatile.Write(ref report, r), usb);
+        async Task Until(string what, Func<bool> ready, int budget = 3000)
+        {
+            long start = Stopwatch.GetTimestamp();
+            while (!ready())
+            {
+                if (Stopwatch.GetElapsedTime(start).TotalMilliseconds > budget)
+                    throw new Exception($"{what} timed out. {Read().Message}");
+                await Task.Delay(15).ConfigureAwait(false);
+            }
+        }
+
+        var options = new ScreenSettings { Enabled = true, Face = ScreenFace.Clock };
+        var request = new ScreenRequest(options, "", false, true, true, false, 0, 0, 1);
+        worker.Update(request);
+        await Until("preview", () => Read().Preview is { PixelWidth: 320, PixelHeight: 240 });
+        if (usb.Opens != 0 || usb.Writes != 0 || Read().Connected) throw new Exception("Preview used USB");
+
+        request = request with { AllowOutput = true, Observe = false };
+        worker.Update(request);
+        await Until("live", () => Read().Connected && Read().Preview == null && usb.Writes >= 2);
+        if (usb.Black || worker.Renders > 2) throw new Exception("Clock was redrawn unnecessarily");
+        worker.Update(request with { LightsOn = false });
+        await Until("follow black", () => usb.Black);
+        worker.Update(request with { LightsOn = false, Options = options with { FollowPower = false } });
+        await Until("independent", () => !usb.Black);
+        usb.Competing = true;
+        await Until("yield", () => usb.Active == 0 && Read().Message.Contains("TRCC"));
+        int writes = usb.Writes;
+        worker.Update(request);
+        await Task.Delay(100).ConfigureAwait(false);
+        if (writes != usb.Writes || usb.Active != 0) throw new Exception("Writing during a conflict");
+        usb.Competing = false;
+        await Until("automatic resume", () => Read().Connected && usb.Active == 1, 4000);
+        usb.Attached = false;
+        await Until("unplug", () => !Read().Connected && usb.Active == 0);
+        usb.Attached = true;
+        await Until("automatic reconnect", () => Read().Connected && usb.Active == 1, 6500);
+
+        worker.Update(request with { Options = options with { Enabled = false } });
+        await Until("disable", () => !Read().Connected && usb.Active == 0);
+        if (!usb.Black) throw new Exception("Disable failed to clear the screen");
+        worker.Update(request);
+        await Until("enable", () => Read().Connected && !usb.Black);
+        await worker.CloseAsync(true);
+        if (!usb.Black || usb.Active != 0 || usb.MaxActive != 1 || usb.Opens != 4)
+            throw new Exception("Unexpected owner lifetime or final packet");
+        if (usb.WrongThread || usb.OwnerThread == 0)
+            throw new Exception("LCD writes moved across workers during a reconnect or shutdown");
+    }
+}

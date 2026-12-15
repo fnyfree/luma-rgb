@@ -1,0 +1,357 @@
+using Luma.Core.Hardware;
+using Luma.Windows.Hardware;
+
+namespace Luma.Windows.Services;
+
+// Only the frontmost preview needs a bitmap. Keep a latest-frame buffer per orientation,
+// copied under a short lock so the producer never waits for the UI thread or pipe.
+internal sealed class ScreenPreview
+{
+    private readonly byte[] _pixels;
+    public int PixelWidth { get; }
+    public int PixelHeight => PixelWidth == 320 ? 240 : 320;
+
+    private ScreenPreview(int width, byte[] pixels) => (PixelWidth, _pixels) = (width, pixels);
+
+    public static ScreenPreview Publish(ScreenPreview? previous, int width, byte[] source)
+    {
+        if (width is not (320 or 240) || source.Length != TrccProtocol.PixelBytes)
+            throw new InvalidDataException("屏幕预览尺寸错误。");
+        var buffer = previous?.PixelWidth == width ? previous._pixels : new byte[source.Length];
+        lock (buffer) source.CopyTo(buffer, 0);
+        return new ScreenPreview(width, buffer);
+    }
+
+    public void CopyTo(byte[] target) { lock (_pixels) _pixels.CopyTo(target, 0); }
+}
+
+internal sealed record ScreenReport(bool Found, bool Connected, string Message, MonitorSample Sensors,
+    [property: System.Text.Json.Serialization.JsonIgnore] ScreenPreview? Preview = null,
+    ClipInfo? Clip = null, int Position = 0, bool Ended = false)
+{
+    internal static ScreenReport Initial => new(false, false, "正在检查水冷屏…", default);
+}
+
+internal sealed record ScreenRequest(ScreenSettings Options, string Folder, bool AllowOutput,
+    bool LightsOn, bool Observe, bool Paused, int Seek, long SeekVersion, long Generation);
+
+// PM51 has sustained a full static frame every 250 ms. Coalesce only repeated motion frames,
+// keeping the original playback poll rate and a deadline relative to the last successful send.
+internal struct ScreenRefresh
+{
+    internal const int KeepAlive = 250, PlaybackPoll = 125;
+    private long _due;
+
+    internal void Sent(long start) => _due = start + KeepAlive;
+
+    internal readonly int HoldMilliseconds(long now, byte model, bool playing, bool changed) =>
+        model == 51 && playing && !changed && now < _due ? (int)Math.Min(PlaybackPoll, _due - now) : 0;
+}
+
+/// <summary>One owner for the LCD, independent of the RGB queues. A fresh intent replaces stale work.
+/// The panel stops showing still images without periodic reports, so reuse the last encoded packet.</summary>
+internal sealed class ScreenRuntime : IAsyncDisposable
+{
+    private readonly AutoResetEvent _wake = new(false);
+    private readonly CancellationTokenSource _stop = new();
+    private readonly Action<ScreenReport> _notify;
+    private readonly Task _pump;
+    private readonly Playback _playback = new();
+    private readonly ScreenSensors _sensors = new();
+    private readonly ScreenRenderer.Background _background = new();
+    private ScreenRefresh _refresh;
+    private volatile ScreenRequest? _pending;
+    private volatile bool _closing, _blackOnExit;
+    private ScreenReport _reported = ScreenReport.Initial;
+    private readonly IScreenBus _bus;
+    private IScreenPanel? _panel;
+    private ScreenClip? _clip;
+    private byte[]? _pixels, _frame;
+    private ScreenPreview? _preview;
+    private ScreenSettings? _last, _failedMedia;
+    private MonitorSample _sample, _drawnSample;
+    private int _index = -1, _brightness = -1;
+    private long _minute = -1, _nextSensor, _nextFind, _nextTry, _nextConflict, _generation = -1, _seek = -1;
+    private bool _found, _other, _wanted;
+    private string? _error;
+    internal int Frames { get; private set; }
+    internal int Renders { get; private set; }
+    internal long TransferMilliseconds { get; private set; }
+
+    internal ScreenRuntime(Action<ScreenReport> notify, IScreenBus? bus = null)
+    {
+        _notify = notify;
+        _bus = bus ?? new ScreenBus();
+        // A frame performs hundreds of sequential, blocking USB transfers. Keep the
+        // complete stream on one worker, independent of the pool used by RGB and IPC.
+        _pump = Task.Factory.StartNew(Run, CancellationToken.None,
+            TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+    }
+
+    // Commands are serialized on the WPF dispatcher. Neither codec nor USB work runs there.
+    public void Update(ScreenRequest request)
+    {
+        if (_closing || request == _pending) return;
+        _pending = request;
+        _wake.Set();
+    }
+
+    private void Run()
+    {
+        Thread.CurrentThread.Name ??= "Luma LCD";
+        int delay = Timeout.Infinite;
+        try
+        {
+            while (!_closing)
+            {
+                _wake.WaitOne(delay);
+                var request = _pending;
+                if (_closing || request == null) continue;
+                long now = Environment.TickCount64;
+                try
+                {
+                    int interval = Process(request, now);
+                    delay = Math.Max(1, interval - (int)Math.Min(60000, Environment.TickCount64 - now));
+                }
+                catch (Exception e) when (!_closing && e is not (StackOverflowException or AccessViolationException))
+                {
+                    ReleasePanel();
+                    CloseClip();
+                    _background.Clear();
+                    _error = e switch
+                    {
+                        DeviceBusyException or InvalidDataException => e.Message,
+                        FileNotFoundException => "未找到上次的媒体，请重新导入。",
+                        UnauthorizedAccessException => "读取屏幕或媒体的权限不足。",
+                        _ => "水冷屏暂不可用，稍后将重新检测。"
+                    };
+                    delay = e is InvalidDataException ? 30000 : 3500;
+                    if (request.Options.Face is ScreenFace.Picture or ScreenFace.Motion && e is
+                        (InvalidDataException or FileNotFoundException or DirectoryNotFoundException))
+                        _failedMedia = request.Options;
+                    _nextTry = now + delay;
+                    _nextFind = 0;
+                    Report(new(_found, false, _error, default));
+                }
+            }
+        }
+        catch (Exception) when (_closing) { }
+        finally
+        {
+            if (_blackOnExit && _panel != null)
+            {
+                try { if (!_bus.Busy()) SendBlack(); }
+                catch (Exception) { }
+            }
+            ReleasePanel();
+            CloseClip();
+            _background.Dispose();
+            _sensors.Dispose();
+        }
+    }
+
+    private int Process(ScreenRequest request, long now)
+    {
+        var opt = request.Options;
+        if (_failedMedia is { } failed &&
+            (failed.Face != opt.Face || failed.ClipHash != opt.ClipHash || failed.ImageHash != opt.ImageHash))
+        {
+            _failedMedia = null;
+            _nextTry = _nextFind = 0;
+            _error = null;
+        }
+        if (_generation != request.Generation)
+        {
+            _generation = request.Generation;
+            _nextTry = _nextFind = _nextConflict = _nextSensor = 0;
+            _error = null;
+            ReleasePanel();
+        }
+
+        bool wants = opt.Enabled && request.AllowOutput;
+        if (wants && !_wanted) _nextFind = _nextTry = _nextConflict = 0;
+        _wanted = wants;
+        if (_panel == null && now >= _nextFind)
+        {
+            _found = _bus.Present();
+            _nextFind = now + (wants ? 4000 : request.Observe ? 5000 : 45000);
+        }
+        if ((_panel != null || wants && _found) && now >= _nextConflict)
+        {
+            _other = _bus.Busy();
+            _nextConflict = now + 1000;
+        }
+        if (_panel != null && (!wants || _other))
+        {
+            if (!opt.Enabled && request.AllowOutput && !_other) SendBlack();
+            ReleasePanel();
+        }
+        if (wants && _found && !_other && _panel == null && now >= _nextTry)
+        {
+            _panel = _bus.Connect(_stop.Token);
+            _error = null;
+        }
+
+        bool black = opt.Brightness == 0 || (opt.FollowPower && !request.LightsOn);
+        bool view = request.Observe;
+        string label = !_found ? "未检测到兼容的利民水冷屏。" :
+            !request.AllowOutput ? "仅预览" :
+            !wants ? "已检测到利民水冷屏，开启后开始显示。" :
+            _other ? "TRCC 正在运行，退出后自动恢复。" :
+            _panel == null ? _error ?? "准备连接屏幕…" :
+            black ? "已连接，屏幕已熄灭。" : $"已连接  ·  320 × 240  ·  PM {_panel.Model}";
+
+        if (!view && (_panel == null || black))
+        {
+            _background.Clear();
+            _sensors.Dispose();
+            _sample = default;
+            _nextSensor = 0;
+            _preview = null;
+            if (_panel != null) SendBlack();
+            if (_clip != null)
+            {
+                if (!wants || opt.Face != ScreenFace.Motion || opt.ClipHash != _clip.Info.Hash) CloseClip();
+                else _playback.Update(now, true, opt.Loop, opt.SpeedPercent);
+            }
+            if (!wants) { _pixels = _frame = null; _last = null; }
+            Report(new(_found, _panel != null, label, default));
+            return _panel != null ? ScreenRefresh.KeepAlive : wants ? 1500 : 45000;
+        }
+
+        bool needSamples = opt.Face == ScreenFace.Monitor || opt.Overlay && opt.Face is ScreenFace.Picture or ScreenFace.Motion;
+        if (!needSamples)
+        {
+            _sensors.Dispose();
+            _sample = default;
+            _nextSensor = 0;
+        }
+        else if (now >= _nextSensor || _last?.UpdateSeconds != opt.UpdateSeconds)
+        {
+            _sample = _sensors.Read();
+            _nextSensor = now + opt.UpdateSeconds * 1000L;
+        }
+
+        int index = -1, position = 0;
+        bool ended = false;
+        if (opt.Face == ScreenFace.Motion && opt.ClipHash != null)
+        {
+            if (_clip?.Info.Hash != opt.ClipHash)
+            {
+                CloseClip();
+                _clip = new ScreenClip(request.Folder, opt.ClipHash);
+                _playback.Start(now, _clip.Info.Duration);
+                _index = -1;
+            }
+            position = _playback.Update(now, request.Paused, opt.Loop, opt.SpeedPercent,
+                _seek != request.SeekVersion ? request.Seek : null);
+            _seek = request.SeekVersion;
+            index = _clip.Index(position);
+            ended = !opt.Loop && position == _clip.Info.Duration;
+        }
+        else CloseClip();
+
+        _pixels ??= new byte[TrccProtocol.PixelBytes];
+        var clock = DateTime.Now;
+        long minute = opt.Face is ScreenFace.Monitor or ScreenFace.Clock || opt.Overlay
+            ? clock.Ticks / TimeSpan.TicksPerMinute : -1;
+        bool render = _last == null || _last.Face != opt.Face || _last.Angle != opt.Angle ||
+            _last.FitImage != opt.FitImage || _last.Overlay != opt.Overlay ||
+            _last.ImageHash != opt.ImageHash || _last.ClipHash != opt.ClipHash ||
+            _index != index || minute != _minute || ScreenRenderer.ReadingsChanged(opt, _drawnSample, _sample);
+        if (render)
+        {
+            using var art = ScreenRenderer.Draw(opt, _sample, clock, request.Folder, _clip, index, _background);
+            ScreenRenderer.Pixels(art, _pixels);
+            _index = index;
+            _minute = minute;
+            _drawnSample = _sample;
+            // A live preview may change while the physical display is black. Its black packet stays valid.
+            if (_brightness != 0) _brightness = -1;
+            Renders++;
+        }
+        _last = opt;
+        _failedMedia = null;
+        if (!view) _preview = null;
+        else if (render || _preview == null)
+        {
+            var (w, _) = TrccProtocol.Canvas(opt.Angle);
+            _preview = ScreenPreview.Publish(_preview, w, _pixels);
+        }
+
+        // Never show a stale image after the user switches off or changes the source during import.
+        if (request != _pending || _closing) return 1;
+        bool playing = opt.Face == ScreenFace.Motion && !ended && !request.Paused;
+        int interval = playing ? ScreenRefresh.PlaybackPoll : _panel == null ? 500 : ScreenRefresh.KeepAlive;
+        if (_panel != null)
+        {
+            _frame ??= new byte[TrccProtocol.FrameBytes];
+            int brightness = black ? 0 : opt.Brightness;
+            bool changed = _brightness != brightness;
+            if (changed)
+            {
+                TrccProtocol.Encode(_pixels, _frame, opt.Angle, brightness);
+                _brightness = brightness;
+            }
+            int hold = _refresh.HoldMilliseconds(now, _panel.Model, playing, changed);
+            if (hold == 0) Transfer(_panel, _frame, now);
+            else interval = hold;
+        }
+        Report(new(_found, _panel != null, label, _sample, _preview, _clip?.Info, view ? position : 0, ended));
+        return interval;
+    }
+
+    private void Report(ScreenReport value)
+    {
+        if (value == _reported) return;
+        _reported = value;
+        _notify(value);
+    }
+
+    private void SendBlack()
+    {
+        _pixels ??= new byte[TrccProtocol.PixelBytes];
+        _frame ??= new byte[TrccProtocol.FrameBytes];
+        if (_brightness != 0)
+        {
+            TrccProtocol.Encode(_pixels, _frame, 0, 0);
+            _brightness = 0;
+        }
+        if (_panel != null) Transfer(_panel, _frame, Environment.TickCount64);
+    }
+
+    private void Transfer(IScreenPanel panel, byte[] packet, long tick)
+    {
+        var start = Stopwatch.GetTimestamp();
+        panel.Display(packet, _stop.Token);
+        _refresh.Sent(tick);
+        TransferMilliseconds += (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        Frames++;
+    }
+
+    private void CloseClip()
+    {
+        _clip?.Dispose();
+        _clip = null;
+    }
+
+    private void ReleasePanel()
+    {
+        _panel?.Dispose();
+        _panel = null;
+        _brightness = -1;
+    }
+
+    public async ValueTask CloseAsync(bool blackout)
+    {
+        if (_closing) return;
+        _blackOnExit = blackout;
+        _closing = true;
+        _stop.CancelAfter(1800);
+        _wake.Set();
+        try { await _pump.ConfigureAwait(false); }
+        finally { _stop.Dispose(); _wake.Dispose(); }
+    }
+
+    public ValueTask DisposeAsync() => CloseAsync(false);
+}

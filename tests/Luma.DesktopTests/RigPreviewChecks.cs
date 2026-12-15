@@ -1,0 +1,46 @@
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Luma.Core;
+using Luma.Windows.Controls;
+
+namespace Luma.DesktopTests;
+
+internal static class RigPreviewChecks
+{
+    internal static void Run()
+    {
+        var preview = new RigPreview();
+        byte[] Frame(Rgb color, int width = 760, int height = 210)
+        {
+            preview.Color = color;
+            var visual = new DrawingVisual();
+            using (var dc = visual.RenderOpen()) preview.Paint(dc, width, height);
+            var target = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+            target.Render(visual);
+            byte[] pixels = new byte[width * height * 4];
+            target.CopyPixels(pixels, width * 4, 0);
+            return pixels;
+        }
+
+        var off = Frame(Rgb.Black);
+        var red = Frame(new Rgb(255, 0, 0));
+        var blue = Frame(new Rgb(0, 0, 255));
+        // At the native drawing size the front fan rings occupy this rectangle.
+        // Check the actual lit parts rather than just the background gradient.
+        int changed = 0;
+        for (int y = 30; y < 168; y++)
+        for (int x = 662; x < 709; x++)
+        {
+            int i = (y * 760 + x) * 4;
+            if (red[i + 2] - red[i] > 60 && blue[i] - blue[i + 2] > 60) changed++;
+        }
+        if (changed < 150) throw new InvalidOperationException("Fan rings did not follow the preview color.");
+        var wide = Frame(Rgb.White, 923, 176);
+        if (wide[(88 * 923 + 919) * 4 + 3] != 255 || wide[3] != 0)
+            throw new InvalidOperationException("The rounded preview clip did not follow the new bounds.");
+        if (!off.AsSpan().SequenceEqual(Frame(Rgb.Black)) ||
+            !red.AsSpan().SequenceEqual(Frame(new Rgb(255, 0, 0))))
+            throw new InvalidOperationException("The preview retained a previous color or size.");
+        Console.WriteLine("PASS  live preview recolors the fans and restores lights after resize and blackout");
+    }
+}

@@ -1,0 +1,1 @@
+signalrgb://effect/apply/Northern%20Sky?color1=%2347BAFF&color2=%23B187FF

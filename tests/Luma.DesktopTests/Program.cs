@@ -1,0 +1,321 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Luma.Core;
+using Luma.Core.Hardware;
+using Luma.Windows;
+using Luma.Windows.Controls;
+using Luma.Windows.Hardware;
+using Luma.Windows.Pages;
+using Luma.Windows.Services;
+
+namespace Luma.DesktopTests;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try
+        {
+            if (args.Contains("--media-test") || args.Contains("--screen-suite") || args.Contains("--verify-components"))
+            {
+                using var process = System.Diagnostics.Process.GetCurrentProcess();
+                long allowed = process.ProcessorAffinity;
+                long four = 0;
+                for (int n = 0; n < 4 && allowed != 0; n++)
+                {
+                    four |= allowed & -allowed;
+                    allowed &= allowed - 1;
+                }
+                if (four != 0) process.ProcessorAffinity = (nint)four;
+                if (args.Contains("--verify-components"))
+                {
+                    ComponentChecks.Verify(args[Array.IndexOf(args, "--verify-components") + 1], args.Contains("--no-detect-test"));
+                    return 0;
+                }
+                if (Array.IndexOf(args, "--screen-suite") is int start && start >= 0)
+                    Task.Run(() => PanelSuite.Run(args[(start + 1)..])).GetAwaiter().GetResult();
+                else Task.Run(() => ScreenChecks.Media(args[(Array.IndexOf(args, "--media-test") + 1)..])).GetAwaiter().GetResult();
+                return 0;
+            }
+            if (args.Contains("--screen-probe"))
+            {
+                var option = Array.IndexOf(args, "--sustain");
+                int seconds = option >= 0 ? int.Parse(args[option + 1]) : 0;
+                ScreenChecks.Probe(args.Contains("--screen-handshake"), args.Contains("--screen-monitor"), seconds);
+                return 0;
+            }
+            if (args.Contains("--probe")) Probe();
+            if (args.Contains("--nvidia-info"))
+            {
+                using var api = NvApi.Open();
+                foreach (var gpu in api.Devices(CancellationToken.None))
+                {
+                    var status = NvidiaOutput.Read(gpu, out var data);
+                    Console.WriteLine($"{gpu.Name} public illumination status={status}, zones={NvidiaOutput.Count(data)}");
+                }
+                return 0;
+            }
+            if (args.Contains("--identify-igame"))
+            {
+                foreach (var name in new[] { "SignalRgb", "Luma", "OpenRGB", "iGameCenter", "iGameCenterService" })
+                    if (System.Diagnostics.Process.GetProcessesByName(name).Length != 0)
+                        throw new IOException($"Close {name} before the identification test.");
+                using var cards = ColorfulOutput.Connect(CancellationToken.None);
+                foreach (var card in cards.Devices)
+                    Console.WriteLine($"Verified controller response: {card.Name}, {card.LedCount} direct RGB group(s).");
+                return 0;
+            }
+            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+            // WPF queues OnStartup from the Application constructor, even if Run is never called.
+            // Use a plain host so pumping the dispatcher cannot enter Luma's startup code.
+            var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            app.Resources.MergedDictionaries.Add(new ResourceDictionary
+            {
+                Source = new Uri("pack://application:,,,/Luma;component/Controls/Styles.xaml")
+            });
+            app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            if (app.GetType() != typeof(Application) || app.Windows.Count != 0)
+                throw new InvalidOperationException("Desktop checks must start without the production application.");
+            if (args.Contains("--profile")) Performance.Run();
+            if (args.Contains("--tray-check")) Performance.TrayCheck();
+            if (args.Contains("--draw-profile")) Performance.Draw();
+            if (args.Contains("--icon")) GenerateIcon("src/Luma.Windows/Assets/Luma.ico");
+            if (args.Length == 0 || args.Contains("--test")) Checks.Run();
+            if (args.Contains("--render")) RenderPages();
+            if (app.Windows.Count != 0)
+                throw new InvalidOperationException("A desktop check leaked a window.");
+            app.Shutdown();
+            return 0;
+        }
+        catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+    }
+
+    private static void Probe()
+    {
+        Console.WriteLine($"Mainboard: {AuraHid.BoardName}");
+        var interfaces = AuraHid.Enumerate();
+        Console.WriteLine($"Aura HID collections: {interfaces.Length}");
+        foreach (var d in interfaces)
+        {
+            Console.WriteLine($"PID {d.Product:X4}, page {d.UsagePage:X4}, usage {d.Usage:X4}, {d.InputSize}/{d.OutputSize}, compatible {d.Compatible}, error {d.Error}");
+            if (!d.Compatible) continue;
+            // Only check Windows sharing. No firmware requests and no output reports.
+            try
+            {
+                using var read = File.OpenHandle(d.Path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous);
+                Console.WriteLine("Aura HID read handle opened without sharing write access.");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                Console.WriteLine((error.HResult & 0xffff) == 32
+                    ? "Aura HID already has another open handle incompatible with read-only sharing."
+                    : $"Aura HID sharing check inconclusive, HRESULT=0x{error.HResult:X8}.");
+            }
+        }
+        Console.WriteLine($"Status: {new OutputFactory().Conflict(OutputKind.Aura) ?? "No known conflicts"}");
+        Console.WriteLine("Auto selection: " + string.Join(", ", new OutputFactory().Plan(new Preferences(), true).Kinds));
+        _ = CoolerHid.OtherApp();
+        _ = OutputFactory.Inspect();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        for (int n = 0; n < 8; n++)
+        {
+            _ = OutputFactory.Inspect();
+            _ = CoolerHid.OtherApp();
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Console.WriteLine($"Controller conflict check: {allocated / 8} B, " +
+            $"{System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds / 8:0.00} ms mean of 8.");
+        var machine = Inventory.Read();
+        foreach (var dimm in machine.Memory)
+            Console.WriteLine($"Memory: {dimm.Slot}, {dimm.Manufacturer} {dimm.Part} {dimm.Standard} {dimm.Capacity}");
+        foreach (var gpu in machine.Adapters)
+            Console.WriteLine($"Graphics: {gpu.Name} {gpu.Device:X8} {gpu.Subsystem:X8}, iGame: {gpu.IsColorful}");
+        using var deadline = new CancellationTokenSource(5000);
+        var native = Task.Run(() => LampNative.Find(deadline.Token)).GetAwaiter().GetResult();
+        Console.WriteLine($"Windows LampArray descriptors: {native.Length}");
+#if !LUMA_COMPACT
+        var selector = global::Windows.Devices.Lights.LampArray.GetDeviceSelector();
+        var lamps = Task.Run(async () => await global::Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(selector))
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        if (!native.Select(x => x.Id).Order().SequenceEqual(lamps.Select(x => x.Id).Order()))
+            throw new Exception("Native LampArray differs from Windows SDK projection");
+        const string hid = "System.Devices.InterfaceClassGuid:=\"{4D1E55B2-F16F-11CF-88CB-001111000030}\"";
+        var comparison = Task.Run(() => LampNative.Find(deadline.Token, hid)).GetAwaiter().GetResult();
+        var expected = Task.Run(async () => await global::Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(hid))
+            .WaitAsync(deadline.Token).GetAwaiter().GetResult();
+        if (!comparison.OrderBy(x => x.Id).SequenceEqual(expected.OrderBy(x => x.Id).Select(x =>
+                new LampNative.Descriptor(x.Id, x.Name))))
+            throw new Exception("Native DeviceInformation enumeration differs from Windows SDK");
+        Console.WriteLine($"LampArray and {comparison.Length} read-only HID descriptors matched Windows SDK output.");
+#endif
+    }
+
+    private static void GenerateIcon(string path)
+    {
+        var sizes = new[] { 16, 20, 24, 32, 40, 48, 64, 128, 256 };
+        var blobs = new List<byte[]>();
+        foreach (var size in sizes)
+        {
+            var mark = new DrawingVisual();
+            using (var context = mark.RenderOpen())
+            {
+                context.PushTransform(new ScaleTransform(size / 64d, size / 64d));
+                BrandMark.Draw(context);
+                context.Pop();
+            }
+            blobs.Add(Png(mark, size, size));
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var file = new BinaryWriter(File.Create(path));
+        file.Write((short)0);
+        file.Write((short)1);
+        file.Write((short)blobs.Count);
+        int offset = 6 + 16 * blobs.Count;
+        for (var i = 0; i < blobs.Count; i++)
+        {
+            file.Write((byte)sizes[i]); file.Write((byte)sizes[i]);
+            file.Write((short)0); file.Write((short)1); file.Write((short)32);
+            file.Write(blobs[i].Length);
+            file.Write(offset);
+            offset += blobs[i].Length;
+        }
+        foreach (var blob in blobs) file.Write(blob);
+        Console.WriteLine("Generated multi-resolution icon.");
+    }
+
+    internal static byte[] Png(Visual visual, int w, int h)
+    {
+        var bitmap = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+        bitmap.Freeze();
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var bytes = new MemoryStream();
+        encoder.Save(bytes);
+        return bytes.ToArray();
+    }
+
+    private static void RenderPages()
+    {
+        var folder = Directory.CreateDirectory("artifacts/screens").FullName;
+        foreach (var appearance in new[] { Appearance.Dark, Appearance.Light })
+        {
+            Theme.Apply(appearance);
+            var preferences = new Preferences { Theme = appearance, Output = OutputKind.Preview };
+            var session = new Session(preferences);
+            var window = new MainWindow(session);
+            string[] names = ["home", "library", "automation", "devices", "settings", "screen"];
+            for (int index = 0; index < names.Length; index++)
+            {
+                window.Go(index);
+                Capture(window, Path.Combine(folder, $"{names[index]}-{appearance}.png"));
+            }
+            window.Go(0);
+            session.Edit(preferences.Presets[1].Scene);
+            Capture(window, Path.Combine(folder, $"fade-{appearance}.png"));
+            session.TogglePower();
+            Capture(window, Path.Combine(folder, $"off-{appearance}.png"));
+            session.TogglePower();
+            session.Edit(Scene.Default);
+            window.Width = 875;
+            window.Height = 588;
+            Capture(window, Path.Combine(folder, $"compact-{appearance}.png"));
+            window.Width = 1100;
+            window.Height = 748;
+            Capture(window, Path.Combine(folder, $"desktop-{appearance}.png"));
+            window.Width = 1340;
+            window.Height = 865;
+            Capture(window, Path.Combine(folder, $"large-{appearance}.png"));
+            window.ClosePanel();
+            session.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            WithConnectedDevices(appearance, (window, _) =>
+            {
+                Capture(window, Path.Combine(folder, $"sdk-{appearance}.png"));
+                var devices = (DevicesPage)window.ActivePage;
+                var board = new Inventory("ASUS", [], [], true) { SavedAura = AuraPreset.Dark };
+                devices.ApplyInventory(board);
+                Capture(window, Path.Combine(folder, $"aura-recovery-{appearance}.png"));
+                window.Width = 875;
+                window.Height = 588;
+                Capture(window, Path.Combine(folder, $"aura-recovery-compact-{appearance}.png"));
+                devices.ApplyInventory(null);
+                Capture(window, Path.Combine(folder, $"sdk-compact-{appearance}.png"));
+            });
+        }
+    }
+
+    // Exercise the real tray-to-window contract without opening hardware. This panel
+    // receives a fixed inventory and has no running owner to act on its commands.
+    internal static void WithConnectedDevices(Appearance appearance, Action<MainWindow, Session> run)
+    {
+        var id = Guid.NewGuid();
+        using var timeout = new CancellationTokenSource(5000);
+        using var pipe = PanelWire.Listen(id);
+        var pair = Task.Run(async () =>
+        {
+            var accepting = PanelWire.Accept(pipe, Environment.ProcessId, timeout.Token);
+            var client = await PanelWire.Connect(id, Environment.ProcessId, timeout.Token);
+            return (client, owner: await accepting);
+        }).GetAwaiter().GetResult();
+        using var client = pair.client;
+        using var owner = pair.owner;
+        var preferences = new Preferences { Theme = appearance, Screen = new() { Enabled = true } };
+        var headers = Enumerable.Range(1, 3).Select(i => new SdkHeader(i, i, $"zone-{i}", 3 + 120 * (i - 1), 120, 240))
+            .ToArray();
+        var board = new LightDevice("sdk-board", "ASUS ROG STRIX X870-A GAMING WIFI S", "ASUS", 363, DeviceClass.Motherboard)
+        {
+            Headers = headers,
+            Sections = [new("fixed", "Aura Mainboard", 0, 3), .. headers.Select(h =>
+                new LightSection(h.Section, $"Addressable RGB Header {h.Number}", h.First, h.Count))]
+        };
+        var packet = new PanelPacket(PanelOp.Welcome)
+        {
+            Settings = preferences, Folder = Path.GetTempPath(),
+            State = Automation.Evaluate(preferences, DateTime.Now, TimeSpan.Zero, false),
+            Devices = new(ConnectionState.Ready, "OpenRGB", [
+                new LightDevice("sdk-first", "ENE DRAM", "ENE", 8, DeviceClass.Memory) { MemoryAddress = 0x71 },
+                new LightDevice("sdk-second", "ENE DRAM", "ENE", 8, DeviceClass.Memory) { MemoryAddress = 0x73 },
+                new("sdk-gpu", "iGame GeForce RTX 5080 Ultra W OC", "Colorful", 1, DeviceClass.Graphics), board
+            ]),
+            Screen = new(true, true, "已连接  ·  320 × 240  ·  PM 51", MonitorSample.Example)
+        };
+        var view = new Session(new PanelClient(client, packet), packet);
+        var window = new MainWindow(view) { Width = 1100, Height = 760 };
+        try
+        {
+            window.Go(3);
+            run(window, view);
+        }
+        finally
+        {
+            window.ClosePanel();
+            view.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void Capture(MainWindow window, string output)
+    {
+        int w = (int)window.Width, h = (int)window.Height;
+        Checks.Arrange(window, w, h);
+        var root = window.WindowArea;
+        var picture = new DrawingVisual();
+        using (var ctx = picture.RenderOpen())
+        {
+            ctx.DrawRectangle(Theme.Get("Shell"), null, new(0, 0, w, h));
+            ctx.DrawRectangle(new VisualBrush(root) { AutoLayoutContent = false, Stretch = Stretch.None, AlignmentX = AlignmentX.Left,
+                AlignmentY = AlignmentY.Top }, null, new(0, 0, w, h));
+        }
+        File.WriteAllBytes(output, Png(picture, w, h));
+        using var captured = File.OpenRead(output);
+        var png = new PngBitmapDecoder(captured, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        if (png.Frames.Count != 1 || png.Frames[0].PixelWidth != w || png.Frames[0].PixelHeight != h)
+            throw new InvalidDataException($"Invalid screenshot for {Path.GetFileName(output)}");
+        Console.WriteLine($"{Path.GetFileName(output)}: {w}x{h}, {window.Scroller.ScrollableHeight} scrollable");
+    }
+}
