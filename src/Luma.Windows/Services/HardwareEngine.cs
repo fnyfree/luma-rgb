@@ -78,6 +78,8 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
     private async Task ShowSetupAsync(ComponentPackage package, CancellationTokenSource source)
     {
         var token = source.Token;
+        var area = package == ComponentStore.Engine ? LogArea.OpenRgbSetup : LogArea.PawnIoSetup;
+        session.Record(new(area, LogState.Start));
         try
         {
             Show("请在官方安装向导中操作。完成或取消后将重新检测。");
@@ -89,10 +91,12 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                 if (reason != null) throw new DeviceBusyException(reason);
                 await store.OpenInstallerAsync(package, token).ConfigureAwait(false);
             }, token);
+            session.Record(new(area, LogState.Closed));
             Show("请重新检测设备。");
         }
         catch (Exception e)
         {
+            session.Record(LogEvent.Failure(area, e, source.IsCancellationRequested));
             Show(e switch
             {
                 DeviceBusyException or InvalidDataException => e.Message,
@@ -125,20 +129,25 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
     private async Task ChangeAsync(bool start, CancellationTokenSource source)
     {
         var token = source.Token;
+        var stage = LogArea.Engine;
         try
         {
             if (start)
             {
+                session.Record(new(LogArea.Engine, LogState.Start));
                 int port = session.Settings.SdkPort;
                 if (session.Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb))
                     throw new DeviceBusyException("先把输出方式切换为「自动连接」或「OpenRGB SDK」。");
                 Show("正在校验本机扩展组件…");
                 var store = Store;
+                stage = LogArea.Extract;
                 string path = await Task.Run(() =>
                 {
                     CheckCurrent(port, false);
                     return store.Prepare(token);
                 }, token);
+                session.Record(new(stage, LogState.Ok));
+                stage = LogArea.Engine;
                 var reserveAura = session.Settings.Output == OutputKind.Auto &&
                     (session.Report.Sources.Any(s => s.Kind == OutputKind.Aura && s.State == ConnectionState.Ready)
                     || (session.Report.State == ConnectionState.Searching &&
@@ -153,6 +162,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                 timeout.CancelAfter(TimeSpan.FromSeconds(45));
                 _owned = await Task.Run(() => StartAndInspectAsync(path, port, reserveAura, timeout.Token), token);
                 outputs.ReserveAuraFor(reserveAura ? _owned.Id : 0);
+                session.Record(new(LogArea.Engine, LogState.Ok));
                 Show($"已在本机端口 {port} 启动。" + (reserveAura ? "已为华硕主板保留 USB 直连。" : "") +
                     "完全退出 Luma 时一并关闭。");
             }
@@ -161,11 +171,13 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                 Show("正在切回直连…");
                 using var gate = await router.PauseAsync("正在释放扩展引擎…", token);
                 await ReleaseAsync();
+                session.Record(new(LogArea.Engine, LogState.Closed));
                 Show("已关闭本次扩展引擎，设备将重新连接。");
             }
         }
         catch (Exception ex)
         {
+            session.Record(LogEvent.Failure(stage, ex, source.IsCancellationRequested));
             string message = ex switch
             {
                 OperationCanceledException when source.IsCancellationRequested => "本次切换已取消。",
@@ -194,14 +206,16 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
         var engine = OwnedEngine.Start(path, port, token, reserveAura: reserveAura);
         try
         {
+            var board = Inventory.BoardProduct();
             for (;;)
             {
                 token.ThrowIfCancellationRequested();
                 if (engine.Exited) throw new IOException($"扩展引擎已退出（0x{engine.ExitCode:X8}）。");
                 try
                 {
-                    using var sdk = await OpenRgbOutput.ConnectAsync(port, token, allowEmpty: true).ConfigureAwait(false);
-                    if (sdk.Devices.Count != 0)
+                    using var sdk = await OpenRgbOutput.ConnectAsync(port, token, allowEmpty: true, localBoard: board).ConfigureAwait(false);
+                    // Keep a confirmed, configurable but inactive board available for explicit setup.
+                    if (sdk.Devices.Count != 0 || sdk.Skipped.Any(s => Session.IsInactiveBoard(s.Device)))
                     {
                         // Some detectors return their first device before the LIST_UPDATED
                         // notification. Never hand over a snapshot invalidated during startup.
@@ -230,6 +244,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
         outputs.ReserveAuraFor(0);
         _owned.Dispose();
         _owned = null;
+        session.Record(new(LogArea.Engine, LogState.Unavailable));
         Show("扩展引擎已退出，将重新检查设备。");
         session.Inform(Status!);
     }

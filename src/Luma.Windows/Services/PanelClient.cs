@@ -6,6 +6,20 @@ namespace Luma.Windows.Services;
 internal sealed class PanelClient(PanelWire wire, PanelPacket welcome) : IHardwareEngine
 {
     private TaskCompletionSource? _action;
+    private TaskCompletionSource<string>? _log;
+    private int _logId;
+
+    internal async Task<string> ReadLogAsync()
+    {
+        if (_log != null) return await _log.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        _log = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            Send(new(PanelOp.ReadLog, ++_logId));
+            return await _log.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        finally { _log = null; }
+    }
     private EngineView? _engine = welcome.Engine;
     internal string Folder { get; private set; } = welcome.Folder ?? throw new InvalidDataException();
     internal int Revision { get; private set; }
@@ -14,6 +28,8 @@ internal sealed class PanelClient(PanelWire wire, PanelPacket welcome) : IHardwa
 
     internal void Update(PanelPacket packet)
     {
+        if (packet.Op == PanelOp.ReadLog && packet.Number == _logId && packet.Text != null)
+            _log?.TrySetResult(packet.Text);
         if (packet.Folder != null) Folder = packet.Folder;
         if (packet.Engine != null) _engine = packet.Engine;
         if (packet.Op == PanelOp.EngineDone)

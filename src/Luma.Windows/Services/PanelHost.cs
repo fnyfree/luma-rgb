@@ -229,6 +229,12 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
                 model.ConfigureHeaders(packet.Text, packet.Lengths);
                 break;
             case PanelOp.Save: model.Flush(); break;
+            case PanelOp.Record when packet.Event is { } entry:
+                model.Record(entry);
+                break;
+            case PanelOp.ReadLog:
+                _wire?.Send(new(PanelOp.ReadLog, packet.Number, model.LocalLog()));
+                break;
             case PanelOp.WatchHome: model.SetPreviewVisible(packet.Number == 1); break;
             case PanelOp.WatchScreen: WatchScreen(packet.Number == 1); break;
             case PanelOp.ReconnectScreen: model.ReconnectScreen(); break;

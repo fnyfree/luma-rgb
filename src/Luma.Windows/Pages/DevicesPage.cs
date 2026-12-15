@@ -106,10 +106,13 @@ internal sealed partial class DevicesPage : UserControl, IPage
             ConnectionState.Ready => $"已连接 {report.Devices.Count} 个灯区",
             ConnectionState.Searching => "正在检查设备",
             ConnectionState.Paused => "灯光控制已暂停",
+            ConnectionState.Unavailable when report.Skipped.Any(s => Session.IsInactiveBoard(s.Device)) => "已找到主板，灯口尚未启用",
             ConnectionState.Unavailable => "暂未连接灯光",
             _ => "仅预览"
         };
-        var subtitle = report.State == ConnectionState.Ready && Settings.Output == OutputKind.Auto && report.Sources.Count != 0
+        var subtitle = report.State == ConnectionState.Unavailable && report.Skipped.Any(s => Session.IsInactiveBoard(s.Device))
+            ? "点击「设置灯口」，填写已接线接口的灯珠数。"
+            : report.State == ConnectionState.Ready && Settings.Output == OutputKind.Auto && report.Sources.Count != 0
             ? string.Join("  ·  ", report.Sources.Where(s => s.State == ConnectionState.Ready)
                 .Select(s => HardwareSummary.Mode(s.Kind)))
             : report.Message;
@@ -241,14 +244,16 @@ internal sealed partial class DevicesPage : UserControl, IPage
         foreach (var part in device.Sections)
         {
             var header = device.Headers.FirstOrDefault(h => h.Section == part.Id);
-            string caption = header != null ? $"ARGB 接口 {header.Number}" :
+            string caption = device.Detail is "MSI" or "Gigabyte" ? part.Name :
+                header != null ? $"ARGB 接口 {header.Number}" :
                 device.Headers.Length > 0 && part.Name == "Aura Mainboard" ? "主板灯光" : part.Name;
+            string detail = $"{part.Count} 个颜色位置";
             var toggle = Switch(caption, !disabled.Contains(part.Id), enabled =>
             {
                 if (enabled) disabled.Remove(part.Id);
                 else disabled.Add(part.Id);
             });
-            prompt.Body.Children.Add(Row("Strip", caption, $"{part.Count} 个颜色位置", toggle));
+            prompt.Body.Children.Add(Row("Strip", caption, detail, toggle));
         }
         string[]? result = null;
         prompt.Validate = () =>
@@ -276,6 +281,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
         foreach (var skipped in report.Skipped)
         {
             var device = skipped.Device;
+            if (Session.IsInactiveBoard(device)) continue;
             Add(DeviceIcon(device.Category), HardwareSummary.Category(device.Category) + "  ·  " + device.Name,
                 "OpenRGB  ·  " + skipped.Reason);
         }
@@ -290,15 +296,17 @@ internal sealed partial class DevicesPage : UserControl, IPage
                 Add("Dimm", $"内存  ·  {identity}  ·  {size}", (part.Length > 0 ? part + "  ·  " : "") + "尚未取得内存灯控");
             }
         }
-        if (machine.Aura && !report.Devices.Concat(report.Skipped.Select(s => s.Device)).Any(d => d.Category == DeviceClass.Motherboard))
-            Add("Chip", "主板  ·  " + machine.Board, "ASUS Aura USB");
+        if ((machine.Aura || machine.Board.Length > 0) &&
+            !report.Devices.Concat(report.Skipped.Select(s => s.Device)).Any(d => d.Category == DeviceClass.Motherboard))
+            Add("Chip", "主板  ·  " + machine.Board, machine.Aura ? "ASUS Aura USB" :
+                "尚未取得主板灯控。可在「硬件扩展」检查 OpenRGB。");
         int indirect = report.Devices.Count(d => d.Category == DeviceClass.Graphics && d.PciDevice == null);
         foreach (var gpu in machine.Adapters.Where(g => !g.IsIntegrated).OrderByDescending(a => a.IsColorful))
         {
             if (report.Devices.Any(d => d.PciDevice == gpu.Device) || indirect-- > 0) continue;
             Add("Gpu", "显卡  ·  " + gpu.Name, gpu.IsColorful ? "可尝试七彩虹 iGame 直连。" : "驱动未提供可用灯区，可检查 OpenRGB。");
         }
-        if (rows.Children.Count == 0 && report.Devices.Count != 0) return;
+        if (rows.Children.Count == 0 && (report.Devices.Count != 0 || report.Skipped.Count != 0)) return;
         var heading = new DockPanel { Margin = new(0, 4, 0, 10) };
         var help = Button("查看接入方法", "Info", OpenHardware, "Quiet");
         DockPanel.SetDock(help, Dock.Right);
@@ -312,13 +320,21 @@ internal sealed partial class DevicesPage : UserControl, IPage
     {
         if (_reporting || Model.IsPreviewSession) return;
         _reporting = true;
-        HardwareSummary.Background? status;
-        try { status = await Task.Run(HardwareSummary.Inspect); }
+        HardwareSummary.Background status;
+        try
+        {
+            var store = Model.Engine?.Store;
+            status = await Task.Run(() => HardwareSummary.Inspect(store));
+        }
         finally { _reporting = false; }
         if (!IsVisible || !IsLoaded || !_window.IsVisible || _hardware) return;
         var report = HardwareSummary.Describe(_machine, Model.Report, Settings.Output, status,
             Model.Engine?.Running == true);
         var prompt = new Prompt(_window, "设备兼容报告", "复制报告", 510);
+        var log = Button("查看脱敏日志", "", () => ShowLog(prompt), "Quiet");
+        log.HorizontalAlignment = HorizontalAlignment.Left;
+        log.Margin = new(0, 0, 0, 10);
+        prompt.Body.Children.Add(log);
         prompt.Body.Children.Add(Text(report));
         if (prompt.ShowDialog() != true) return;
         try { Clipboard.SetText(report); Model.Inform("设备报告已复制。"); }
@@ -334,7 +350,9 @@ internal sealed partial class DevicesPage : UserControl, IPage
         try
         {
             using var timeout = new CancellationTokenSource(6500);
-            using var sdk = await OpenRgbOutput.ConnectAsync(port, timeout.Token, allowEmpty: true);
+            using var sdk = await OpenRgbOutput.ConnectAsync(port, timeout.Token, allowEmpty: true,
+                localBoard: _machine?.Board ?? Inventory.BoardProduct());
+            Model.Record(new(LogArea.Sdk, LogState.Ok, Devices: sdk.Devices.Count, Skipped: sdk.Skipped.Count));
             var labels = string.Join("、", sdk.Devices.Take(5).Select(d =>
                 HardwareSummary.DisplayName(d, null, null)).Select(n => n.Length > 64 ? n[..64] : n));
             if (port == Settings.SdkPort)
@@ -342,7 +360,9 @@ internal sealed partial class DevicesPage : UserControl, IPage
                 int memory = sdk.Devices.Count(d => d.Category == DeviceClass.Memory);
                 _probe = sdk.Devices.Count == 0 ? $"SDK v{sdk.Version} 已连接，未发现可调色的控制器。" :
                     $"SDK v{sdk.Version}  ·  {sdk.Devices.Count} 个灯区  ·  内存 {memory} 个\n{labels}";
-                if (sdk.Skipped.Count > 0) _probe += $"\n已跳过 {sdk.Skipped.Count} 个。{sdk.Skipped[0].Reason}";
+                if (sdk.Skipped.Any(s => Session.IsInactiveBoard(s.Device)))
+                    _probe += "\n已找到主板。请返回「设备 → 设置灯口」填写已接线接口的灯珠数。";
+                else if (sdk.Skipped.Count > 0) _probe += $"\n已跳过 {sdk.Skipped.Count} 个。{sdk.Skipped[0].Reason}";
                 int empty = sdk.Devices.Sum(d => d.UnconfiguredZones);
                 if (empty > 0) _probe += sdk.Devices.Any(d => d.Headers.Any(h => h.Count == 0))
                     ? $"\n{empty} 路未设长度，请在设备页设置灯口。"
@@ -351,6 +371,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
         }
         catch (Exception e)
         {
+            Model.Record(LogEvent.Failure(LogArea.Sdk, e));
             if (port == Settings.SdkPort)
                 _probe = e is OperationCanceledException ? "连接超时，请确认 SDK 服务器已启动。" : "未能读取设备列表。" + e.Message;
         }

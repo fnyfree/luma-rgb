@@ -4,10 +4,11 @@ using namespace System.IO
 using namespace System.IO.Compression
 using namespace System.Security.Cryptography
 [CmdletBinding()]
-param([Parameter(Mandatory)] [string] $Staging, [switch] $Offline, [string] $ComponentCache)
+param([Parameter(Mandatory)] [string] $Staging, [switch] $Offline, [string] $ComponentCache, [switch] $ThirdPartySources)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $env:DOTNET_PROCESSOR_COUNT = '1'
+if ($ThirdPartySources -and -not $Offline) { throw '-ThirdPartySources requires -Offline.' }
 
 $root = [Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $stagingPath = (Resolve-Path -LiteralPath $Staging).Path
@@ -67,6 +68,20 @@ function New-LumaArchive([string] $Suffix, [Collections.IDictionary] $Map) {
     Write-Host "Verified $title.zip ($($Map.Count) files)"
 }
 
+function New-LumaDistribution([string] $Variant, [Collections.IDictionary] $Items) {
+    # Use only this build's inputs, even if a previous run left extra files in dist.
+    $destination = [Directory]::CreateDirectory((Join-Path $dist $Variant)).FullName
+    $copies = @{}
+    foreach ($name in $Items.Keys) {
+        $target = Join-Path $destination $name
+        [void][Directory]::CreateDirectory([Path]::GetDirectoryName($target))
+        [File]::Copy($Items[$name], $target, $true)
+        $copies[$name] = $target
+    }
+    New-LumaArchive "win-x64-$Variant" $copies
+    $executables.Add("$(Get-LumaHash $copies['Luma.exe'])  $Variant/Luma.exe")
+}
+
 function Get-LumaRuntimePack([string] $Package) {
     $assetsFile = Join-Path $root 'src/Luma.Windows/obj/project.assets.json'
     $assets = [File]::ReadAllText($assetsFile) | ConvertFrom-Json -AsHashtable
@@ -87,11 +102,27 @@ $desktop = Get-LumaRuntimePack 'Microsoft.WindowsDesktop.App.Runtime.win-x64'
 if ($Offline) {
     if (-not $ComponentCache) { $ComponentCache = Join-Path $root '.tools/official' }
     $offlineFiles = & (Join-Path $PSScriptRoot 'components.ps1') -Cache $ComponentCache
+    $manifest = [File]::ReadAllText((Join-Path $root 'src/Luma.Windows/Hardware/Components.json')) | ConvertFrom-Json
+    $required = @('Components/manifest.json', 'licenses/OpenRGB-GPL-2.0.txt',
+        "Components/$($manifest.Engine.Name)", "Components/$($manifest.Driver.Name)")
+    foreach ($name in $required) {
+        if (-not $offlineFiles.ContainsKey($name)) { throw "Missing offline component: $name" }
+    }
+    foreach ($license in 'Hardware.txt', 'Qt.txt', 'DirectXShaderCompiler.txt') {
+        $offlineFiles["licenses/$license"] = Join-Path $root "docs/licenses/$license"
+    }
+    if ($ThirdPartySources) {
+        $upstream = & (Join-Path $PSScriptRoot 'components.ps1') -Cache $ComponentCache -Sources
+        $upstream['NOTICE.md'] = Join-Path $root 'NOTICE.md'
+        foreach ($key in $offlineFiles.Keys) {
+            if ($key.StartsWith('licenses/')) { $upstream[$key] = $offlineFiles[$key] }
+        }
+        New-LumaArchive 'third-party-sources' $upstream
+    }
 }
 
 foreach ($flavor in 'compact', 'portable') {
     $inputDirectory = Join-Path $stagingPath $flavor
-    $destination = [Directory]::CreateDirectory((Join-Path $dist $flavor)).FullName
     $items = @{
         'LICENSE' = Join-Path $root 'LICENSE'
         'NOTICE.md' = Join-Path $root 'NOTICE.md'
@@ -120,29 +151,12 @@ foreach ($flavor in 'compact', 'portable') {
         if ($binary.Name -ne 'Luma.exe' -and $binary.Extension -ne '.dll') { throw "Unexpected file $binary" }
         $items[$binary.Name] = $binary.FullName
     }
-    foreach ($name in @($items.Keys)) {
-        $target = Join-Path $destination $name
-        [void][Directory]::CreateDirectory([Path]::GetDirectoryName($target))
-        [File]::Copy($items[$name], $target, $true)
-        $items[$name] = $target
-    }
-    New-LumaArchive "win-x64-$flavor" $items
-    $executables.Add("$(Get-LumaHash $items['Luma.exe'])  $flavor/Luma.exe")
+    New-LumaDistribution $flavor $items
 
-    # Optional private kit, using the same compact executable. Keep the unmodified
-    # vendor files out of the normal releases, the source archive and all app resources.
-    if ($Offline -and $flavor -eq 'compact') {
-        $offlineItems = $items.Clone()
-        foreach ($file in $offlineFiles.Keys) { $offlineItems[$file] = $offlineFiles[$file] }
-        $dir = [Directory]::CreateDirectory((Join-Path $dist 'integrated')).FullName
-        foreach ($name in @($offlineItems.Keys)) {
-            $target = Join-Path $dir $name
-            [void][Directory]::CreateDirectory([Path]::GetDirectoryName($target))
-            [File]::Copy($offlineItems[$name], $target, $true)
-            $offlineItems[$name] = $target
-        }
-        New-LumaArchive 'win-x64-integrated' $offlineItems
-        $executables.Add("$(Get-LumaHash $offlineItems['Luma.exe'])  integrated/Luma.exe")
+    # Keep both vendor installers intact and separate from the Luma executable.
+    if ($Offline) {
+        $variant = if ($flavor -eq 'compact') { 'integrated' } else { 'full' }
+        New-LumaDistribution $variant ($items + $offlineFiles)
     }
 }
 

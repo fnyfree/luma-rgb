@@ -26,16 +26,25 @@ internal sealed record Inventory(string Board, MemoryModule[] Memory, DisplayAda
             ? inventory with { SavedAura = AuraProfile.Read().Preset } : inventory;
     }
 
+    internal static string BoardProduct()
+    {
+        try
+        {
+            return (Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS",
+                "BaseBoardProduct", "") as string)?.Trim() ?? "";
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        { return ""; }
+    }
+
     public static Inventory Read()
     {
         var memory = Modules();
         var displays = GetAdapters();
-        var board = "";
+        var board = BoardProduct();
         var aura = false;
         try
         {
-            board = Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS",
-                "BaseBoardProduct", "") as string ?? "";
             aura = AuraHid.Enumerate().Any(d => d.Compatible || d.Error is 5 or 32);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }

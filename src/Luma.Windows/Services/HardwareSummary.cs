@@ -1,6 +1,7 @@
 using System.Text;
 using Luma.Core.Hardware;
 using Luma.Windows.Hardware;
+using ServiceState = Luma.Windows.Hardware.OutputFactory.ServiceState;
 
 namespace Luma.Windows.Services;
 
@@ -9,8 +10,9 @@ internal static class HardwareSummary
     internal const string AuraDark = "华硕 Aura · 工作状态灯效已关闭";
     internal const string AuraRecovery = "在 Armoury Crate → 灯效 & Aura Sync → Aura 灯效中选「恒亮」，再恢复原输出。此设置可能影响下次开机。";
 
-    internal sealed record Background(OutputFactory.EnvironmentState Controllers,
-        OutputFactory.ServiceState SignalService, bool Trcc);
+    internal sealed record Background(OutputFactory.EnvironmentState? Controllers,
+        ServiceState SignalService, bool Trcc, ServiceState OpenRgbService, ServiceState PawnService,
+        PackageState? Engine = null, PackageState? Driver = null);
 
     internal static string DisplayName(LightDevice device, Inventory? machine, DeviceReport? report)
     {
@@ -26,16 +28,58 @@ internal static class HardwareSummary
         return $"{title}  ·  0x{address:X2}";
     }
 
-    internal static Background? Inspect()
+    // Only the report button requests this snapshot. Hashing the two installers never
+    // runs during a device refresh or as part of the controller watchdog.
+    internal static Background Inspect(ComponentStore? store)
     {
+        OutputFactory.EnvironmentState? state = null;
+        bool trcc = false;
         try
         {
-            var state = OutputFactory.Inspect();
-            return new(state, OutputFactory.Service("SignalRgb.Service"), OutputFactory.Controllers().Trcc);
+            state = OutputFactory.Inspect();
+            trcc = OutputFactory.Controllers().Trcc;
         }
         catch (Exception e) when (e is DeviceBusyException or IOException or UnauthorizedAccessException
-            or System.ComponentModel.Win32Exception or System.Security.SecurityException) { return null; }
+            or System.ComponentModel.Win32Exception or System.Security.SecurityException) { }
+        var service = OutputFactory.EngineService();
+        PackageState? InspectFile(ComponentPackage package)
+        {
+            try { return store?.Inspect(package); }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException
+                or System.Security.SecurityException or System.Security.Cryptography.CryptographicException)
+            { return PackageState.Damaged; }
+        }
+        return new(state, OutputFactory.Service("SignalRgb.Service"), trcc, service, OutputFactory.Service("PawnIO"),
+            InspectFile(ComponentStore.Engine), InspectFile(ComponentStore.Driver));
     }
+
+    internal static string ServiceLabel(ServiceState? service) => service switch
+    {
+        ServiceState.Running => "运行中", ServiceState.Absent => "未安装", ServiceState.Stopped => "已安装，未运行",
+        ServiceState.Changing => "状态变化中", ServiceState.Unknown => "状态不可读", _ => "未检测"
+    };
+
+    internal static string Connector(LightDevice device, SdkHeader header) => device.Detail switch
+    {
+        "MSI" when device.Headers.Length == 4 => header.Number == 4 ? "JAF" : $"JARGB {header.Number}",
+        "MSI" => $"JRAINBOW{header.Number}",
+        "Gigabyte" => device.Headers.Length == 3 ? $"ARGB_V2_{header.Number}" : $"D_LED{header.Number}",
+        _ => $"{header.Number} 号"
+    };
+
+    internal static string BoardVendor(LightDevice board) => board.Detail switch
+    {
+        "MSI" => "微星", "Gigabyte" => "技嘉", "ASUS" => "华硕", _ => "主板"
+    };
+
+    private static string PackageLabel(PackageState? package) => package switch
+    {
+        PackageState.Bundled => "  ·  随附离线包",
+        PackageState.Downloaded => "  ·  本机缓存",
+        PackageState.Missing => "  ·  未找到安装包",
+        PackageState.Damaged => "  ·  安装包损坏或不可读",
+        _ => ""
+    };
 
     // Explicitly compose the fields to share. Device paths, serials, SDK-provided names, free-form
     // errors and user settings can contain identifying data and are never copied into the report.
@@ -44,6 +88,8 @@ internal static class HardwareSummary
     {
         var version = typeof(App).Assembly.GetName().Version?.ToString(3);
         var edition = OutputFactory.Compact ? "精简版" : "便携版";
+        if (background is { Engine: PackageState.Bundled, Driver: PackageState.Bundled })
+            edition = OutputFactory.Compact ? "精简离线版" : "完整离线版";
         var text = new StringBuilder().AppendLine($"Luma RGB {version}  ·  {edition}")
             .AppendLine($"Windows {Environment.OSVersion.Version.Build}  ·  x64")
             .AppendLine($"模式  {Mode(output)}  ·  {State(report.State)}  ·  {report.Devices.Count} 个已连接灯区");
@@ -60,7 +106,7 @@ internal static class HardwareSummary
             foreach (var gpu in machine.Adapters)
                 text.AppendLine($"显卡  {Clean(gpu.Name)}  {gpu.Device & 65535:X4}:{gpu.Device >> 16:X4}  {gpu.Subsystem & 65535:X4}:{gpu.Subsystem >> 16:X4}");
         }
-        text.AppendLine();
+        if (report.Sources.Count > 0 || report.Devices.Count > 0 || report.Skipped.Count > 0) text.AppendLine();
         foreach (var source in report.Sources)
             text.AppendLine($"{Mode(source.Kind)}  ·  {State(source.State)}");
         foreach (var group in report.Devices.GroupBy(d => d.Category))
@@ -74,19 +120,27 @@ internal static class HardwareSummary
         var headers = report.Devices.Count(Session.IsHeader);
         if (headers > 0)
             text.AppendLine($"华硕 ARGB  ·  {headers} 路直连输出");
-        foreach (var board in report.Devices.Where(d => d.Headers.Length > 0))
+        foreach (var board in Session.ConfigurableBoards(report))
         {
-            var sizes = string.Join("、", board.Headers.Select(h => $"{h.Number} 号 {h.Count}"));
-            text.AppendLine($"华硕 ARGB  ·  灯珠数  ·  {sizes}");
+            var sizes = string.Join("、", board.Headers.Select(h => $"{Connector(board, h)} {h.Count}"));
+            text.AppendLine($"{BoardVendor(board)} ARGB  ·  灯珠数  ·  {sizes}");
         }
         if (background != null)
         {
             var state = background.Controllers;
             text.AppendLine().AppendLine("灯控程序与服务");
-            var signal = state.Signal ? "主程序运行中" : background.SignalService == OutputFactory.ServiceState.Running
-                ? "仅后台服务运行中" : "主程序未运行";
-            text.AppendLine($"SignalRGB  ·  {signal}");
-            if (state.Lighting)
+            var owner = companion ? "  ·  Luma 扩展引擎运行中" :
+                state is { OpenRgb: true, OpenRgbService: false } && background.OpenRgbService != ServiceState.Running
+                    ? "  ·  外部引擎运行中" : "";
+            text.AppendLine($"OpenRGB  ·  系统服务{ServiceLabel(background.OpenRgbService)}{PackageLabel(background.Engine)}{owner}");
+            text.AppendLine($"PawnIO  ·  驱动服务{ServiceLabel(background.PawnService)}{PackageLabel(background.Driver)}");
+            if (state != null)
+            {
+                var signal = state.Signal ? "主程序运行中" : background.SignalService == ServiceState.Running
+                    ? "仅后台服务运行中" : "主程序未运行";
+                text.AppendLine($"SignalRGB  ·  {signal}");
+            }
+            if (state is { Lighting: true })
             {
                 text.AppendLine(state.IdleGroup
                     ? "ASUS LightingService  ·  运行中  ·  同步组已关闭"
@@ -96,10 +150,7 @@ internal static class HardwareSummary
                 else if (state.Aura == AuraPreset.Static)
                     text.AppendLine("华硕 Aura  ·  工作状态预设  ·  恒亮");
             }
-            if (state.OpenRgb)
-                text.AppendLine(companion ? "OpenRGB  ·  Luma 扩展引擎运行中" :
-                    state.OpenRgbService ? "OpenRGB  ·  系统服务运行中" : "OpenRGB  ·  外部引擎运行中");
-            if (state.IGame) text.AppendLine("iGame Center  ·  正在运行");
+            if (state is { IGame: true }) text.AppendLine("iGame Center  ·  正在运行");
             if (background.Trcc) text.AppendLine("TRCC  ·  正在运行");
         }
         return text.ToString().TrimEnd();

@@ -41,6 +41,184 @@ internal static partial class OpenRgbChecks
             True(OpenRgbOutput.MatchesHeaders(device, [new(1, 1, 0, 120), new(2, 2, 120, 0), new(3, 3, 2, 2)]));
             True(!OpenRgbOutput.MatchesHeaders(device, [new(1, 1, 0, 120)]));
         });
+        test("MSI 761 connectors require the exact local board, HID ID, direct mode and complete layout", () =>
+        {
+            var data = MsiBoard();
+            var empty = OpenRgbController.Parse(data, 6, MsiModel);
+            var device = empty.Device;
+            True(empty.Reason != null && empty.Writes.Length == 0 && device.LedCount == 0);
+            Equal("MSI", device.Detail);
+            True(device.Headers.Select(h => h.Number).SequenceEqual([4, 1, 2, 3]));
+            True(device.Headers.All(h => h.Maximum == 240 && h.Count == 0));
+            var on = OpenRgbController.Parse(MsiBoard([12, 0, 240, 0]), 6, "MSI " + MsiModel);
+            True(on.Reason == null && on.Device.Id == device.Id && on.Device.LedCount == 252);
+            Equal(device.Headers[2].Section, on.Device.Sections[1].Id);
+            Equal(12, on.Device.Headers[2].First);
+            Equal(0, OpenRgbController.Parse(data, 6).Device.Headers.Length);
+            Equal(0, OpenRgbController.Parse(data, 6, "MAG B850 TOMAHAWK WIFI (MS-7E62)").Device.Headers.Length);
+            foreach (var mismatch in new[]
+            {
+                MsiBoard(vendor: "Vendor"), MsiBoard(description: "MSI Mystic Light Device (185-byte)"),
+                MsiBoard(pid: "0077"), MsiBoard(pid: "00760"), MsiBoard(lastZone: "JARGB 2"),
+                MsiBoard(lastType: 0), MsiBoard(zoneFlags: 1), MsiBoard(modeName: "Custom"),
+                MsiBoard(modeFlags: 32 | 512), MsiBoard(controllerFlags: 8), MsiBoard(controllerFlags: 2),
+                MsiBoard([0, 1, 0, 241]), MsiBoard([0, 1, 0, 0], extraColor: true), MsiBoard(extraLed: true)
+            }) Equal(0, OpenRgbController.Parse(mismatch, 6, MsiModel).Device.Headers.Length);
+        });
+        test("MSI layouts distinguish boards that share a model code and preserve the fixed IO shield", () =>
+        {
+            var standard = MsiBoard();
+            var shield = MsiBoard([0, 0, 0, 0, 10]);
+            foreach (var model in new[]
+            {
+                "B840M GAMING WIFI6E (MS-7E76)", "MAG B850 TOMAHAWK MAX WIFI (MS-7E62)",
+                "MPG B850I EDGE TI WIFI (MS-7E79)", "PRO X870-P WIFI (MS-7E47)",
+                "MAG X870E TOMAHAWK WIFI (MS-7E59)", "MEG Z890 UNIFY-X (MS-7E20)"
+            })
+            {
+                Equal(4, OpenRgbController.Parse(standard, 6, model).Device.Headers.Length);
+                Equal(0, OpenRgbController.Parse(shield, 6, model).Device.Headers.Length);
+            }
+            foreach (var unknown in new[] { "MS-7E62", "MPG B850 EDGE TI WIFI", MsiModel + " V2", "MSI MSI " + MsiModel })
+                Equal(0, OpenRgbController.Parse(standard, 6, unknown).Device.Headers.Length);
+            const string edge = "MPG X870E EDGE TI WIFI (MS-7E59)";
+            Equal(0, OpenRgbController.Parse(standard, 6, edge).Device.Headers.Length);
+            Equal(0, OpenRgbController.Parse(MsiBoard([0, 0, 0, 0, 9]), 6, edge).Device.Headers.Length);
+            var fixedOnly = OpenRgbController.Parse(shield, 6, edge);
+            True(fixedOnly.Reason == null && fixedOnly.Device.Headers.Length == 4);
+            True(fixedOnly.Device.Headers.All(h => h.Zone != 4));
+            var section = fixedOnly.Device.Sections.Single();
+            True(section.Name == "IO Shield" && section.Count == 10 && section.First == 0);
+            var extended = OpenRgbController.Parse(MsiBoard([1, 4, 5, 6, 10]), 6, edge);
+            Equal(4, extended.Device.Headers.Length);
+            Equal(16, extended.Device.Sections[^1].First);
+            Equal(section.Id, extended.Device.Sections[^1].Id);
+        });
+        test("MSI 185 validates the PID and full layout; only JRAINBOW connectors are editable", () =>
+        {
+            foreach (var (family, rgb, rainbow) in new[]
+            {
+                ("7C87 7D41 7D75 7D76 7D77 7D78 7D96 7E30", 2, 2),
+                ("7D32 7D91 7E07", 1, 3),
+                ("7C94 7D09 7D17 7D25 7D37 7D42 7D43 7D46 7D59 7D67 7D90 7D97 7D98 7D99 7E01 7E06", 1, 2)
+            })
+            foreach (var pid in family.Split(' '))
+            {
+                var data = Msi185(pid, rgb, rainbow);
+                var match = OpenRgbController.Parse(data, 6, $"Fixture (MS-{pid})");
+                True(match.Reason == null && match.Device.LedCount == rgb);
+                Equal(rgb, match.Device.Sections.Length);
+                Equal(rainbow, match.Device.Headers.Length);
+                for (int i = 0; i < rainbow; i++)
+                {
+                    var header = match.Device.Headers[i];
+                    Equal(i + rgb, header.Zone);
+                    Equal(i + 1, header.Number);
+                    Equal(i == 0 ? 200 : 240, header.Maximum);
+                }
+            }
+            foreach (var wrong in new[]
+            {
+                Msi185("7D76"), Msi185("7D750"), Msi185("7D75", 1, 3), Msi185("7D75", 1, 2),
+                Msi185(lastName: "JCORSAIR"), Msi185(max: 240), Msi185(firstLength: 201),
+                Msi185(fixedFlags: 62), Msi185(flags: 544), Msi185(modes: 22), Msi185(vendorId: "0db0")
+            }) Equal(0, OpenRgbController.Parse(wrong, 6, Tomahawk).Device.Headers.Length);
+            Equal(0, OpenRgbController.Parse(Msi185("7E28"), 6, "PRO A620M-B (MS-7E28)").Device.Headers.Length);
+        });
+        asyncTest("MSI 185 resizing reads back JRAINBOW while preserving both fixed JRGB zones", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var board = Msi185();
+            var info = OpenRgbController.Parse(board, 6, Tomahawk).Device;
+            True(!OpenRgbOutput.MatchesHeaders(info, [new(2, 1, 0, 201), new(3, 2, 0, 0)]));
+            True(!OpenRgbOutput.MatchesHeaders(info, [new(0, 1, 1, 0), new(3, 2, 0, 0)]));
+            var set = OpenRgbOutput.SetHeaderLengthsAsync(peer.Port, info.Id,
+                [new(2, 1, 0, 200), new(3, 2, 0, 0)], peer.Token, Tomahawk);
+            await peer.Accept(board);
+            var active = Msi185(firstLength: 200);
+            await peer.Resize(2, 200, active);
+            await peer.Accept(active);
+            await set;
+            await peer.ExpectClosed();
+            var configured = OpenRgbController.Parse(active, 6, Tomahawk).Device;
+            Equal(202, configured.LedCount);
+            Equal(2, configured.Headers[0].First);
+            True(configured.Sections.Take(2).SequenceEqual(info.Sections));
+        });
+        asyncTest("An inactive MSI board stays skipped and never receives a frame", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var connect = OpenRgbOutput.ConnectAsync(peer.Port, peer.Token, localBoard: MsiModel);
+            await peer.Accept(MsiBoard(), BoardOrRam(address: "0x71"));
+            using var sdk = await connect;
+            True(!sdk.OnlyMemory && !sdk.ExcludesMotherboards && sdk.Devices.Single().Category == DeviceClass.Memory);
+            Equal(4, sdk.Skipped.Single().Device.Headers.Length);
+            var frame = sdk.ApplyAsync(Rgb.White, [], HeaderPhase.Colors, peer.Token);
+            await peer.Expect(2, 1100);
+            await peer.Expect(2, 1050);
+            await frame;
+        });
+        asyncTest("MSI fan identification uses JARGB 1–3 and JAF as port 4 while respecting exclusions", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var connect = OpenRgbOutput.ConnectAsync(peer.Port, peer.Token, localBoard: MsiModel);
+            await peer.Accept(MsiBoard([2, 1, 0, 3]));
+            using var sdk = await connect;
+            var board = sdk.Devices.Single();
+            var frame = sdk.ApplyAsync(Rgb.White, [board.Headers[1].Section], HeaderPhase.Colors, peer.Token);
+            await peer.Expect(1, 1100);
+            var bytes = await peer.Expect(1, 1050);
+            await frame;
+            Equal(6 + 6 * 4, bytes.Length);
+            for (int i = 0; i < 6; i++)
+            {
+                int p = 6 + 4 * i;
+                var expected = i == 2 ? Rgb.Black :
+                    AuraProtocol.HeaderColor(i < 2 ? (byte)3 : (byte)2, HeaderPhase.Colors, default);
+                Equal(expected, new Rgb(bytes[p], bytes[p + 1], bytes[p + 2]));
+            }
+        });
+        asyncTest("Explicit MSI edits verify activation and the return to all ports disabled", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var empty = MsiBoard();
+            var on = MsiBoard([0, 0, 36, 0]);
+            var id = OpenRgbController.Parse(empty, 6, MsiModel).Device.Id;
+            var enable = OpenRgbOutput.SetHeaderLengthsAsync(peer.Port, id, MsiChange(0, 36), peer.Token, MsiModel);
+            await peer.Accept(empty);
+            await peer.Resize(2, 36, on);
+            await peer.Accept(on);
+            await enable;
+            await peer.ExpectClosed();
+            var disable = OpenRgbOutput.SetHeaderLengthsAsync(peer.Port, id, MsiChange(36, 0), peer.Token, MsiModel);
+            await peer.Accept(on);
+            await peer.Resize(2, 0);
+            await peer.Accept(MsiBoard(zoneFlags: 62 | 4096));
+            await disable;
+            await peer.ExpectClosed();
+        });
+        asyncTest("MSI edits reject conflicting identities, changed layouts, missing readback and excess lengths", async () =>
+        {
+            var data = MsiBoard();
+            var id = OpenRgbController.Parse(data, 6, MsiModel).Device.Id;
+            foreach (var error in new[] { "duplicate", "mixed", "stale", "size", "readback" })
+            {
+                using var peer = new HeaderPeer();
+                var set = OpenRgbOutput.SetHeaderLengthsAsync(peer.Port, id, MsiChange(0, error == "size" ? 241 : 1),
+                    peer.Token, MsiModel);
+                if (error == "duplicate") await peer.Accept(data, data);
+                else if (error == "mixed") await peer.Accept(data, MsiBoard([0, 0, 1, 0]));
+                else if (error == "stale") await peer.Accept(MsiBoard([1, 0, 0, 0]));
+                else await peer.Accept(data);
+                if (error == "readback")
+                {
+                    await peer.Resize(2, 1);
+                    await peer.Accept(data);
+                }
+                await ThrowsAsync<IOException>(() => set);
+                await peer.ExpectClosed();
+            }
+        });
         asyncTest("A targeted memory update never selects a peer or sends it black", async () =>
         {
             using var peer = new HeaderPeer();
@@ -160,6 +338,89 @@ internal static partial class OpenRgbChecks
                 await peer.ExpectClosed();
             }
         });
+    }
+
+    private const string Tomahawk = "MAG B650 TOMAHAWK WIFI (MS-7D75)";
+    private static byte[] Msi185(string pid = "7D75", int fixedCount = 2, int rainbow = 2,
+        string? lastName = null, int max = 200, int firstLength = 0, int fixedFlags = 0, int flags = 32,
+        int modes = 23, string vendorId = "1462")
+    {
+        using var buffer = new MemoryStream();
+        using var w = new BinaryWriter(buffer);
+        w.Write(0); w.Write(0);
+        Text(w, "MYSTIC LIGHT"); Text(w, "MSI"); Text(w, "MSI Mystic Light Device (185-byte)");
+        Text(w, ""); Text(w, ""); Text(w, $@"HID: \\?\hid#vid_{vendorId}&pid_{pid}#fixture");
+        w.Write((ushort)modes); w.Write(1);
+        for (int i = 0; i < modes; i++)
+        {
+            Text(w, i switch { 0 => "Direct", 1 => "Static", _ => $"Preset {i}" });
+            w.Write(i == 0 ? flags : 304);
+            w.Write(new byte[9 * 4]); w.Write(1); w.Write((ushort)0);
+        }
+        w.Write((ushort)(fixedCount + rainbow));
+        for (int i = 0; i < fixedCount + rainbow; i++)
+        {
+            bool editable = i >= fixedCount;
+            int index = i - fixedCount + 1;
+            string name = editable ? $"JRAINBOW{index}" : $"JRGB{i + 1}";
+            Text(w, index == rainbow ? lastName ?? name : name);
+            w.Write(editable ? 1 : 0); w.Write(editable ? 0 : 1);
+            w.Write(!editable ? 1 : index == 1 ? max : 240);
+            w.Write(!editable ? 1 : index == 1 ? firstLength : 0);
+            w.Write((ushort)0); w.Write((ushort)0);
+            w.Write(!editable ? fixedFlags : index == 1 && firstLength > 0 ? 4158 : 62);
+            w.Write(-1); w.Write((ushort)0); Text(w, "");
+        }
+        int count = fixedCount + firstLength;
+        w.Write((ushort)count);
+        for (int i = 0; i < count; i++) Text(w, "LED");
+        w.Write((ushort)count); w.Write(new byte[4 * count]);
+        w.Write((ushort)0); w.Write(1); Text(w, ""); w.Write(0);
+        var bytes = buffer.ToArray();
+        BitConverter.GetBytes(bytes.Length).CopyTo(bytes, 0);
+        return bytes;
+    }
+
+    private const string MsiModel = "MPG B850 EDGE TI WIFI (MS-7E62)";
+    private static HeaderLength[] MsiChange(int before, int after) =>
+        [new(0, 4, 0, 0), new(1, 1, 0, 0), new(2, 2, before, after), new(3, 3, 0, 0)];
+
+    // Synthetic SDK 6 descriptor. The USB name does not identify the motherboard model.
+    private static byte[] MsiBoard(int[]? lengths = null, string vendor = "MSI",
+        string description = "MSI Mystic Light Device (761-byte)", string pid = "0076", string lastZone = "JARGB 3",
+        int lastType = 1, int zoneFlags = 62, string modeName = "Direct", int modeFlags = 32, int controllerFlags = 1,
+        bool extraColor = false, bool extraLed = false)
+    {
+        lengths ??= [0, 0, 0, 0];
+        using var buffer = new MemoryStream();
+        using var w = new BinaryWriter(buffer);
+        w.Write(0); w.Write(0);
+        Text(w, "Micro Star International MYSTIC LIGHT"); Text(w, vendor); Text(w, description);
+        Text(w, ""); Text(w, ""); Text(w, @"HID: \\?\hid#vid_0db0&pid_" + pid + "#fixture");
+        w.Write((ushort)1); w.Write(0); Text(w, modeName); w.Write(modeFlags);
+        w.Write(new byte[9 * 4]); w.Write(1); w.Write((ushort)0);
+        string[] names = ["JAF", "JARGB 1", "JARGB 2", lastZone, "IO Shield"];
+        w.Write((ushort)lengths.Length);
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            Text(w, names[i]);
+            w.Write(i == 4 ? 0 : i == 3 ? lastType : 1);
+            w.Write(i == 4 ? 10 : 0); w.Write(i == 4 ? 10 : 240); w.Write(lengths[i]);
+            w.Write((ushort)0); w.Write((ushort)0);
+            w.Write(i == 4 ? 0 : zoneFlags | (lengths[i] > 0 ? 4096 : 0));
+            w.Write(-1); w.Write((ushort)0); Text(w, "");
+        }
+        int colors = lengths.Sum();
+        w.Write((ushort)(colors + (extraLed ? 1 : 0)));
+        for (int i = 0; i < lengths.Length; i++)
+            for (int j = 1; j <= lengths[i]; j++) Text(w, $"{names[i]}, LED {j}");
+        if (extraLed) Text(w, "extra");
+        if (extraColor) colors++;
+        w.Write((ushort)colors); w.Write(new byte[4 * colors]);
+        w.Write((ushort)0); w.Write(controllerFlags); Text(w, ""); w.Write(0);
+        var bytes = buffer.ToArray();
+        BitConverter.GetBytes(bytes.Length).CopyTo(bytes, 0);
+        return bytes;
     }
 
     // Sanitized SDK 6 layouts, with no hardware path, serial or user-specific name.

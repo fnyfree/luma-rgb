@@ -70,14 +70,15 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         }
     }
 
-    public static async Task<OpenRgbOutput> ConnectAsync(int port, CancellationToken cancellation, bool allowEmpty = false)
+    public static async Task<OpenRgbOutput> ConnectAsync(int port, CancellationToken cancellation, bool allowEmpty = false,
+        string? localBoard = null)
     {
         var client = new OpenRgbOutput();
         try
         {
             await client._socket.ConnectAsync(IPAddress.Loopback, port, cancellation).ConfigureAwait(false);
             client._stream = client._socket.GetStream();
-            await client.DiscoverAsync(cancellation).ConfigureAwait(false);
+            await client.DiscoverAsync(cancellation, localBoard).ConfigureAwait(false);
             if (!allowEmpty && client.Devices.Count + client.Skipped.Count == 0)
                 throw new IOException("引擎已连接，尚未发现设备。请检查硬件权限或驱动。");
             if (client.Version >= 6) client.StartReader();
@@ -91,7 +92,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         catch { client.Dispose(); throw; }
     }
 
-    private async Task DiscoverAsync(CancellationToken ct)
+    private async Task DiscoverAsync(CancellationToken ct, string? localBoard)
     {
         await SendAsync(0, 40, BitConverter.GetBytes(6), ct).ConfigureAwait(false);
         Version = Math.Min(6, Number(await ReceiveAsync(0, 40, ct).ConfigureAwait(false)));
@@ -132,7 +133,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             await AckAsync(id, 1, ct).ConfigureAwait(false);
             if ((remaining -= body.Length) < 0) throw new InvalidDataException("设备列表过大。");
             OpenRgbController controller;
-            try { controller = OpenRgbController.Parse(body, Version); }
+            try { controller = OpenRgbController.Parse(body, Version, localBoard); }
             catch (Exception e) when (e is EndOfStreamException or InvalidDataException)
             {
                 // Packet boundaries and ACK have already been verified. This descriptor alone is unusable.
@@ -155,7 +156,11 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 Sections = device.Sections.Select(s => s with { Id = $"{s.Id}-{copies}" }).ToArray(),
                 Headers = []
             };
-            if (controller.Reason != null) _skipped.Add(new(device, controller.Reason));
+            if (controller.Reason != null)
+            {
+                _skipped.Add(new(device, controller.Reason));
+                if (device.Headers.Length > 0) _inactiveBoards.Add(new(id, device, []));
+            }
             else _endpoints.Add(new(id, device, controller.Writes));
         }
         // An identity collision cannot be resolved safely on a later, fresh SDK connection.
@@ -164,6 +169,13 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             var endpoint = _endpoints[i];
             if (endpoint.Info.Headers.Length != 0 && keyCounts[endpoint.Info.Id] > 1)
                 _endpoints[i] = endpoint with { Info = endpoint.Info with { Headers = [] } };
+        }
+        _inactiveBoards.RemoveAll(board => keyCounts[board.Info.Id] > 1);
+        for (int i = 0; i < _skipped.Count; i++)
+        {
+            var skipped = _skipped[i];
+            if (skipped.Device.Headers.Length > 0 && keyCounts[skipped.Device.Id] > 1)
+                _skipped[i] = skipped with { Device = skipped.Device with { Headers = [] } };
         }
         Snapshot();
     }

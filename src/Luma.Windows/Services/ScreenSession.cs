@@ -23,6 +23,8 @@ internal sealed partial class Session
         _dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
         {
             if (_disposed || Interlocked.Exchange(ref _screenDelivery, null) is not { } latest) return;
+            if (Screen.Connected != latest.Connected || Screen.Found != latest.Found)
+                Record(new(LogArea.Display, latest.Connected ? LogState.Ok : latest.Found ? LogState.Paused : LogState.Missing));
             Screen = latest;
             ScreenChanged?.Invoke();
         });

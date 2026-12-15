@@ -34,7 +34,8 @@ internal static class Program
                 if (four != 0) process.ProcessorAffinity = (nint)four;
                 if (args.Contains("--verify-components"))
                 {
-                    ComponentChecks.Verify(args[Array.IndexOf(args, "--verify-components") + 1], args.Contains("--no-detect-test"));
+                    ComponentChecks.Verify(args[Array.IndexOf(args, "--verify-components") + 1], args.Contains("--no-detect-test"),
+                        args.Contains("--verify-downloads"));
                     return 0;
                 }
                 if (Array.IndexOf(args, "--screen-suite") is int start && start >= 0)
@@ -234,7 +235,7 @@ internal static class Program
             Capture(window, Path.Combine(folder, $"large-{appearance}.png"));
             window.ClosePanel();
             session.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            WithConnectedDevices(appearance, (window, _) =>
+            WithConnectedDevices(appearance, (window, view) =>
             {
                 Capture(window, Path.Combine(folder, $"sdk-{appearance}.png"));
                 var devices = (DevicesPage)window.ActivePage;
@@ -246,8 +247,27 @@ internal static class Program
                 Capture(window, Path.Combine(folder, $"aura-recovery-compact-{appearance}.png"));
                 devices.ApplyInventory(null);
                 Capture(window, Path.Combine(folder, $"sdk-compact-{appearance}.png"));
+                ShowEmptyMsi(window, view);
+                Capture(window, Path.Combine(folder, $"msi-setup-{appearance}.png"));
             });
         }
+    }
+
+    internal static void ShowEmptyMsi(MainWindow window, Session view)
+    {
+        var page = (DevicesPage)window.ActivePage;
+        var board = new LightDevice("sdk-msi", "MSI Mystic Light", "MSI", 0, DeviceClass.Motherboard)
+        {
+            UnconfiguredZones = 4,
+            Headers = [new(0, 4, "jaf", 0, 0, 240), new(1, 1, "j1", 0, 0, 240),
+                new(2, 2, "j2", 0, 0, 240), new(3, 3, "j3", 0, 0, 240)]
+        };
+        page.ApplyInventory(new("MPG B850 EDGE TI WIFI (MS-7E62)", [], [], false));
+        view.Receive(new(PanelOp.Devices)
+        {
+            Devices = new(ConnectionState.Unavailable, "请填写已连接接口的灯珠数。", [])
+            { Skipped = [new(board, "灯口均未启用。请在「设置灯口」选择已连接的接口。")] }
+        });
     }
 
     // Exercise the real tray-to-window contract without opening hardware. This panel

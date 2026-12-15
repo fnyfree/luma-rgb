@@ -1,33 +1,50 @@
 # Luma RGB
 
-在 Windows 11 上管理机箱灯光和利民水冷屏。选一个颜色，设置工作时段、空闲和锁屏规则，再把窗口收到托盘。无需登录，日常可离线运行，默认不安装驱动或服务。
+在 Windows 11 上统一管理主板、内存、显卡、风扇灯和利民水冷屏。选一套配色，设好工作时段和空闲规则，关上窗口就能在托盘里运行。无需登录，日常可离线使用。
 
+**[下载 1.2.5 完整离线版 · Windows x64](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-full.zip)**　[全部版本与更新说明](https://github.com/fnyfree/luma-rgb/releases/tag/v1.2.5)　[硬件兼容表](docs/HARDWARE.md)　[快速开始](docs/快速开始.md)
 
-**Windows 11 x64** · **C# / WPF** · **简体中文** · **MIT**
+![Luma RGB 灯光面板，冰川蓝常亮 75%](docs/images/home.png)
 
-> 📖 **开发初衷**：受够了多套灯控全家桶？点这里看 **[为什么我要开发 Luma RGB？（实测 ~24 MB 常驻）](docs/为什么开发Luma.md)**
+[为什么做 Luma RGB](docs/为什么开发Luma.md) · [1.2.5 更新记录](docs/releases/v1.2.5.md) · [源码构建](#从源码构建) · C# / WPF · MIT
 
-![深色模式下的灯光面板，冰川蓝常亮 75%](docs/images/home.png)
+## 选择下载包
 
-## 开始使用
+**新电脑或发给朋友，选 `full`。** 它包含 .NET 桌面运行时、OpenRGB 1.1 和 PawnIO 2.2.0 官方安装包。打开 Luma 不会自动安装驱动或系统服务。已有可用接口时，可以直接调色。
 
-将发布包解压到固定目录，双击 `Luma.exe`。首次运行会尝试自动连接，已保存的输出方式会保留。要先体验界面，可以用 `Luma.exe --preview`，这次会话不会连接设备或写入配置。
+| Windows x64 下载 | 下载大小（约） | .NET 10 桌面运行时 | OpenRGB 和 PawnIO 安装包 |
+| --- | ---: | --- | --- |
+| [**完整离线版** `full`](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-full.zip) | 92 MiB | 自带 | 自带 |
+| [便携版 `portable`](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-portable.zip) | 67 MiB | 自带 | 按需获取 |
+| [精简离线版 `integrated`](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-integrated.zip) | 25 MiB | 需预装 | 自带 |
+| [精简版 `compact`](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-compact.zip) | 0.55 MiB | 需预装 | 按需获取 |
 
-| 版本 | 适用场景 | 依赖与输出 |
-| --- | --- | --- |
-| `compact` 精简版 | 已有 [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0) | 单个 EXE 即可使用全部内置接口和水冷屏功能 |
-| `portable` 便携版 | 没有安装运行时 | 自带运行时，请保留 EXE 旁边的 DLL |
-| `integrated` 本机离线包 | 希望在无网络环境下接入更多硬件 | 精简版附带 OpenRGB 与 PawnIO 官方文件，仍需 .NET 10 桌面运行时。可将 `Components` 放在便携版 EXE 旁 |
+四种包的灯控功能相同。精简版可单独使用 `Luma.exe`，需安装 [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0)。[ZIP 校验值](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/SHA256SUMS.txt) · [主程序校验值](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/EXECUTABLES.sha256) · [第三方说明](NOTICE.md)
 
-三种版本的灯控功能相同。正常启动不联网。只有在「设备 → 硬件扩展」点选下载并确认后，Luma 才会从固定官方来源取回对应组件。启动、安装与随应用启动均需另行选择。
+## 第一次使用
 
-常驻托盘只需要一个 Luma 进程。面板失去焦点时暂停电脑端动态预览，硬件继续运行。关闭到托盘约 2 秒后，若没有正在导入的素材或下载任务，窗口进程会退出，释放预览与解码资源。要同时停止灯控和水冷屏，请选「完全退出」。
+1. **完整解压**到固定目录，保留随包提供的 DLL 和 `Components` 文件夹。双击 `Luma.exe`，查看左下角的连接状态。只想看界面时可以运行 `Luma.exe --preview`，本次不连接设备、不保存设置。
+2. **选择灯效**。在「灯光」调整颜色和亮度。若显示「输出已暂停」，请从 SignalRGB 的托盘菜单正常退出，再点「设备 → 重新连接」。
+3. **收到托盘**。关闭窗口后灯光与水冷屏继续工作。点任务栏右侧的 ∧ 查找图标，或再运行同一版本打开面板。要停止输出，在「设置」或托盘菜单选择「完全退出」。
 
-图标通常在任务栏右侧的 ∧ 里。也可以再次打开同一版本唤起面板。Windows 拒绝添加托盘图标时，关闭面板会改为最小化到任务栏。升级前先在旧版的「设置」里完全退出，确认配置位置，详见[快速开始](docs/快速开始.md)。
+**从 1.2.4 升级**　先在「设置 → 配置目录」备份配置，特别是程序旁的 `Data`。完全退出旧版后再换包。如果更换了程序路径，重新设置登录启动。1.2.4 的 `portable` 只自带 .NET。新包打开后，「设备 → 设备报告」首行显示「完整离线版」即表示两个随包组件都已通过校验。
 
-**先看左下角的连接状态。** 发现 SignalRGB 主程序时，Luma 会暂停输出。从 SignalRGB 托盘菜单正常退出后，Luma 会重新检测并发送当前有效的灯效。也可以点「设备 → 重新连接」。
+### 显示 0 个灯区怎么办
 
-### 我的设备可以用吗
+1. 打开「设备 → 硬件扩展」。已有 OpenRGB 服务时点「检查接口」。没有引擎时，完整离线版可直接点「启动引擎」。扫描可能短暂改变灯效。
+2. 已找到主板、灯口还未启用时，在「设备 → 设置灯口」填写实际连接的灯珠数，未接的口保留 0。保存后点「测试风扇灯」检查接线。
+3. 仍未连接时，可在「硬件扩展 → 脱敏日志」预览、复制或保存最近 80 条事件。日志保留在内存中，完全退出后清空。需要排查具体型号时，再选择「设备报告」，分享前请先核对内容。
+
+<details>
+<summary>查看微星 B850 灯口设置示例</summary>
+
+![微星灯口尚未启用时，设备页仍显示设置灯口按钮](docs/images/msi-setup.png)
+
+图中使用模拟的 MPG B850 EDGE TI WIFI（MS-7E62）布局。实际可用性取决于 OpenRGB 能否识别控制器及其分区。参见[主板灯口兼容表](docs/HARDWARE.md#主板灯口兼容表)。
+
+</details>
+
+## 我的设备可以用吗
 
 ![设备页示例。两条内存、显卡、主板分区和水冷屏使用模拟清单展示。](docs/images/devices.png)
 
@@ -37,7 +54,7 @@
 - 实测两条光威 DDR5 经 PawnIO 和 OpenRGB 1.1 系统服务接入，每条有 8 个可写位置。设备页用控制器地址区分同名内存，地址不能代表物理插槽。主板、显卡和内存可同时使用一个场景，也可以逐项关灯。
 - 风扇开机时亮、进入 Windows 后熄灭，先看「设备」上方有无华硕 Aura 提示。在 X870-A 实机上，原厂工作状态灯效从「黑暗（关闭）」改为「恒亮」后，风扇恢复了 Luma 渐变。详见[华硕风扇排查步骤](docs/HARDWARE.md#风扇不跟随时)。
 - 风扇不跟随时，在「设备」里点「测试风扇灯」。华硕直连和兼容的 OpenRGB 主板都可测试。第 1 至 4 路分别显示红、绿、蓝、黄 30 秒，再一起熄灭 10 秒，随后恢复。测试不调整转速。
-- 若兼容华硕主板的灯口长度为 0，点「设置灯口」填写每路灯珠数。只有确认后才会更改 OpenRGB 保存的长度。点设备开关旁的齿轮可分别启用或关闭多个完整分区。
+- 华硕、微星和技嘉部分主板可在「设置灯口」填写各接口的灯珠数。已接入 OpenRGB 且所有灯口都为 0 时，匹配的主板仍可设置。只有确认后才会更改长度。新增型号的验证范围见[灯口兼容表](docs/HARDWARE.md#主板灯口兼容表)。
 - OpenRGB SDK 兼容协议 1–6，按控制器能力选择直接调色、安全的固定色或分区颜色。需要频繁写入设备存储、隐藏或无法调色的模式会显示跳过原因。新设备仍需核对型号、驱动和实际灯效。
 - [设备兼容与排障](docs/HARDWARE.md) 区分了实机结果、协议测试和待验证设备。提交新型号前可从「设备 → 设备报告」查看并复制兼容信息，程序不会自动上传。
 
@@ -56,7 +73,7 @@
 - **调色**　拖动色轮，输入 HEX 或 RGB，选常亮、呼吸、双色渐变或光谱。上方的桌面插图会跟随颜色变化。插图展示整体效果，实际灯区以「设备」页为准。
 - **关灯**　点右上角总开关，或在应用内按 `Ctrl+L`。手动关灯之后，键鼠活动、解锁和定时规则都不会自行开灯。
 - **存场景**　按 `Ctrl+S` 保存。再次保存同名场景会更新引用它的时段。导入遇到同名场景会自动加序号，保留原场景。
-- **常驻托盘**　左键打开面板，中键开关灯，右键选亮度、场景、倒计时或退出。登录时启动默认关闭，在「设置」中手动开启即可静默进入托盘。
+- **常驻托盘**　关窗约 2 秒后，若没有导入或下载任务，面板进程会退出。左键打开面板，中键开关灯，右键选亮度、场景、倒计时或退出。登录时启动默认关闭，在「设置」中手动开启即可静默进入托盘。
 - **只在本机保存**　「设置 → 配置目录」打开实际保存位置。首次写入依次尝试 `%LOCALAPPDATA%\LumaRGB`、`%APPDATA%\LumaRGB` 和程序旁的 `Data`。程序原子替换 `settings.json` 并保留备份。使用 `Data` 时，移动或删除程序前记得一起备份。导出场景不包含设备标识、端口、启动项或定时计划。
 
 ### 给工作日安排一套灯光
@@ -103,15 +120,13 @@ pwsh -NoProfile -File .\scripts\build.ps1
 pwsh -NoProfile -File .\scripts\build.ps1 -Package -Render
 ```
 
-`dist/compact` 和 `dist/portable` 存放可运行的版本。`dist/SHA256SUMS.txt` 对应 ZIP，`dist/EXECUTABLES.sha256` 对应各版本的主程序。打包后会逐项读回并核对 SHA-256。本机整合包需要显式使用 `-Offline` 并提前准备组件，默认构建和源码包都不含第三方安装器。
+`dist/compact` 和 `dist/portable` 存放可运行的版本。`dist/SHA256SUMS.txt` 对应 ZIP，`dist/EXECUTABLES.sha256` 对应各版本的主程序。打包后会逐项读回并核对 SHA-256。生成 `full` 和 `integrated` 时，按[离线打包步骤](docs/RELEASING.md#离线包)准备组件并指定 `-Offline`。默认构建和源码包都不含第三方安装器。
 
 默认构建没有数字签名，Windows 可能显示「Windows 已保护你的电脑」或「未知发布者」。校验哈希可以检查文件一致性，无法证明发布者身份。项目支持使用现有证书签名，也可为 Microsoft Store 准备 MSIX。商店打包检查不会安装或上传应用。详见[发布指南](docs/RELEASING.md)。
 
-## 顺手点一颗 ⭐
+## 参与项目
 
-如果 Luma RGB 刚好帮你把桌面灯光管得安安静静、省心又好看，欢迎顺手在右上角点一颗 ⭐ Star 呀～你的每一颗小星星，都是我们继续打磨细节、适配更多设备的超大动力。
-
-If Luma RGB keeps your desk lighting clean and effortless, a ⭐ Star in the top-right corner would truly make our day — every star keeps us polishing and adding support for more devices!
+欢迎在 [Issues](https://github.com/fnyfree/luma-rgb/issues) 反馈新板型或实测结果。请附上版本、连接方式和可复现的步骤。先分享脱敏日志，检查过设备报告后再按需补充型号。如果 Luma 对你有帮助，欢迎给项目点一颗 Star。
 
 [测试方法与边界](docs/TESTING.md) · [快速开始](docs/快速开始.md) · [参与开发](CONTRIBUTING.md) · [第三方说明](NOTICE.md) · [MIT 许可](LICENSE)
 

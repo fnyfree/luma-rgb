@@ -3,6 +3,7 @@
 param(
     [switch] $Package,
     [switch] $Offline,
+    [switch] $ThirdPartySources,
     [string] $ComponentCache,
     [switch] $Render,
     [switch] $Profile,
@@ -15,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $IsWindows) { throw 'WPF builds and desktop checks require Windows.' }
 if ($Offline -and -not $Package) { throw '-Offline requires -Package.' }
+if ($ThirdPartySources -and -not $Offline) { throw '-ThirdPartySources requires -Offline.' }
 if ($ComponentCache -and -not $Offline) { throw '-ComponentCache requires -Offline.' }
 
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -112,9 +114,15 @@ try {
         $archive = @('-NoProfile', '-File', 'scripts/package.ps1', '-Staging', $staging)
         if ($Offline) {
             $archive += '-Offline'
+            if ($ThirdPartySources) { $archive += '-ThirdPartySources' }
             if ($ComponentCache) { $archive += @('-ComponentCache', $ComponentCache) }
         }
         Invoke-LumaProcess 1 $pwshPath $archive
+        if ($Offline) {
+            # Exercise the shipped files, including offline extraction, without starting the engine.
+            $components = Join-Path $root 'dist/full/Components'
+            Invoke-LumaProcess 4 $sdk @($desktopTests, '--verify-components', $components)
+        }
     }
     Write-Host 'Luma checks passed.'
 } finally {

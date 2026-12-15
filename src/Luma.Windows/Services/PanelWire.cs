@@ -15,7 +15,8 @@ internal enum PanelOp
 {
     Welcome, Ready, Show, Hide, Close, Exit, Notice, State, Devices, Screen, Color, Minute,
     Edit, Refresh, Save, WatchHome, WatchScreen, ReconnectScreen, ToggleClip, Seek, RestartClip, Theme,
-    StartEngine, StopEngine, InstallEngine, InstallDriver, CancelEngine, EngineDone, HeaderTest, ConfigureHeaders
+    StartEngine, StopEngine, InstallEngine, InstallDriver, CancelEngine, EngineDone, HeaderTest, ConfigureHeaders,
+    Record, ReadLog
 }
 
 internal sealed record PanelPosition(int Page, double Left, double Top, double Width, double Height, bool Maximized);
@@ -37,6 +38,7 @@ internal sealed record PanelPacket(PanelOp Op,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public HeaderPhase HeaderTest { get; init; }
     public HeaderLength[]? Lengths { get; init; }
+    public LogEvent? Event { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool ChangingHeaders { get; init; }
     public EngineView? Engine { get; init; }

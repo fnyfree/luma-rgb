@@ -11,6 +11,7 @@ using Luma.Windows.Controls;
 using Luma.Windows.Hardware;
 using Luma.Windows.Pages;
 using Luma.Windows.Services;
+using ServiceState = Luma.Windows.Hardware.OutputFactory.ServiceState;
 
 namespace Luma.DesktopTests;
 
@@ -142,16 +143,59 @@ internal static class Checks
         Require(headerReport.Contains("1 号 120、2 号 0、3 号 120") && !headerReport.Contains("private") &&
             !headerReport.Contains("0x71") && !headerReport.Contains("直连输出"),
             "SDK diagnostics list configured lengths without leaking addresses or claiming direct USB");
+        var msi = mainboard with
+        {
+            Detail = "MSI", LedCount = 96, UnconfiguredZones = 2,
+            Headers = [new(0, 4, "private-d", 0, 60, 240), new(1, 1, "private-a", 60, 36, 240),
+                new(2, 2, "private-b", 96, 0, 240), new(3, 3, "private-c", 96, 0, 240)]
+        };
+        var msiReport = HardwareSummary.Describe(null, new(ConnectionState.Ready, "", [msi]), OutputKind.Auto);
+        Require(msiReport.Contains("微星 ARGB  ·  灯珠数  ·  JAF 60、JARGB 1 36、JARGB 2 0、JARGB 3 0") &&
+            !msiReport.Contains("华硕") && !msiReport.Contains("private"), "MSI header labels and lengths are anonymous");
+        var inactive = msi with { LedCount = 0, Headers = msi.Headers.Select(h => h with { First = 0, Count = 0 }).ToArray() };
+        var skipped = HardwareSummary.Describe(null, new(ConnectionState.Unavailable, "", [])
+        {
+            Skipped = [new(inactive, "private-reason")]
+        }, OutputKind.Auto);
+        Require(skipped.Contains("0 个已连接灯区") && skipped.Contains("JARGB 1 0") &&
+            skipped.Contains("JAF 0") && !skipped.Contains("private") && !skipped.Contains("华硕"),
+            "MSI boards without active outputs still expose connector states without private skip reasons");
         var summary = HardwareSummary.Describe(null, new(ConnectionState.Ready, "busy",
             [new("aura-19AF-1", "sample", "", 120, DeviceClass.Strip),
             new LightDevice("sdk-private", "private-name", "", 4)
                 { Sections = [new("s-1", "private-section", 0, 2), new("s-2", "", 2, 2)] }]), OutputKind.Auto,
-            new(owned with { SoleEnginePid = 76543 }, OutputFactory.ServiceState.Running, false), true);
+            new(owned with { SoleEnginePid = 76543 }, ServiceState.Running, false,
+                ServiceState.Absent, ServiceState.Absent), true);
         Require(summary.Contains("仅后台服务运行中") && summary.Contains("同步组已关闭") &&
             summary.Contains("Luma 扩展引擎") && summary.Contains("1 路直连输出") && summary.Contains("2 个独立分区") &&
             !summary.Contains("目视确认") && !summary.Contains("不代表") &&
             !summary.Contains("76543") && !summary.Contains("private"),
             "on-demand report distinguishes services, ownership and interfaces without exposing PIDs or zone names");
+        var missing = new HardwareSummary.Background(clean, ServiceState.Absent, true,
+            ServiceState.Absent, ServiceState.Absent, PackageState.Missing, PackageState.Missing);
+        string Extensions(HardwareSummary.Background snapshot) => HardwareSummary.Describe(sample,
+            new(ConnectionState.Unavailable, @"C:\Users\private\error.log", []), OutputKind.Auto, snapshot);
+        var plain = OutputFactory.Compact ? "精简版" : "便携版";
+        var absent = Extensions(missing);
+        Require(absent.Contains(plain) && absent.Contains("OpenRGB  ·  系统服务未安装  ·  未找到安装包") &&
+            absent.Contains("PawnIO  ·  驱动服务未安装  ·  未找到安装包") && absent.Contains("TRCC") &&
+            !absent.Contains("private"), "fresh installations report missing packages separately from absent services");
+        var cached = Extensions(missing with
+        {
+            Controllers = open with { OpenRgbService = true, SoleEnginePid = 76543 },
+            OpenRgbService = ServiceState.Running, PawnService = ServiceState.Stopped,
+            Engine = PackageState.Downloaded, Driver = PackageState.Damaged
+        });
+        Require(cached.Contains(plain) && cached.Contains("OpenRGB  ·  系统服务运行中  ·  本机缓存") &&
+            cached.Contains("PawnIO  ·  驱动服务已安装，未运行  ·  安装包损坏或不可读") &&
+            cached.Split("OpenRGB").Length == 2 && !cached.Contains("76543") && !cached.Contains("private"),
+            "a cached installer, damaged driver and installed services are distinct in one anonymous row each");
+        var bundled = missing with { Engine = PackageState.Bundled, Driver = PackageState.Bundled };
+        var offline = Extensions(bundled);
+        Require(offline.Contains(OutputFactory.Compact ? "精简离线版" : "完整离线版") &&
+            offline.Split("随附离线包").Length == 3 && !offline.Contains("private") &&
+            Extensions(bundled with { Driver = PackageState.Downloaded }).Contains(plain),
+            "only two verified bundled installers identify an offline edition");
         static AuraProfile ReadProfile(string value)
         {
             var bytes = System.Text.Encoding.UTF8.GetBytes(value);
@@ -204,7 +248,8 @@ internal static class Checks
             "same-size S0 mode changes clear the warning without a timestamp dependency");
         var running = open with { Aura = AuraPreset.Static, OpenRgbService = true };
         string Describe(OutputFactory.EnvironmentState state) => HardwareSummary.Describe(inventory, live, OutputKind.Auto,
-            new(state, OutputFactory.ServiceState.Running, false));
+            new(state, ServiceState.Running, false, state.OpenRgbService ? ServiceState.Running : ServiceState.Absent,
+                ServiceState.Absent));
         Require(Describe(running).Contains("恒亮") && !Describe(running).Contains("黑暗") &&
             Describe(open with { Aura = AuraPreset.Dark, IdleGroup = true }).Contains(HardwareSummary.AuraDark) &&
             !Describe(owned).Contains("黑暗") && !Describe(owned).Contains("恒亮"),
@@ -237,6 +282,15 @@ internal static class Checks
         Arrange(window, 1100, 760);
         Require(!Has(HardwareSummary.AuraDark) && !Has(HardwareSummary.AuraRecovery),
             "returning to a static vendor preset removes the hint");
+        var previous = view.Report;
+        Program.ShowEmptyMsi(window, view);
+        Arrange(window, 875, 588);
+        Require(Has("JARGB 1 未启用") && Has("JAF 未启用") && Find<Button>(page, "设置灯口").IsEnabled &&
+                !Find<Button>(page, "测试风扇灯").IsEnabled && !Has("已连接 1 个灯区"),
+            "an unconfigured MSI board offers explicit setup without enabling test frames");
+        view.Receive(new(PanelOp.Devices) { Devices = previous });
+        page.ApplyInventory(dark with { SavedAura = AuraPreset.Static });
+        Arrange(window, 1100, 760);
         var output = Find<ComboBox>(page, "输出方式");
         var screen = view.Screen;
         const string pending = "仅预览";

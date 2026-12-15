@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <Version>1.2.4</Version>
+    <Version>1.2.5</Version>
     <Authors>Luma RGB contributors</Authors>
     <Product>Luma RGB</Product>
     <Nullable>enable</Nullable>

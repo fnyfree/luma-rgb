@@ -38,7 +38,7 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
 {
     private const uint AutomaticSave = 1 << 9, PerLed = 1 << 5, Specific = 1 << 6;
     private sealed record Mode(int Index, int Start, int End, int ColorOffset, int NameRank, uint Flags,
-        uint ColorType, uint Minimum, uint Maximum, int Count, bool InRange)
+        uint ColorType, uint Minimum, uint Maximum, int Count, bool InRange, bool FullBrightness)
     {
         public bool ServerSelects => NameRank < 3 && ColorType is 1 or 2;
         public bool Stream => ColorType == 1 && (Flags & PerLed) != 0;
@@ -46,7 +46,28 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
             Maximum is >= 1 and <= 4096 && Minimum <= Maximum && Count <= Maximum;
     }
 
-    internal static OpenRgbController Parse(byte[] bytes, int version)
+    private static bool GigabyteModes(Mode[] modes) => modes is
+        [{ NameRank: 0, Flags: 48, ColorType: 1, Count: 0, FullBrightness: true },
+         { NameRank: 2, Flags: 80 or 336, ColorType: 2, Count: 1 }, ..] &&
+        !modes.Any(m => (m.Flags & AutomaticSave) != 0);
+
+    private static SdkZoneSpec[]? HeaderLayout(string? localBoard, string name, string vendor, string description,
+        string location, int zones, Mode[] modes, int activeMode)
+    {
+        if (vendor == "Gigabyte")
+            return GigabyteModes(modes)
+                ? GigabyteHeaders.Match(localBoard, name, vendor, description, location, zones, modes.Length, activeMode)
+                : null;
+        if (modes is not [{ NameRank: 0, Flags: PerLed, ColorType: 1, Count: 0 }, ..]) return null;
+        return vendor switch
+        {
+            "MSI" => MsiHeaders.Match(localBoard, description, location, zones, modes.Length, activeMode),
+            "ASUS" => AsusHeaders.Match(localBoard, name, vendor, description, location, zones, modes.Length, activeMode),
+            _ => null
+        };
+    }
+
+    internal static OpenRgbController Parse(byte[] bytes, int version, string? localBoard = null)
     {
         if (version is < 1 or > 6) throw new InvalidDataException("OpenRGB 协议版本无效。");
         using var stream = new MemoryStream(bytes, writable: false);
@@ -98,7 +119,8 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
                 bool valid = speed >= Math.Min(low, high) && speed <= Math.Max(low, high) &&
                     level >= Math.Min(dim, bright) && level <= Math.Max(dim, bright) &&
                     (version >= 3 || (flags & 16) == 0) && ((flags & 14) != 0 || direction == 0);
-                result[i] = new(i, start, Position(), offset, rank, flags, colorMode, min, max, number, valid);
+                result[i] = new(i, start, Position(), offset, rank, flags, colorMode, min, max, number, valid,
+                    dim == 0 && bright == 255 && level == 255);
             }
             return result;
         }
@@ -139,7 +161,7 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
         var serial = Text();
         var location = Text();
         int modeCount = reader.ReadUInt16();
-        Skip(4); // active mode
+        int activeMode = reader.ReadInt32();
         var modes = Modes(modeCount);
         var zones = reader.ReadUInt16();
         if (zones > 4096) throw new InvalidDataException("灯区数量过多。");
@@ -147,10 +169,13 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
         int emptyZones = 0;
         var parts = new List<LightSection>();
         var headers = new List<SdkHeader>();
-        bool aura = version == 6 && category == DeviceClass.Motherboard && vendor == "ASUS" &&
+        bool sdkBoard = version == 6 && category == DeviceClass.Motherboard;
+        var layout = sdkBoard ? HeaderLayout(localBoard, name, vendor, description, location, zones, modes, activeMode) : null;
+        bool verified = layout != null && layout.Length == zones;
+        bool aura = sdkBoard && vendor == "ASUS" &&
             description is "ASUS Aura USB Mainboard Device" or "ASUS Aura USB Device" && zones is >= 2 and <= 8;
         int pixels = 0;
-        bool split = zones is >= 2 and <= 32;
+        bool split = zones is >= 2 and <= 32 || (zones == 1 && verified);
         var key = LightDevice.Key("sdk", $"{name}|{vendor}|{serial}|{location}");
         for (int i = 0; i < zones; i++)
         {
@@ -172,6 +197,20 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
             // pixel even if the user sets a longer strip for hardware effects.
             uint size = (zoneFlags & 1) != 0 && actual > 0 ? 1 : actual;
             if (size > 16384 - pixels) split = false;
+            if (verified && layout != null)
+            {
+                var spec = layout[i];
+                verified = split && matrixBytes == 0 && segments == 0 &&
+                    spec.Matches(zoneName, type, minimum, maximum, actual, zoneFlags);
+                if (verified && spec.Number > 0)
+                    headers.Add(new(i, spec.Number, LightDevice.Key("zone", $"{key}|{i}|{zoneName}"),
+                        pixels, (int)size, Math.Min(spec.Maximum, 240)));
+            }
+            // The original Aura route requires a fixed motherboard zone.
+            // A pure-header board must pass the full layout check above.
+            if (aura && i == 0)
+                aura = zoneName == "Aura Mainboard" && type == 1 && minimum > 0 && maximum == minimum &&
+                    actual == maximum && segments == 0 && matrixBytes == 0;
             const string prefix = "Addressable RGB Header ";
             if (aura && split && type == 1 && minimum == 0 && maximum is >= 1 and <= 4096 &&
                 actual <= maximum && actual <= 240 && segments == 0 && matrixBytes == 0 && (zoneFlags & 3) == 2 &&
@@ -187,8 +226,12 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
                 pixels += (int)size;
             }
             if (version < 6) continue;
-            Skip(4);
-            var match = Modes(reader.ReadUInt16()).Where(m => m.NameRank < 99 && m.Uniform &&
+            int zoneActive = reader.ReadInt32();
+            var perZone = Modes(reader.ReadUInt16());
+            if (verified) verified = vendor == "Gigabyte"
+                ? zoneActive is -1 or 0 && perZone.Length == 7 && GigabyteModes(perZone)
+                : perZone.Length == 0;
+            var match = perZone.Where(m => m.NameRank < 99 && m.Uniform &&
                 (m.Flags & (AutomaticSave | 1024)) == 0).MinBy(m => m.NameRank);
             if (match != null) zoneModes.Add((i, match));
             Skip(reader.ReadUInt16());
@@ -230,6 +273,13 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
             ? parts.ToArray() : Array.Empty<LightSection>();
         OpenRgbController SkipDevice(string why) => new(device, [], why);
         if ((controllerFlags & 8) != 0) return SkipDevice("此设备已在 OpenRGB 隐藏。");
+        // Reject partial matches, including a mismatch in the final zone.
+        if (!aura && !(verified && (controllerFlags & 6) == 0 && pixels == leds && pixels == colors))
+            headers.Clear();
+        var connectors = split && pixels == leds && pixels == colors && headers.Count is > 0 and <= 4 &&
+            headers.Select(h => h.Number).Distinct().Count() == headers.Count ? headers.ToArray() : [];
+        if (verified && connectors.Length > 0 && colors == 0)
+            return new(device with { Headers = connectors }, [], "灯口均未启用。请在「设置灯口」选择已连接的接口。");
         if (colors == 0 && emptyZones > 0) return SkipDevice("灯珠数为 0，请先在 OpenRGB 配置长度。");
 
         // SetCustomMode picks the first named candidate even if it auto-saves. Only use
@@ -244,9 +294,6 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
             BinaryPrimitives.WriteInt32LittleEndian(frame, frame.Length);
             BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(4), (ushort)colors);
             SdkWrite select = direct == preferred ? new(1100, [], 0, true) : ModeWrite(direct);
-            var connectors = split && pixels == leds && pixels == colors && parts.Count > 0 &&
-                headers.Count is > 0 and <= 4 && headers.Select(h => h.Number).Distinct().Count() == headers.Count
-                ? headers.ToArray() : [];
             // Preserve a disabled fixed section when the last header is resized to zero.
             if (connectors.Length > 0 && parts.Count == 1) sections = parts.ToArray();
             return new(device with { Sections = sections, Headers = connectors }, [select, new(1050, frame, 6)], null);

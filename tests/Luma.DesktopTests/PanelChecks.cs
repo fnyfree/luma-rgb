@@ -40,6 +40,20 @@ internal static class PanelChecks
         var view = new Session(remote, hello);
         if (view.IsPreviewSession || !view.HasScreen || view.DataFolder != packet.Folder)
             throw new Exception("View started with incorrect capabilities.");
+        var failure = LogEvent.Failure(LogArea.PawnIoDownload, new UnauthorizedAccessException("secret username"));
+        view.Record(failure);
+        var logMessage = await host.Receive(ct);
+        if (logMessage.Op != PanelOp.Record || logMessage.Event != failure || logMessage.Text != null)
+            throw new Exception("Diagnostic channel must contain only structured codes.");
+        var log = new DiagnosticLog();
+        log.Add(failure);
+        var reading = view.ReadLogAsync();
+        var logRequest = await host.Receive(ct);
+        if (logRequest.Op != PanelOp.ReadLog || logRequest.Text != null) throw new Exception("Unexpected log request");
+        host.Send(new(PanelOp.ReadLog, logRequest.Number, log.Format()));
+        view.Receive(await client.Receive(ct));
+        if (await reading != log.Format() || log.Format().Contains("secret"))
+            throw new Exception("Did not receive the anonymous diagnostic snapshot.");
         view.TestHeaders(true);
         if (await host.Receive(ct) is not { Op: PanelOp.HeaderTest, Number: 1, Settings: null })
             throw new Exception("Header test must be a transient command.");
@@ -74,6 +88,18 @@ internal static class PanelChecks
         host.Send(deviceState with { ChangingHeaders = true });
         view.Receive(await client.Receive(ct));
         if (view.CanConfigureHeaders || !view.ChangingHeaders) throw new Exception("Concurrent edits enabled.");
+        var inactive = board with { LedCount = 0, Detail = "MSI", Headers =
+            [new(0, 4, "jaf", 0, 0, 240), new(1, 1, "j1", 0, 0, 240), new(2, 2, "j2", 0, 0, 240), new(3, 3, "j3", 0, 0, 240)] };
+        host.Send(new(PanelOp.Devices)
+        {
+            Devices = new(ConnectionState.Unavailable, "empty", []) { Skipped = [new(inactive, "set length")] }
+        });
+        view.Receive(await client.Receive(ct));
+        if (!view.CanConfigureHeaders || view.CanTestHeaders || view.Report.Devices.Count != 0)
+            throw new Exception("A zero-length controller may be configured but cannot be tested.");
+        view.ConfigureHeaders(inactive.Id, [new(0, 4, 0, 0), new(1, 1, 0, 36), new(2, 2, 0, 0), new(3, 3, 0, 0)]);
+        if (await host.Receive(ct) is not { Op: PanelOp.ConfigureHeaders, Lengths: [_, { After: 36 }, _, _] })
+            throw new Exception("Inactive connector edits were lost.");
         view.Receive(deviceState);
         var brightness = view.Settings.Current with { Brightness = 63 };
         view.Edit(brightness);

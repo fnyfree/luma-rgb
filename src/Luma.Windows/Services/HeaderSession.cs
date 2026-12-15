@@ -14,6 +14,14 @@ internal sealed partial class Session
     internal static bool IsHeader(LightDevice device) =>
         device.Category == DeviceClass.Strip && device.Id.StartsWith("aura-", StringComparison.Ordinal);
 
+    internal static bool IsInactiveBoard(LightDevice device) =>
+        device is { Category: DeviceClass.Motherboard, Detail: "MSI" or "ASUS", LedCount: 0, Headers.Length: >= 1 and <= 4 } &&
+        device.Headers.All(h => h.Count == 0 && h.Maximum is > 0 and <= 240);
+
+    internal static IEnumerable<LightDevice> ConfigurableBoards(DeviceReport report) =>
+        report.Devices.Where(d => d.Headers.Length > 0)
+            .Concat(report.Skipped.Select(s => s.Device).Where(IsInactiveBoard));
+
     internal static IEnumerable<int> EnabledHeaders(DeviceReport report, string[] excluded)
     {
         int direct = 0;
@@ -36,7 +44,9 @@ internal sealed partial class Session
         EnabledHeaders(Report, Settings.Excluded).Any();
 
     internal bool CanConfigureHeaders => !_disposed && !IsPreviewSession && !_locked && !ChangingHeaders &&
-        HeaderTest == HeaderPhase.None && Engine?.Busy != true && Report.State == ConnectionState.Ready &&
+        HeaderTest == HeaderPhase.None && Engine?.Busy != true &&
+        (Report.State == ConnectionState.Ready || Report.State == ConnectionState.Unavailable &&
+            Report.Skipped.Any(s => IsInactiveBoard(s.Device))) &&
         Settings.Output is OutputKind.Auto or OutputKind.OpenRgb;
 
     // The working-state preset can stay on Static while OpenRGB owns the active
@@ -48,7 +58,7 @@ internal sealed partial class Session
 
     internal void ConfigureHeaders(string deviceId, HeaderLength[] lengths)
     {
-        var board = Report.Devices.FirstOrDefault(d => d.Id == deviceId);
+        var board = ConfigurableBoards(Report).FirstOrDefault(d => d.Id == deviceId);
         if (!CanConfigureHeaders || board == null || !OpenRgbOutput.MatchesHeaders(board, lengths))
         {
             Inform("接口可能已改变或正忙，请稍后重新打开灯口设置。");
@@ -72,17 +82,20 @@ internal sealed partial class Session
     {
         try
         {
+            Record(new(LogArea.Headers, LogState.Start));
             using var hold = await router.PauseAsync("正在设置 ARGB 接口长度…", cancel.Token);
             var state = await Task.Run(OutputFactory.Inspect, cancel.Token);
             if (!CanEditSdkLayout(state, AuraSdkOutput.InUse))
                 throw new DeviceBusyException("其他软件可能正在控制主板，已暂停调整灯口长度。");
-            await OpenRgbOutput.SetHeaderLengthsAsync(port, deviceId, lengths, cancel.Token);
-            if (!_disposed) Inform("已核对 ARGB 接口长度，正在恢复灯效。");
+            await OpenRgbOutput.SetHeaderLengthsAsync(port, deviceId, lengths, cancel.Token, Inventory.BoardProduct());
+            Record(new(LogArea.Headers, LogState.Ok));
+            if (!_disposed) Inform("已核对灯口设置，正在恢复灯效。");
         }
         catch (Exception e) when (e is IOException or DeviceBusyException or InvalidOperationException
             or OperationCanceledException or System.Net.Sockets.SocketException or InvalidDataException
             or System.ComponentModel.Win32Exception or System.Security.SecurityException or UnauthorizedAccessException)
         {
+            Record(LogEvent.Failure(LogArea.Headers, e));
             if (!_disposed) Inform(e is DeviceBusyException ? e.Message :
                 "未能确认全部灯口长度，已停止调整。请查看重新连接后的数值。");
         }
@@ -109,7 +122,7 @@ internal sealed partial class Session
             UserActivity();
             if (!CanTestHeaders)
             {
-                Inform("请先开灯并启用至少一个华硕 ARGB 接口。");
+                Inform("请先开灯并启用至少一个 ARGB 接口。");
                 return;
             }
             _headerStart = Stopwatch.GetTimestamp();

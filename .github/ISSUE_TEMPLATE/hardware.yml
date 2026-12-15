@@ -17,7 +17,7 @@ body:
     id: environment
     attributes:
       label: Luma 版本、Windows 版本及连接方式
-      description: 可在「设备 → 设备报告」预览。检查内容后，再粘贴愿意公开的部分。
+      description: 请注明精简版、便携版、完整离线版或精简离线版。可在「设备 → 设备报告」核对，检查后只粘贴愿意公开的部分。
       render: text
     validations:
       required: true
@@ -26,8 +26,10 @@ body:
     attributes:
       label: 实际观察到哪一步
       options:
+        - 获取、保存或校验组件失败
         - 无法识别设备
         - 识别型号但没有已连接的灯区
+        - 已找到主板，灯口未启用或长度无法保存
         - 已连接，尚未观察实体效果
         - 已连接，实体没有变化
         - 只有部分区域跟随，或颜色、顺序不符
@@ -43,3 +45,9 @@ body:
       description: 可说明其他灯控程序是否在运行。若为风扇灯，可记录测试按钮对应的颜色、熄灭和恢复情况。若为水冷屏，可说明分辨率、素材格式、播放时长和故障出现时间。
     validations:
       required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 相关脱敏日志（可选）
+      description: 1.2.5 起，在完全退出前打开「设备 → 硬件扩展 → 脱敏日志」。预览后只粘贴问题前后的几行。请勿上传原始系统日志或整个配置目录。
+      render: text

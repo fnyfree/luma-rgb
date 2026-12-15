@@ -2,14 +2,33 @@ using System.Buffers.Binary;
 
 namespace Luma.Core.Hardware;
 
-/// <summary>A change proposed against a specific, previously displayed Aura connector.</summary>
+/// <summary>A change proposed against a specific, previously displayed connector.</summary>
 public readonly record struct HeaderLength(int Zone, int Number, int Before, int After);
+
+// The SDK 6 descriptor must match every zone in order, even the fixed zones
+// (Number = 0) that are never offered as resize targets.
+internal readonly record struct SdkZoneSpec(string Name, int Number, int Maximum)
+{
+    internal bool Matches(string name, uint type, uint minimum, uint maximum, uint actual, uint flags)
+    {
+        if (Name != name || maximum != Maximum) return false;
+        if (Number == 0) return type == 0 && flags == 0 && minimum == maximum && actual == maximum;
+        const uint linearFlags = 62, configuredSize = 1 << 12;
+        return Number is >= 1 and <= 4 && type == 1 && minimum == 0 && actual <= maximum &&
+            actual <= 240 && (flags & ~configuredSize) == linearFlags &&
+            (actual == 0 || (flags & configuredSize) != 0);
+    }
+}
 
 public sealed partial class OpenRgbOutput
 {
     // A one-shot connection may receive a ConfigureZone notification before its ACK.
     // A normal lighting connection must always be invalidated by that notification.
     private volatile Endpoint? _resizeTarget;
+
+    // All-zero boards can be configured but cannot receive a frame or
+    // count as a connected light. Keep them out of the output path entirely.
+    private readonly List<Endpoint> _inactiveBoards = [];
 
     public static bool MatchesHeaders(LightDevice board, HeaderLength[] lengths)
     {
@@ -30,7 +49,7 @@ public sealed partial class OpenRgbOutput
     /// Disconnect the regular owner before calling. Never resize at discovery or profile import.
     /// </summary>
     public static async Task SetHeaderLengthsAsync(int port, string deviceId, HeaderLength[] lengths,
-        CancellationToken cancellation)
+        CancellationToken cancellation, string? localBoard = null)
     {
         if (lengths.Length is < 1 or > 4 || string.IsNullOrWhiteSpace(deviceId))
             throw new ArgumentException("请选择需要设置的 ARGB 接口。");
@@ -38,8 +57,9 @@ public sealed partial class OpenRgbOutput
         int? fixedCount = null;
         while (true)
         {
-            using var client = await ConnectAsync(port, cancellation).ConfigureAwait(false);
-            var board = client._endpoints.FirstOrDefault(e => e.Info.Id == deviceId);
+            using var client = await ConnectAsync(port, cancellation, localBoard: localBoard).ConfigureAwait(false);
+            var board = client._endpoints.FirstOrDefault(e => e.Info.Id == deviceId)
+                ?? client._inactiveBoards.FirstOrDefault(e => e.Info.Id == deviceId);
             if (client.Version != 6 || board == null || !MatchesHeaders(board.Info, pending))
                 throw new IOException("主板或接口长度已变动，请刷新后重新设置。");
             int other = board.Info.LedCount - board.Info.Headers.Sum(h => h.Count);

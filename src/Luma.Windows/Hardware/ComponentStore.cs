@@ -12,7 +12,8 @@ internal sealed record ComponentList(ComponentPackage Engine, ComponentPackage D
 internal enum PackageState { Missing, Bundled, Downloaded, Damaged }
 
 /// <summary>All executable names, sources and digests come from the embedded release manifest.
-/// The UI never supplies a path or URL. A normal startup does not touch the network.</summary>
+/// A user-selected file is only a source for verified import, never an executable path.
+/// A normal startup does not touch the network.</summary>
 internal sealed class ComponentStore(string appFolder, string dataFolder)
 {
     public static readonly ComponentList List = Load();
@@ -84,45 +85,96 @@ internal sealed class ComponentStore(string appFolder, string dataFolder)
         catch (InvalidDataException) { return PackageState.Damaged; }
     }
 
+    private string BeginTransfer(ComponentPackage package, CancellationToken token)
+    {
+        if (package != Engine && package != Driver) throw new InvalidDataException("未知组件。");
+        token.ThrowIfCancellationRequested();
+        MakeFolder(_root);
+        MakeFolder(Cache);
+        return Path.Combine(Cache, $"{Guid.NewGuid():N}.partial");
+    }
+
+    private void Commit(string temp, ComponentPackage package, CancellationToken token)
+    {
+        using (CheckedFile(temp, package.Size, package.Hash)) { }
+        token.ThrowIfCancellationRequested();
+        // Another view or installer may still have the same verified package open.
+        // A sharing violation must never turn an already usable cache into an error.
+        var target = Path.Combine(Cache, package.Name);
+        if (File.Exists(target) && Inspect(package) == PackageState.Downloaded) return;
+        File.Move(temp, target, true);
+    }
+
+    private static void Discard(string temp)
+    {
+        // Cleanup must not replace the actual failure (e.g. an interrupted download).
+        try { File.Delete(temp); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    internal void Import(ComponentPackage package, string source, CancellationToken token)
+    {
+        if (package != Engine && package != Driver) throw new InvalidDataException("未知组件。");
+        token.ThrowIfCancellationRequested();
+        using var file = CheckedFile(source, package.Size, package.Hash);
+        if (Inspect(package) is PackageState.Bundled or PackageState.Downloaded) return;
+        string temp = BeginTransfer(package, token);
+        try
+        {
+            // Let Windows copy file metadata as well. Only publish under the pinned name.
+            File.Copy(file.Name, temp, false);
+            Commit(temp, package, token);
+        }
+        finally { Discard(temp); }
+    }
+
     internal async Task DownloadAsync(ComponentPackage package, IProgress<int>? progress,
         CancellationToken token, HttpMessageHandler? testHandler = null)
     {
-        if (package != Engine && package != Driver) throw new InvalidDataException("未知组件。");
-        MakeFolder(_root);
-        MakeFolder(Cache);
-        string target = Path.Combine(Cache, package.Name);
-        string temp = Path.Combine(Cache, $"{Guid.NewGuid():N}.partial");
+        string temp = BeginTransfer(package, token);
         try
         {
             using var http = new HttpClient(testHandler ?? new HttpClientHandler { UseCookies = false });
             http.DefaultRequestHeaders.UserAgent.ParseAdd("LumaRGB/1.2");
+            http.Timeout = Timeout.InfiniteTimeSpan;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromMinutes(4));
-            using var reply = await http.GetAsync(package.Url, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
-                .ConfigureAwait(false);
+            using var reply = await ReceiveAsync(() => http.GetAsync(package.Url,
+                HttpCompletionOption.ResponseHeadersRead, timeout.Token)).ConfigureAwait(false);
             reply.EnsureSuccessStatusCode();
             if (reply.RequestMessage?.RequestUri?.Scheme != Uri.UriSchemeHttps ||
                 (reply.Content.Headers.ContentLength is long length && length != package.Size))
                 throw new InvalidDataException("官方文件长度或下载地址不匹配。");
-            await using (var input = await reply.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false))
+            using (var input = await ReceiveAsync(() => reply.Content.ReadAsStreamAsync(timeout.Token)).ConfigureAwait(false))
             await using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
             {
                 var buffer = new byte[65536];
                 int last = -1;
                 int read;
-                while ((read = await input.ReadAsync(buffer, timeout.Token).ConfigureAwait(false)) > 0)
+                while ((read = await ReceiveAsync(() => input.ReadAsync(buffer, timeout.Token).AsTask()).ConfigureAwait(false)) > 0)
                 {
                     if (output.Position + read > package.Size) throw new InvalidDataException("组件大小超出预期。");
                     await output.WriteAsync(buffer.AsMemory(0, read), timeout.Token).ConfigureAwait(false);
                     int percent = (int)(output.Position * 100 / package.Size);
                     if (percent != last) progress?.Report(last = percent);
                 }
+                if (output.Position != package.Size)
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "下载提前结束。");
             }
-            using (CheckedFile(temp, package.Size, package.Hash)) { }
-            token.ThrowIfCancellationRequested();
-            File.Move(temp, target, true);
+            Commit(temp, package, timeout.Token);
         }
-        finally { File.Delete(temp); }
+        finally { Discard(temp); }
+    }
+
+    // With ResponseHeadersRead, the body can fail with HttpIOException after a 200.
+    // Only exceptions from the response belong to the network, never file operations.
+    private static async Task<T> ReceiveAsync<T>(Func<Task<T>> read)
+    {
+        try { return await read().ConfigureAwait(false); }
+        catch (IOException e)
+        {
+            throw new HttpRequestException(HttpRequestError.ResponseEnded, "下载连接中断。", e);
+        }
     }
 
     // Called only after the user requests a specific installer and confirms the second prompt.

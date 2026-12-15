@@ -10,6 +10,8 @@ internal static partial class OpenRgbChecks
     internal static void Register(Action<string, Action> test, Action<string, Func<Task>> asyncTest)
     {
         RegisterHeaders(test, asyncTest);
+        RegisterAsusHeaders(test, asyncTest);
+        RegisterGigabyteHeaders(test, asyncTest);
         for (int v = 1; v <= 6; v++)
         {
             int version = v;

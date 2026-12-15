@@ -1,6 +1,8 @@
 using Luma.Core.Hardware;
 using Luma.Windows.Hardware;
 using Luma.Windows.Services;
+using System.Net.Http;
+using Microsoft.Win32;
 using static Luma.Windows.Controls.Elements;
 using ServiceState = Luma.Windows.Hardware.OutputFactory.ServiceState;
 
@@ -14,6 +16,7 @@ internal sealed partial class DevicesPage
     private ExtensionState? _components;
     private string? _transferStatus;
     private CancellationTokenSource? _transfer;
+    private bool _importing;
     private bool Working => _checking || _transfer != null || Model.Engine?.Busy == true;
 
     private void OpenHardware()
@@ -35,26 +38,25 @@ internal sealed partial class DevicesPage
             var store = Model.Engine.Store;
             _components = await Task.Run(() => new ExtensionState(
                 store.Inspect(ComponentStore.Engine), store.Inspect(ComponentStore.Driver),
-                OutputFactory.Service("OpenRGB"), OutputFactory.Service("PawnIO"), OutputFactory.Inspect().OpenRgb));
+                OutputFactory.EngineService(), OutputFactory.Service("PawnIO"), OutputFactory.Inspect().OpenRgb));
+            Model.Record(LogEvent.Package(LogArea.OpenRgbFile, _components.Engine));
+            Model.Record(LogEvent.Package(LogArea.PawnIoFile, _components.Driver));
+            Model.Record(LogEvent.Service(LogArea.OpenRgbService, _components.Service));
+            Model.Record(LogEvent.Service(LogArea.PawnIoService, _components.Pawn));
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            Model.Record(LogEvent.Failure(LogArea.Engine, error));
             _components = null;
             _transferStatus = "无法读取组件状态，可稍后重新检测。";
         }
         finally { _checking = false; Refresh(); }
     }
 
-    internal static string ServiceLabel(ServiceState? service) => service switch
-    {
-        ServiceState.Running => "运行中", ServiceState.Absent => "未安装", ServiceState.Stopped => "已安装，未运行",
-        ServiceState.Changing => "状态变化中", ServiceState.Unknown => "状态不可读", _ => "未检测"
-    };
-
     private static string Source(PackageState? package) => package switch
     {
         PackageState.Bundled => "离线包已校验", PackageState.Downloaded => "本机文件已校验",
-        PackageState.Damaged => "校验失败，已阻止使用", PackageState.Missing => "按需获取", _ => "未检测"
+        PackageState.Damaged => "文件损坏或不可读", PackageState.Missing => "未找到安装包", _ => "未检测"
     };
 
     private void HardwarePage()
@@ -80,7 +82,9 @@ internal sealed partial class DevicesPage
         }
         var detect = Button(_checking ? "检测中…" : "重新检测", "Refresh", InspectComponents);
         detect.IsEnabled = !preview && !Working;
-        _stack.Children.Add(Header("硬件扩展", back, detect));
+        var log = Button("脱敏日志", "", () => ShowLog(_window), "Quiet");
+        log.IsEnabled = !preview;
+        _stack.Children.Add(Header("硬件扩展", back, log, detect));
 
         var status = _components;
         bool haveEngine = status?.Engine is PackageState.Bundled or PackageState.Downloaded;
@@ -115,7 +119,7 @@ internal sealed partial class DevicesPage
         }
         string? info = preview ? "仅预览" :
             manual ? "请先切换到「自动连接」或「OpenRGB SDK」。" :
-            live ? "随 Luma 退出" : null;
+            live ? "随 Luma 退出" : !external && !haveEngine ? "可在线下载，也可选择本机安装包。" : null;
         var engineTitle = external ? "OpenRGB  ·  已在运行" :
             $"OpenRGB {ComponentStore.Engine.Version}  ·  {(live ? "运行中" : Source(status?.Engine))}";
         general.Children.Add(Row("Plug", engineTitle, info, action));
@@ -128,9 +132,12 @@ internal sealed partial class DevicesPage
         _stack.Children.Add(Card(general));
 
         string? message = _transferStatus ?? engine?.Status;
+        if (Model.Report.Skipped.Any(s => Session.IsInactiveBoard(s.Device)) && !Working)
+            _stack.Children.Add(Card(Row("Strip", "已找到主板，灯口长度为 0",
+                "返回「设备 → 设置灯口」，填写已接线接口的灯珠数。")));
         if (message != null)
         {
-            var cancel = _transfer == null ? null : Button("取消下载", "", () => _transfer?.Cancel());
+            var cancel = _transfer == null ? null : Button(_importing ? "取消导入" : "取消下载", "", () => _transfer?.Cancel());
             _stack.Children.Add(Card(Row("Info", message, null, cancel), new(18, 9, 18, 9)));
         }
 
@@ -140,16 +147,16 @@ internal sealed partial class DevicesPage
         var driver = haveDriver ? Button("安装驱动", "Open", () => Setup(ComponentStore.Driver)) :
             Button("获取驱动", "Down", () => Download(ComponentStore.Driver));
         driver.IsEnabled = haveDriver ? canInstall : ready;
-        memory.Children.Add(Row("Dimm", $"PawnIO  ·  {ServiceLabel(status?.Pawn)}",
+        memory.Children.Add(Row("Dimm", $"PawnIO  ·  {HardwareSummary.ServiceLabel(status?.Pawn)}",
             status?.Pawn == ServiceState.Running ? null : $"SMBus 驱动  ·  {Source(status?.Driver)}",
             status?.Pawn is ServiceState.Running or ServiceState.Changing ? null : driver));
         memory.Children.Add(Line());
         var service = haveEngine ? Button("安装服务", "Open", () => Setup(ComponentStore.Engine)) :
             Button("获取安装包", "Down", () => Download(ComponentStore.Engine));
         service.IsEnabled = haveEngine ? canInstall : ready;
-        memory.Children.Add(Row("Settings", $"OpenRGB 系统服务  ·  {ServiceLabel(status?.Service)}",
+        memory.Children.Add(Row("Settings", $"OpenRGB 系统服务  ·  {HardwareSummary.ServiceLabel(status?.Service)}",
             status?.Service == ServiceState.Running ? ram > 0 ? null : "未发现内存灯区，请检查 PawnIO 和接口。" :
-            "在安装向导中选择系统服务组件。",
+            "需要 SMBus 时，先安装 PawnIO，再在向导中选择系统服务。",
             status?.Service is ServiceState.Running or ServiceState.Changing ? null : service));
         memory.Children.Add(Line());
         var check = Button(_testing ? "检查中…" : "检查接口", "Refresh", CheckSdk);
@@ -167,7 +174,7 @@ internal sealed partial class DevicesPage
         if (start && !Prompt.Ask(_window, "启动扩展引擎？",
             "先释放直连，再用已校验的 OpenRGB 1.1 扫描设备。自动连接会给已接入的华硕主板保留直连。" +
             "引擎未签名，只以当前普通用户权限运行。" +
-            $"其他本机程序也能连接 127.0.0.1:{Settings.SdkPort}。没有可用灯区时会退回原连接。", "启动引擎")) return;
+            $"其他本机程序也能连接 127.0.0.1:{Settings.SdkPort}。找不到可用设备或可配置的灯口时会退回原连接。", "启动引擎")) return;
         _transferStatus = null;
         if (start) await engine.StartAsync();
         else
@@ -196,12 +203,45 @@ internal sealed partial class DevicesPage
     {
         if (Model.Engine is not { } engine || Working) return;
         string title = package == ComponentStore.Engine ? "OpenRGB" : "PawnIO";
-        if (!Prompt.Ask(_window, $"获取 {title} {package.Version}？",
-            $"从 {new Uri(package.Url).Host} 下载约 {package.Size / 1048576d:0.0} MB。下载后仅校验并保存在配置目录，安装和启动都需另行选择。",
-            "下载并校验")) return;
+        var prompt = new Prompt(_window, $"获取 {title} {package.Version}", "下载并校验", 460);
+        prompt.Body.Children.Add(Text($"从 {new Uri(package.Url).Host} 下载约 {package.Size / 1048576d:0.0} MiB。" +
+            "文件校验后保存在本机，安装和启动需另行确认。"));
+        prompt.Body.Children.Add(Text(package.Name, "Hint", new(0, 8, 0, 14)));
+        string? local = null;
+        var choices = new WrapPanel();
+        var notice = Text("", "Hint", new(0, 5, 0, 0));
+        choices.Children.Add(Button("选择本机安装包", "Open", () =>
+        {
+            try
+            {
+                var picker = new OpenFileDialog
+                {
+                    Title = $"选择 {title} {package.Version} 官方安装包",
+                    Filter = package == ComponentStore.Engine ? "OpenRGB 安装包|*.msi" : "PawnIO 安装包|*.exe",
+                    CheckFileExists = true, Multiselect = false, AddToRecent = false
+                };
+                if (picker.ShowDialog(prompt) != true) return;
+                local = picker.FileName;
+                prompt.DialogResult = true;
+            }
+            catch (Exception) { notice.Text = "无法打开文件选择器，请重试。"; }
+        }));
+        choices.Children.Add(Button("复制官方链接", "", () =>
+        {
+            try { Clipboard.SetText(package.Url); notice.Text = "已复制，可用浏览器下载后选择本机安装包。"; }
+            catch (System.Runtime.InteropServices.COMException) { notice.Text = "剪贴板暂时不可用，请重试。"; }
+        }, "Quiet"));
+        prompt.Body.Children.Add(choices);
+        prompt.Body.Children.Add(notice);
+        if (prompt.ShowDialog() != true || Working) return;
         using var cancel = _transfer = new CancellationTokenSource();
         Model.Downloading = true;
-        _transferStatus = $"正在获取 {title}…";
+        _importing = local != null;
+        var area = package == ComponentStore.Engine
+            ? _importing ? LogArea.OpenRgbImport : LogArea.OpenRgbDownload
+            : _importing ? LogArea.PawnIoImport : LogArea.PawnIoDownload;
+        Model.Record(new(area, LogState.Start));
+        _transferStatus = _importing ? $"正在校验 {title} 安装包…" : $"正在获取 {title}…";
         Refresh();
         try
         {
@@ -211,24 +251,76 @@ internal sealed partial class DevicesPage
                 _transferStatus = $"正在获取 {title}  ·  {percent}%";
                 if (_hardware && IsVisible) Refresh();
             });
-            await engine.Store.DownloadAsync(package, progress, cancel.Token);
+            var store = engine.Store;
+            if (local != null) await Task.Run(() => store.Import(package, local, cancel.Token), cancel.Token);
+            else await Task.Run(() => store.DownloadAsync(package, progress, cancel.Token), cancel.Token);
+            Model.Record(new(area, LogState.Ok));
             _transferStatus = $"{title} 已通过 SHA-256 校验，尚未安装。";
         }
         catch (Exception error)
         {
-            _transferStatus = error switch
-            {
-                OperationCanceledException => cancel.IsCancellationRequested ? "下载已取消。" : "下载超时，请稍后重试。",
-                InvalidDataException => "组件校验未通过，未使用此文件。可改用离线包。",
-                IOException or UnauthorizedAccessException => "无法保存组件，请检查配置目录或使用离线包。",
-                _ => "下载未完成。可稍后重试或使用离线包。"
-            };
+            Model.Record(LogEvent.Failure(area, error, cancel.IsCancellationRequested));
+            _transferStatus = $"{title}  ·  " + TransferError(error, _importing, cancel.IsCancellationRequested);
         }
         finally
         {
             _transfer = null;
+            _importing = false;
             Model.Downloading = false;
             InspectComponents();
         }
     }
+
+    private async void ShowLog(Window owner)
+    {
+        string log;
+        try { log = await Model.ReadLogAsync(); }
+        catch (TimeoutException) { Model.Inform("托盘暂未响应，请稍后重试。"); return; }
+        if (!owner.IsVisible) return;
+        var prompt = new Prompt(owner, "脱敏日志", "复制日志", 560);
+        prompt.Body.Children.Add(Text("本次运行最近 80 条事件。只记录状态、数量和错误码，完全退出后清空。",
+            "Hint", new(0, 4, 0, 12)));
+        var content = Text(log);
+        content.FontSize = 13;
+        var save = Button("另存为 .log", "", () =>
+        {
+            try
+            {
+                var picker = new SaveFileDialog
+                {
+                    Title = "保存脱敏日志", Filter = "日志文件|*.log", FileName = "Luma-RGB.log",
+                    DefaultExt = ".log", AddToRecent = false, OverwritePrompt = true
+                };
+                if (picker.ShowDialog(prompt) != true) return;
+                File.WriteAllText(picker.FileName, log, new System.Text.UTF8Encoding(true));
+                prompt.DialogResult = false;
+                Model.Inform("已保存脱敏日志。");
+            }
+            catch (Exception) { Model.Inform("日志保存失败，请重试或复制日志。"); }
+        }, "Quiet");
+        save.HorizontalAlignment = HorizontalAlignment.Left;
+        save.Margin = new(0, 0, 0, 12);
+        prompt.Body.Children.Add(save);
+        prompt.Body.Children.Add(content);
+        if (prompt.ShowDialog() != true) return;
+        try { Clipboard.SetText(log); Model.Inform("已复制脱敏日志。"); }
+        catch (System.Runtime.InteropServices.ExternalException) { Model.Inform("剪贴板正忙，请稍后重试。"); }
+    }
+
+    internal static string TransferError(Exception error, bool local, bool cancelled) => error switch
+    {
+        OperationCanceledException when cancelled => local ? "已取消导入。" : "已取消下载。",
+        OperationCanceledException => "下载超时。可重试或选择本机安装包。",
+        HttpRequestException { StatusCode: { } code } => $"下载站返回 HTTP {(int)code}。可稍后重试或选择本机安装包。",
+        HttpRequestException { HttpRequestError: HttpRequestError.ResponseEnded } =>
+            "下载中断，文件未收齐。可重试或选择本机安装包。",
+        HttpRequestException => "无法连接下载站。可复制官方链接，用浏览器下载后选择本机安装包。",
+        InvalidDataException => "文件校验未通过。请核对官方版本，或重新解压完整离线包。",
+        FileNotFoundException when local => "所选文件已移走，请重新选择。",
+        IOException when (error.HResult & 0xffff) is 39 or 112 => "磁盘空间不足，请清理空间后重试。",
+        IOException when (error.HResult & 0xffff) is 32 or 33 => "文件正被占用。请关闭安装向导后重试。",
+        UnauthorizedAccessException or IOException => $"文件读写失败（0x{error.HResult:X8}）。" +
+            "请检查「设置 → 配置目录」下的 Hardware\\Packages，或把官方文件放在 Luma.exe 旁的 Components 文件夹中。",
+        _ => $"获取失败（0x{error.HResult:X8}）。请重试或使用完整离线包。"
+    };
 }

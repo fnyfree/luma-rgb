@@ -210,6 +210,12 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
     [DllImport("advapi32.dll")]
     private static extern bool CloseServiceHandle(nint service);
 
+    internal static ServiceState EngineService()
+    {
+        var service = Service("OpenRGB");
+        return service == ServiceState.Absent ? Service("OpenRGBService") : service;
+    }
+
     internal static ServiceState Service(string name)
     {
         using var manager = OpenSCManagerW(null, null, 1);
@@ -249,7 +255,7 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
 
     private async Task<OpenRgbOutput> ConnectSdk(int port, CancellationToken token)
     {
-        var session = await OpenRgbOutput.ConnectAsync(port, token).ConfigureAwait(false);
+        var session = await OpenRgbOutput.ConnectAsync(port, token, localBoard: Inventory.BoardProduct()).ConfigureAwait(false);
         try
         {
             int reserved = _reservedEngine;

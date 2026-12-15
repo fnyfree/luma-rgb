@@ -9,16 +9,17 @@ internal sealed partial class DevicesPage
 {
     private void AddHeaderControls(DeviceReport report)
     {
-        var boards = report.Devices.Where(d => d.Headers.Length != 0).ToArray();
+        var boards = Session.ConfigurableBoards(report).ToArray();
         if (boards.Length == 0 && !report.Devices.Any(Session.IsHeader)) return;
         var panel = new StackPanel();
         foreach (var board in boards)
         {
             var settings = Button("设置灯口", "Settings", () => EditHeaderLengths(board));
             settings.IsEnabled = Model.CanConfigureHeaders;
-            var sizes = string.Join("   ·   ", board.Headers.Select(h => h.Count == 0
-                ? $"{h.Number} 号未启用" : $"{h.Number} 号 {h.Count} 颗"));
-            var title = boards.Length > 1 ? board.Name + "  ·  ARGB" : "主板 ARGB 接口";
+            var sizes = string.Join("   ·   ", board.Headers.Select(h =>
+                $"{HardwareSummary.Connector(board, h)} {(h.Count == 0 ? "未启用" : $"{h.Count} 颗")}"));
+            var title = boards.Length > 1 ? board.Name + "  ·  ARGB" :
+                board.Detail == "ASUS" ? "主板 ARGB 接口" : HardwareSummary.BoardVendor(board) + "主板灯口";
             panel.Children.Add(Row("Strip", title, sizes, settings));
             panel.Children.Add(Line());
         }
@@ -27,6 +28,9 @@ internal sealed partial class DevicesPage
         var test = Button(active ? "结束测试" : "测试风扇灯", "Fan", () => Model.TestHeaders(!active));
         test.IsEnabled = active || Model.CanTestHeaders;
         string[] labels = ["1 红", "2 绿", "3 蓝", "4 黄"];
+        if (boards is [{ Detail: "MSI" or "Gigabyte" } single])
+            foreach (var h in single.Headers)
+                labels[h.Number - 1] = $"{HardwareSummary.Connector(single, h)} {labels[h.Number - 1][^1]}";
         var legend = string.Join("、", Session.EnabledHeaders(report, Settings.Excluded)
             .Where(i => i is >= 1 and <= 4).Distinct().Order().Select(i => labels[i - 1]));
         var hint = Model.HeaderTest switch
@@ -35,7 +39,7 @@ internal sealed partial class DevicesPage
             HeaderPhase.Dark => "熄灯测试中，10 秒后恢复。",
             _ when test.IsEnabled => $"接口 {legend}  ·  40 秒后自动恢复",
             _ when boards.Length > 0 && boards.All(d => d.Headers.All(h => h.Count == 0)) =>
-                "先设置灯口长度，再测试风扇或灯带是否跟随主板。",
+                "先启用已接线的灯口，再测试风扇或灯带是否跟随主板。",
             _ => "请开灯并启用至少一个 ARGB 接口。空闲或锁屏期间暂停测试。"
         };
         panel.Children.Add(Row("Fan", active ? "正在定位 ARGB 接口" : "风扇灯与灯带", hint, test));
@@ -52,15 +56,16 @@ internal sealed partial class DevicesPage
         var inputs = new List<TextBox>();
         foreach (var header in device.Headers)
         {
-            var input = Input($"ARGB 接口 {header.Number} 灯珠数", header.Count.ToString(CultureInfo.InvariantCulture), 3, 80);
+            var name = device.Detail == "ASUS" ? $"ARGB 接口 {header.Number}" : HardwareSummary.Connector(device, header);
+            var input = Input($"{name} 灯珠数", header.Count.ToString(CultureInfo.InvariantCulture), 3, 80);
             input.GotKeyboardFocus += (_, _) => input.SelectAll();
             inputs.Add(input);
-            var row = Row("Strip", $"ARGB 接口 {header.Number}", $"0 到 {header.Maximum} 颗", input);
+            var row = Row("Strip", name, $"0 到 {header.Maximum} 颗", input);
             row.Margin = new(0, 5, 0, 5);
             prompt.Body.Children.Add(row);
         }
         prompt.InitialFocus = inputs[0];
-        if (device.Headers.Any(h => h.Count == 0))
+        if (device.Detail == "ASUS" && device.Headers.Any(h => h.Count == 0))
         {
             var fill = Button($"空灯口填入 {Settings.HeaderLeds} 颗", "", () =>
             {
@@ -75,13 +80,13 @@ internal sealed partial class DevicesPage
         }
         string store = Model.Engine?.Running == true ? "本次引擎使用临时配置，退出后需重新设置。"
             : "长度保存在 OpenRGB 中。";
-        prompt.Body.Children.Add(Text(store + "保存时灯效会短暂停顿。",
+        prompt.Body.Children.Add(Text(store + (device.Detail == "Gigabyte" ? "更改长度可能更新控制器的灯珠数量。" : "") + "保存时灯效会短暂停顿。",
             "Hint", new(0, 12, 0, 0)));
 
         var changes = new HeaderLength[device.Headers.Length];
         prompt.Validate = () =>
         {
-            if (!Model.CanConfigureHeaders || !Model.Report.Devices.Any(d =>
+            if (!Model.CanConfigureHeaders || !Session.ConfigurableBoards(Model.Report).Any(d =>
                     d.Id == device.Id && d.Headers.SequenceEqual(device.Headers)))
                 return "设备或连接状态已改变，请取消并重新打开灯口设置。";
             for (int i = 0; i < inputs.Count; i++)
@@ -91,7 +96,7 @@ internal sealed partial class DevicesPage
                     || count < 0 || count > header.Maximum)
                 {
                     inputs[i].Focus();
-                    return $"接口 {header.Number} 需要 0 到 {header.Maximum} 之间的整数。";
+                    return $"{HardwareSummary.Connector(device, header)} 需要 0 到 {header.Maximum} 之间的整数。";
                 }
                 changes[i] = new(header.Zone, header.Number, header.Count, count);
             }

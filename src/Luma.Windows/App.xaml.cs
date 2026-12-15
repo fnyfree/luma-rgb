@@ -95,7 +95,14 @@ public partial class App : Application
                     if (self.Id == other.Id || self.SessionId != other.SessionId ||
                         other.MainModule?.FileVersionInfo is not { ProductName: "Luma RGB" } info) continue;
                     var live = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart);
-                    if (live.ToString(3) == requested.ToString(3)) continue;
+                    if (live.ToString(3) == requested.ToString(3))
+                    {
+                        if (string.Equals(info.FileName, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase) ||
+                            !Directory.Exists(Path.Combine(AppContext.BaseDirectory, "Components"))) continue;
+                        MessageBox.Show("已唤起其他目录中的 Luma RGB。要使用这份离线包，请先在原窗口的「设置」中选择「完全退出」，然后再打开本目录的 Luma.exe。",
+                            "Luma RGB · 切换目录", MessageBoxButton.OK, MessageBoxImage.Information);
+                        return;
+                    }
                     MessageBox.Show($"已唤起正在运行的 Luma RGB {live}。\n\n要使用 {requested.ToString(3)}，请在当前窗口的「设置」中选择「完全退出」，然后重新打开此版本。",
                         "Luma RGB · 版本切换", MessageBoxButton.OK, MessageBoxImage.Information);
                     return;

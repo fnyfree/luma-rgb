@@ -46,6 +46,7 @@ internal sealed partial class Session : IAsyncDisposable
     internal void ReportTray(string? warning)
     {
         if (TrayWarning == warning) return;
+        Record(new(LogArea.Tray, warning == null ? LogState.Ok : LogState.Unavailable));
         TrayWarning = warning;
         Changed?.Invoke();
     }
@@ -72,6 +73,7 @@ internal sealed partial class Session : IAsyncDisposable
             : DeviceReport.Searching;
         if (store != null)
         {
+            Record(new(LogArea.Session, LogState.Start));
             var transport = factory ?? new OutputFactory();
             _output = new OutputRouter(transport, report =>
             {
@@ -143,6 +145,7 @@ internal sealed partial class Session : IAsyncDisposable
             Report.Devices.SequenceEqual(report.Devices) && Report.Skipped.SequenceEqual(report.Skipped) &&
             Report.Sources.SequenceEqual(report.Sources)) return;
         Report = report;
+        Record(LogEvent.Connection(report));
         UpdateTimers();
         if (HeaderTest != HeaderPhase.None && !CanTestHeaders) TestHeaders(false);
         else DevicesChanged?.Invoke();
@@ -283,11 +286,13 @@ internal sealed partial class Session : IAsyncDisposable
             _store.Save(Settings);
             _dirty = false;
             SaveProblem = null;
+            if (oldProblem != null) Record(new(LogArea.Settings, LogState.Ok));
             if (oldProblem != null) Inform("设置已重新保存。");
             else if (DataFolder != oldFolder && _started) Inform("已切换配置目录，详情见设置。");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
         {
+            Record(LogEvent.Failure(LogArea.Settings, e));
             SaveProblem = e is InvalidDataException ? e.Message :
                 $"设置尚未保存（0x{e.HResult:X8}）。请在「设置」中查看目录并重试。";
             if (oldProblem != SaveProblem) Inform(SaveProblem);

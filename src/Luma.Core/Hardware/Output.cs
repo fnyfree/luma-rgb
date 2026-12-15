@@ -15,7 +15,7 @@ public sealed record SkippedLight(LightDevice Device, string Reason);
 
 public sealed record LightSection(string Id, string Name, int First, int Count);
 
-/// <summary>A linear ARGB connector explicitly identified by an OpenRGB Aura USB descriptor.</summary>
+/// <summary>A validated linear ARGB connector on a supported OpenRGB motherboard.</summary>
 public sealed record SdkHeader(int Zone, int Number, string Section, int First, int Count, int Maximum);
 
 public sealed record LightDevice(string Id, string Name, string Detail, int LedCount,

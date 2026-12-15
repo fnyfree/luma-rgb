@@ -5,23 +5,34 @@ using System.Net.Sockets;
 using System.IO;
 using System.Net.Http;
 using Luma.Windows.Services;
+using Luma.Windows.Pages;
 
 namespace Luma.DesktopTests;
 
 internal static class ComponentChecks
 {
-    private sealed class Reply(byte[] bytes, bool downgrade = false) : HttpMessageHandler
+    private sealed class Reply(byte[] bytes, bool downgrade = false, Stream? stream = null,
+        ComponentPackage? expected = null) : HttpMessageHandler
     {
         internal int Requests;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage message, CancellationToken token)
         {
             Requests++;
-            if (message.RequestUri?.AbsoluteUri != ComponentStore.Driver.Url)
+            var package = expected ?? ComponentStore.Driver;
+            if (message.RequestUri?.AbsoluteUri != package.Url)
                 throw new Exception("Unexpected download destination.");
             if (downgrade) message.RequestUri = new Uri("http://invalid.example/component");
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                { RequestMessage = message, Content = new ByteArrayContent(bytes) });
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+                { RequestMessage = message, Content = stream == null ? new ByteArrayContent(bytes) : new StreamContent(stream) };
+            if (stream != null) response.Content.Headers.ContentLength = package.Size;
+            return Task.FromResult(response);
         }
+    }
+
+    private sealed class Interrupted : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromException<int>(new HttpIOException(HttpRequestError.ResponseEnded, "connection reset"));
     }
 
     public static void Offline(Action<bool, string> verify)
@@ -54,6 +65,48 @@ internal static class ComponentChecks
             Refuse(driver, new Reply(fake), 1);
             verify(!Directory.EnumerateFiles(data, "*", SearchOption.AllDirectories).Any(),
                 "foreign URLs, downgraded requests, forged sizes and wrong digests fail without residue");
+            foreach (var response in new Stream[] { new Interrupted(), new MemoryStream([1, 2]) })
+            {
+                try
+                {
+                    store.DownloadAsync(driver, null, default, new Reply([], stream: response)).GetAwaiter().GetResult();
+                    throw new Exception("Accepted interrupted transfer");
+                }
+                catch (HttpRequestException e)
+                {
+                    verify(DevicesPage.TransferError(e, false, false).Contains("下载中断") &&
+                        LogEvent.Failure(LogArea.PawnIoDownload, e).State == LogState.Interrupted &&
+                        !Directory.EnumerateFiles(data, "*", SearchOption.AllDirectories).Any(),
+                        "lost network stream or early EOF reports network failure without partial files");
+                }
+            }
+            var broken = Directory.CreateDirectory(Path.Combine(root.FullName, "配置冲突"));
+            File.WriteAllText(Path.Combine(broken.FullName, "Hardware"), "keep");
+            using var notSent = new Reply([]);
+            try
+            {
+                new ComponentStore(root.FullName, broken.FullName).DownloadAsync(driver, null, default, notSent)
+                    .GetAwaiter().GetResult();
+                throw new Exception("Ignored Hardware path conflict");
+            }
+            catch (IOException e)
+            {
+                verify(notSent.Requests == 0 && DevicesPage.TransferError(e, false, false).Contains("Hardware") &&
+                    File.ReadAllText(Path.Combine(broken.FullName, "Hardware")) == "keep",
+                    "a conflicting file under the data directory is a local error and is not overwritten");
+            }
+            verify(DevicesPage.TransferError(new HttpRequestException(null, null, HttpStatusCode.Forbidden), false, false).Contains("403") &&
+                DevicesPage.TransferError(new UnauthorizedAccessException(), false, false).Contains("0x80070005") &&
+                DevicesPage.TransferError(new IOException("", unchecked((int)0x80070070)), false, false).Contains("空间不足") &&
+                DevicesPage.TransferError(new OperationCanceledException(), false, true).Contains("取消"),
+                "HTTP, directory permissions, disk capacity and explicit cancellation have distinct remedies");
+            try { store.Import(driver, Path.Combine(bundle.FullName, driver.Name), default); throw new Exception("Imported bad file"); }
+            catch (InvalidDataException)
+            {
+                verify(!Directory.EnumerateFiles(data, "*", SearchOption.AllDirectories).Any(),
+                    "an unverified local installer never enters the package cache");
+            }
+            CheckLog(verify);
 
             OwnedEngine.PrepareProfile(data);
             using var profile = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(data, "OpenRGB", "OpenRGB.json")));
@@ -101,7 +154,28 @@ internal static class ComponentChecks
         finally { root.Delete(true); }
     }
 
-    public static void Verify(string assets, bool noDetect)
+    private static void CheckLog(Action<bool, string> verify)
+    {
+        const string secret = @"C:\Users\private\SerialABC\person@email.test https://example.test/path?key=abcdef";
+        var log = new DiagnosticLog();
+        log.Add(LogEvent.Failure(LogArea.OpenRgbDownload, new HttpRequestException(secret, null, HttpStatusCode.BadGateway)));
+        log.Add(LogEvent.Failure(LogArea.Settings, new UnauthorizedAccessException(secret)));
+        log.Add(LogEvent.Connection(new(ConnectionState.Ready, secret, [new(secret, secret, secret, 24)])));
+        string text = log.Format();
+        verify(text.Contains("502") && text.Contains("0x80070005") && text.Contains("灯区 1") &&
+            !new[] { "private", "SerialABC", "email", "https", "abcdef", "Users", "C:\\" }.Any(text.Contains),
+            "diagnostics never serialize usernames, paths, serials, URLs, controller names or exception messages");
+        for (int i = 0; i < 200; i++)
+        {
+            log.Add(new(LogArea.Sdk, LogState.Ok, Devices: i));
+            log.Add(new(LogArea.Sdk, LogState.Ok, Devices: i));
+        }
+        text = log.Format();
+        verify(text.Split('\n').Length == DiagnosticLog.Capacity + 2 && !text.Contains("0x80070005") &&
+            text.Contains("灯区 120") && text.Contains("灯区 199"), "diagnostics coalesce repeats and evict the oldest events");
+    }
+
+    public static void Verify(string assets, bool noDetect, bool online)
     {
         var root = Path.Combine(Path.GetTempPath(), "luma-" + Guid.NewGuid().ToString("N"));
         var bundle = Path.Combine(root, "Components");
@@ -109,13 +183,46 @@ internal static class ComponentChecks
         try
         {
             var store = new ComponentStore(root, Path.Combine(root, "Data"));
+            var app = Directory.CreateDirectory(Path.Combine(root, "便携版 空目录")).FullName;
+            var imported = new ComponentStore(app, Path.Combine(root, "本机 导入"));
+            var downloaded = new ComponentStore(app, Path.Combine(root, "下载 缓存"));
+            var readOnly = new ComponentStore(root, Path.Combine(root, "冲突"));
+            File.WriteAllText(Path.Combine(root, "冲突"), "keep");
             foreach (var entry in new[] { ComponentStore.Engine, ComponentStore.Driver })
             {
                 string file = Path.Combine(bundle, entry.Name);
                 File.Copy(Path.Combine(assets, entry.Name), file);
-                if (store.Inspect(entry) != PackageState.Bundled) throw new IOException("Digest or length mismatch");
-                Console.WriteLine($"Verified {entry.Name}  {entry.Size}");
+                if (store.Inspect(entry) != PackageState.Bundled || readOnly.Inspect(entry) != PackageState.Bundled)
+                    throw new IOException("Digest or length mismatch");
+                if (imported.Inspect(entry) != PackageState.Missing) throw new Exception("Unexpected initial cache");
+                string renamed = Path.Combine(root, "官方安装包 (1)" + Path.GetExtension(file));
+                File.Copy(file, renamed);
+                imported.Import(entry, renamed, default);
+                if (imported.Inspect(entry) != PackageState.Downloaded) throw new Exception("Import not reusable");
+                using var fixture = online ? null : new Reply([], stream: File.OpenRead(file), expected: entry);
+                downloaded.DownloadAsync(entry, null, default, fixture).GetAwaiter().GetResult();
+                if (downloaded.Inspect(entry) != PackageState.Downloaded) throw new Exception("Download not reusable");
+                var saved = Path.Combine(root, "下载 缓存", "Hardware", "Packages", entry.Name);
+                using (File.Open(saved, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    downloaded.DownloadAsync(entry, null, default, new Reply([], stream: File.OpenRead(file), expected: entry))
+                        .GetAwaiter().GetResult();
+                using (File.Open(saved, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    try
+                    {
+                        downloaded.DownloadAsync(entry, null, default, new Reply([], stream: File.OpenRead(file), expected: entry))
+                            .GetAwaiter().GetResult();
+                        throw new Exception("Overwrote a locked cache file");
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                }
+                if (downloaded.Inspect(entry) != PackageState.Downloaded ||
+                    Directory.EnumerateFiles(root, "*.partial", SearchOption.AllDirectories).Any())
+                    throw new Exception("Cache not preserved after failure");
+                Console.WriteLine($"Verified {entry.Name} {entry.Size} bytes, bundle, import, {(online ? "HTTPS" : "simulated HTTP")}, cache and locked file handling");
             }
+            imported.Prepare(default);
+            downloaded.Prepare(default);
             var path = store.Prepare(default);
             Console.WriteLine($"Verified {ComponentStore.List.Files.Count} extracted files against the independent portable release");
             if (store.Prepare(default) != path) throw new IOException("Runtime was not reused");
