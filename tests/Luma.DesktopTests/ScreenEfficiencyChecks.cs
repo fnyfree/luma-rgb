@@ -14,6 +14,7 @@ internal static class ScreenEfficiencyChecks
         CheckRefresh(verify);
         CheckReadings(verify);
         CheckBackground(verify);
+        CheckPlaybackPixels(verify);
     }
 
     private static void CheckRefresh(Action<bool, string> verify)
@@ -67,6 +68,62 @@ internal static class ScreenEfficiencyChecks
                 !Redraw(overlay with { Overlay = false }, default),
                 $"{face} overlay tracks temperatures independently of load");
         }
+    }
+
+    private static void CheckPlaybackPixels(Action<bool, string> verify)
+    {
+        var folder = Directory.CreateTempSubdirectory("LumaPlaybackPixels");
+        try
+        {
+            using var cache = new ScreenRenderer.Background();
+            var now = new DateTime(2026, 12, 31, 17, 40, 0);
+            var expected = new byte[TrccProtocol.PixelBytes];
+            var actual = new byte[expected.Length];
+            foreach (bool gif in new[] { true, false })
+            {
+                ClipInfo info;
+                using (var file = new FileStream(Path.Combine(folder.FullName, "screen.lmc"),
+                    FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                {
+                    var writer = new ScreenClip.ClipWriter(file, gif, null, default);
+                    int time = 0;
+                    foreach (var (width, height) in new[] { (320, 240), (240, 320), (480, 270) })
+                    {
+                        using var frame = new System.Drawing.Bitmap(width, height);
+                        using (var g = System.Drawing.Graphics.FromImage(frame))
+                        {
+                            g.Clear(System.Drawing.Color.MidnightBlue);
+                            g.FillEllipse(System.Drawing.Brushes.MediumSpringGreen, -5, 13, width / 2, height);
+                            g.FillRectangle(System.Drawing.Brushes.Tomato, width / 2, 0, width / 2, height / 2);
+                            g.DrawLine(System.Drawing.Pens.White, 0, 0, width - 1, height - 1);
+                        }
+                        writer.Add(frame, time);
+                        time += 100;
+                    }
+                    info = writer.Finish(time);
+                }
+
+                using var clip = new ScreenClip(folder.FullName, info.Hash);
+                for (int frame = 0; frame < info.Count; frame++)
+                foreach (int angle in new[] { 0, 90, 180, 270 })
+                foreach (bool overlay in new[] { false, true })
+                foreach (bool fit in new[] { false, true })
+                {
+                    var face = new ScreenSettings
+                    {
+                        Face = ScreenFace.Motion, Angle = angle, Overlay = overlay, FitImage = fit, ClipHash = info.Hash
+                    };
+                    using var art = ScreenRenderer.Draw(face, MonitorSample.Example, now, folder.FullName, clip, frame);
+                    ScreenRenderer.Pixels(art, expected);
+                    Array.Fill(actual, (byte)0xCC);
+                    ScreenRenderer.RenderPixels(face, MonitorSample.Example, now, folder.FullName, clip, frame, cache, actual);
+                    if (!actual.AsSpan().SequenceEqual(expected))
+                        throw new InvalidOperationException($"Playback pixels differ at {gif}/{frame}/{angle}/{overlay}/{fit}");
+                }
+                verify(cache.Builds == 0, $"{(gif ? "GIF" : "Video")} pixels match all orientations, fits and overlays");
+            }
+        }
+        finally { folder.Delete(true); }
     }
 
     private static void CheckBackground(Action<bool, string> verify)

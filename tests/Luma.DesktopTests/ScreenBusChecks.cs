@@ -94,8 +94,37 @@ internal static class ScreenBusChecks
         if (!usb.Black) throw new Exception("Disable failed to clear the screen");
         worker.Update(request);
         await Until("enable", () => Read().Connected && !usb.Black);
+        // A valid timeline can contain a frame rejected during compositing,
+        // after the reusable pixel surface was cleared. Returning to the previous
+        // face must redraw it rather than send those partially modified pixels.
+        var folder = Directory.CreateTempSubdirectory("LumaInvalidPlayback");
+        try
+        {
+            using var image = new System.Drawing.Bitmap(481, 240);
+            using var png = new MemoryStream();
+            image.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+            var file = Path.Combine(folder.FullName, "screen.lmc");
+            using (var writer = new BinaryWriter(File.Create(file)))
+            {
+                writer.Write("LUMALCD\u0001"u8);
+                writer.Write(1);
+                writer.Write(100);
+                writer.Write(1);
+                writer.Write(0);
+                writer.Write((int)png.Length);
+                writer.Write(png.ToArray());
+            }
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file)));
+            int before = worker.Renders;
+            worker.Update(request with { Folder = folder.FullName,
+                Options = options with { Face = ScreenFace.Motion, ClipHash = hash } });
+            await Until("invalid motion frame", () => !Read().Connected && Read().Message.Contains("过大"));
+            worker.Update(request);
+            await Until("redraw after failed motion", () => Read().Connected && !usb.Black && worker.Renders > before);
+        }
+        finally { folder.Delete(true); }
         await worker.CloseAsync(true);
-        if (!usb.Black || usb.Active != 0 || usb.MaxActive != 1 || usb.Opens != 4)
+        if (!usb.Black || usb.Active != 0 || usb.MaxActive != 1 || usb.Opens != 5)
             throw new Exception("Unexpected owner lifetime or final packet");
         if (usb.WrongThread || usb.OwnerThread == 0)
             throw new Exception("LCD writes moved across workers during a reconnect or shutdown");

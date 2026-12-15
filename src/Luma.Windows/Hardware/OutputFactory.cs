@@ -41,11 +41,32 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
 #else
     public static bool Compact => false;
 #endif
+    private const string SignalConflict = "SignalRGB 正在运行。完全退出后会自动恢复当前灯效。";
+    private static bool SignalActive(RunningApps apps) =>
+        apps.Signal || FindWindowW(null, "SignalRGB") != IntPtr.Zero;
+
+    // A live, exclusive SDK session only needs a fresh conflict check. Querying
+    // unrelated vendor services can stall behind the Windows service manager.
+    internal static bool ExclusiveSdk(OutputKind kind, bool refresh, bool available, bool splitMemory, int reserved) =>
+        !refresh && available && (kind == OutputKind.OpenRgb ||
+            kind == OutputKind.Auto && !splitMemory && reserved == 0);
+
     public OutputPlan Plan(Preferences settings, bool refresh)
     {
         if (settings.Output == OutputKind.Preview) return OutputPlan.Preview;
+        var sdk = _sdk;
+        if (ExclusiveSdk(settings.Output, refresh, sdk is { IsAvailable: true },
+                settings.OpenRgbMemoryOnly && sdk is { OnlyMemory: true }, _reservedEngine))
+        {
+            var apps = Controllers(true);
+            if (apps.OpenRgb)
+            {
+                _ramPlan = false;
+                return SignalActive(apps) ? OutputPlan.Paused(SignalConflict) : new([OutputKind.OpenRgb]);
+            }
+        }
         var state = ReadEnvironment(refresh);
-        if (state.Signal) return OutputPlan.Paused("SignalRGB 正在运行。完全退出后会自动恢复当前灯效。");
+        if (state.Signal) return OutputPlan.Paused(SignalConflict);
         if (settings.Output != OutputKind.Auto) return new([settings.Output]);
         _ramPlan = !refresh && settings.OpenRgbMemoryOnly && _sdk is { OnlyMemory: true, IsAvailable: true };
         var keepBoard = !refresh && CanRetainAura(state, _sdk);
@@ -72,7 +93,7 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
     internal static OutputPlan Automatic(EnvironmentState state, bool board, bool gpu, bool lamps,
         bool nvidia = false, bool ramOnly = false, bool keepBoard = false)
     {
-        if (state.Signal) return OutputPlan.Paused("SignalRGB 正在运行。完全退出后会自动恢复当前灯效。");
+        if (state.Signal) return OutputPlan.Paused(SignalConflict);
         // An external session can only share if it reports RAM and nothing else.
         // A pinned companion can explicitly omit USB motherboards. Never share its GPU,
         // the vendor COM service or Windows LampArray through this exception.
@@ -100,9 +121,10 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
     public string? Conflict(OutputKind kind)
     {
         if (kind == OutputKind.Preview) return null;
+        if (kind == OutputKind.OpenRgb) return SignalActive(Controllers(true)) ? SignalConflict : null;
         var state = ReadEnvironment(false);
-        if (state.Signal) return "SignalRGB 正在运行。完全退出后会自动恢复当前灯效。";
-        if (kind != OutputKind.OpenRgb && state.OpenRgb &&
+        if (state.Signal) return SignalConflict;
+        if (state.OpenRgb &&
             !(_sharingAura && kind == OutputKind.Aura && CanRetainAura(state, _sdk)) &&
             !(_sharingMemory && kind is (OutputKind.Aura or OutputKind.Colorful or OutputKind.Nvidia) &&
                 _sdk is { OnlyMemory: true, IsAvailable: true }))
@@ -132,7 +154,7 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         var apps = Controllers(true);
         // Window titles are an RGB fallback only. The LCD watchdog shares the process
         // snapshot but has no reason to enumerate desktop windows or talk to services.
-        bool signal = apps.Signal || FindWindowW(null, "SignalRGB") != IntPtr.Zero;
+        bool signal = SignalActive(apps);
         using var manager = OpenSCManagerW(null, null, 1);
         bool Running(string name)
         {

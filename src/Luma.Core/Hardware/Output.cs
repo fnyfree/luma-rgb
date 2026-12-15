@@ -110,6 +110,7 @@ public sealed class OutputWorker : IAsyncDisposable
     {
         ILightOutput? output = null;
         Request? prior = null;
+        int? serialPort = null;
         var retryAt = DateTimeOffset.MinValue;
         var checkAt = DateTimeOffset.MinValue;
         var token = _stopping.Token;
@@ -163,6 +164,7 @@ public sealed class OutputWorker : IAsyncDisposable
                         // session. Only this worker waits. Switching devices and shutdown still cancel it.
                         timeout.CancelAfter(TimeSpan.FromSeconds(settings.Output == OutputKind.AuraSdk ? 85 : 6));
                         output = await _factory.ConnectAsync(settings, timeout.Token).ConfigureAwait(false);
+                        if (output is OpenRgbOutput sdk && serialPort == settings.SdkPort) sdk.UseSerialWrites();
                         if (output.Devices.Count == 0)
                             throw new IOException(output.Skipped.Count == 0 ? "没有找到可用的灯光设备。" :
                                 "已发现控制器，暂时没有能实时调色的灯区。请查看下方说明。");
@@ -203,7 +205,13 @@ public sealed class OutputWorker : IAsyncDisposable
                         UnauthorizedAccessException => "设备访问受限，请先退出其他灯控软件。",
                         _ => error.Message
                     };
-                    retryAt = _time.GetUtcNow().AddSeconds(error is DeviceBusyException ? 2 :
+                    // Discard an interrupted SDK batch, including all pending ACKs.
+                    // Retry the latest intent once on a fresh serial connection.
+                    // Subsequent failures retain the usual backoff.
+                    bool fallback = error is OpenRgbOutput.BatchTimeout && settings.Output == OutputKind.OpenRgb &&
+                        serialPort != settings.SdkPort;
+                    if (fallback) serialPort = settings.SdkPort;
+                    retryAt = _time.GetUtcNow().AddSeconds(fallback ? 1 : error is DeviceBusyException ? 2 :
                         settings.Output is OutputKind.AuraSdk or OutputKind.Nvidia ? 90 : 8);
                     _report(new(error is DeviceBusyException ? ConnectionState.Paused : ConnectionState.Unavailable,
                         reason, []) { Skipped = skipped });

@@ -41,6 +41,21 @@ internal static class RigPreviewChecks
         if (!off.AsSpan().SequenceEqual(Frame(Rgb.Black)) ||
             !red.AsSpan().SequenceEqual(Frame(new Rgb(255, 0, 0))))
             throw new InvalidOperationException("The preview retained a previous color or size.");
+        // Keep the original drawing open on the compositor. A color tick should
+        // update even when no layout or OnRender pass follows the setter.
+        var retained = new DrawingVisual();
+        using (var dc = retained.RenderOpen()) preview.Paint(dc, 760, 210);
+        foreach (var (color, expected) in new[]
+            { (new Rgb(0, 0, 255), blue), (Rgb.Black, off), (new Rgb(255, 0, 0), red) })
+        {
+            preview.Color = color;
+            var target = new RenderTargetBitmap(760, 210, 96, 96, PixelFormats.Pbgra32);
+            target.Render(retained);
+            var pixels = new byte[expected.Length];
+            target.CopyPixels(pixels, 760 * 4, 0);
+            if (!expected.AsSpan().SequenceEqual(pixels))
+                throw new InvalidOperationException("The retained preview differed from a full redraw.");
+        }
         Console.WriteLine("PASS  live preview recolors the fans and restores lights after resize and blackout");
     }
 }

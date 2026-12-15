@@ -121,7 +121,9 @@ internal static class ScreenRenderer
             if (settings.Face == ScreenFace.Motion)
             {
                 if (clip == null) throw new InvalidDataException("请先导入视频或 GIF。");
-                clip.Paint(frame, g, width, height, settings.FitImage);
+                using var bytes = clip.OpenFrame(frame);
+                using var image = D.Image.FromStream(bytes, false, false);
+                PaintImage(g, image, width, height, settings.FitImage);
                 return bitmap;
             }
             if (settings.Face == ScreenFace.Picture)
@@ -237,6 +239,46 @@ internal static class ScreenRenderer
             FormatFlags = D.StringFormatFlags.NoWrap
         };
         g.DrawString(text, font, brush, x, y, format);
+    }
+
+    internal static void RenderPixels(ScreenSettings settings, MonitorSample sample, DateTime now, string folder,
+        ScreenClip? clip, int index, Background background, byte[] pixels)
+    {
+        if (pixels.Length != TrccProtocol.PixelBytes) throw new ArgumentException(nameof(pixels));
+        if (settings.Face != ScreenFace.Motion || clip == null)
+        {
+            using var art = Draw(settings, sample, now, folder, clip, index, background);
+            Pixels(art, pixels);
+            return;
+        }
+
+        background.Clear();
+        var (width, height) = TrccProtocol.Canvas(settings.Angle);
+        using var stream = clip.OpenFrame(index);
+        using var frame = D.Image.FromStream(stream, false, false);
+        if (!settings.Overlay && frame is D.Bitmap bitmap && bitmap.PixelFormat == PixelFormat.Format24bppRgb &&
+            bitmap.Width == width && bitmap.Height == height)
+        {
+            // Our clip writer has already composited transparency onto black. For
+            // an exact-size opaque image no scaling or second bitmap is needed.
+            Pixels(bitmap, pixels);
+            return;
+        }
+
+        // Scale and composite directly into the existing BGRA buffer. Both GDI+
+        // objects must be gone before the buffer can move or be handed to USB.
+        var pin = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+        try
+        {
+            using var surface = new D.Bitmap(width, height, width * 4, PixelFormat.Format32bppArgb,
+                pin.AddrOfPinnedObject());
+            using var g = D.Graphics.FromImage(surface);
+            Configure(g);
+            g.Clear(D.Color.Black);
+            PaintImage(g, frame, width, height, settings.FitImage);
+            if (settings.Overlay) Overlay(g, width, height, sample, now);
+        }
+        finally { pin.Free(); }
     }
 
     internal static void Pixels(D.Bitmap bitmap, byte[] pixels)

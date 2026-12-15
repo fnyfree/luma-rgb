@@ -51,6 +51,19 @@ public static class TrccProtocol
         BinaryPrimitives.WriteInt32LittleEndian(frame[16..], PayloadBytes);
         if (brightness == 0) { frame.Slice(Header, PayloadBytes).Clear(); return; }
 
+        // Brightness is constant across the frame. Round each possible input once,
+        // then look up its contribution to RGB565 without rounding the output again.
+        Span<ushort> red = stackalloc ushort[256];
+        Span<ushort> green = stackalloc ushort[256];
+        Span<ushort> blue = stackalloc ushort[256];
+        for (int i = 0; i < 256; i++)
+        {
+            int value = (i * brightness + 50) / 100;
+            red[i] = (ushort)((value & 248) << 8);
+            green[i] = (ushort)((value & 252) << 3);
+            blue[i] = (ushort)(value >> 3);
+        }
+
         // The panel scans a portrait buffer. Rotate at encode time so the UI, text
         // rasterizer and image crop all work in the user's actual display orientation.
         int p = Header;
@@ -67,10 +80,7 @@ public static class TrccProtocol
             for (int x = 0; x < Height; x++, source += stride)
             {
                 int i = source * 4;
-                int r = (bgra[i + 2] * brightness + 50) / 100;
-                int g = (bgra[i + 1] * brightness + 50) / 100;
-                int b = (bgra[i] * brightness + 50) / 100;
-                ushort value = (ushort)(((r & 248) << 8) | ((g & 252) << 3) | (b >> 3));
+                ushort value = (ushort)(red[bgra[i + 2]] | green[bgra[i + 1]] | blue[bgra[i]]);
                 BinaryPrimitives.WriteUInt16LittleEndian(frame[p..], value);
                 p += 2;
             }

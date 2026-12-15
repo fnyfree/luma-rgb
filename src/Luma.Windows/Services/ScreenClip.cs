@@ -58,14 +58,13 @@ internal sealed class ScreenClip : IDisposable
         catch { _file.Dispose(); throw; }
     }
 
-    internal void Paint(int index, D.Graphics g, int width, int height, bool fit)
+    // Only the LCD owner reads this buffer. Dispose the image before opening the next frame.
+    internal MemoryStream OpenFrame(int index)
     {
         var (offset, size) = _positions[index];
         _file.Position = offset;
         _file.ReadExactly(_frame.AsSpan(0, size));
-        using var bytes = new MemoryStream(_frame, 0, size, writable: false);
-        using var frame = D.Image.FromStream(bytes, false, false);
-        ScreenRenderer.PaintImage(g, frame, width, height, fit);
+        return new MemoryStream(_frame, 0, size, writable: false);
     }
 
     public void Dispose() => _file.Dispose();

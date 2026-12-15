@@ -74,8 +74,8 @@ public sealed partial class OpenRgbOutput
             BinaryPrimitives.WriteInt32LittleEndian(payload, change.Zone);
             BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(4), change.After);
             client._resizeTarget = board;
-            if (!client.IsAvailable || Interlocked.Exchange(ref client._expecting, 1) != 0)
-                throw new IOException("主板连接已更改，请稍后重试。");
+            if (!client.IsAvailable) throw new IOException("主板连接已更改，请稍后重试。");
+            client.BeginRequest(1);
             await client.SendAsync(board.Index, 1000, payload, cancellation).ConfigureAwait(false);
             await client.AckAsync(board.Index, 1000, cancellation).ConfigureAwait(false);
             // An ACK alone doesn't prove this board applied the size. Read back the full

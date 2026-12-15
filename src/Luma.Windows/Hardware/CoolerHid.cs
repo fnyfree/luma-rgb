@@ -29,9 +29,10 @@ internal sealed class CoolerHid : IScreenPanel
 {
     private readonly SafeFileHandle _file;
     private readonly EventWaitHandle _completed = new(false, EventResetMode.ManualReset);
-    private readonly byte[] _packet = new byte[TrccProtocol.Block + 1];
-    private GCHandle _pin;
+    private readonly byte[] _packet = GC.AllocateArray<byte>(TrccProtocol.Block + 1, pinned: true);
     private readonly nint _address, _event;
+    private FrameWindow? _window;
+    private static volatile bool _sequential;
     public byte Model { get; private set; }
     public byte Variant { get; private set; }
 
@@ -39,8 +40,7 @@ internal sealed class CoolerHid : IScreenPanel
     {
         _file = file;
         _event = _completed.SafeWaitHandle.DangerousGetHandle();
-        _pin = GCHandle.Alloc(_packet, GCHandleType.Pinned);
-        _address = _pin.AddrOfPinnedObject();
+        _address = Marshal.UnsafeAddrOfPinnedArrayElement(_packet, 0);
     }
 
     internal static bool MatchesPath(string path) =>
@@ -125,9 +125,10 @@ internal sealed class CoolerHid : IScreenPanel
             // Never let the stack OVERLAPPED or pinned buffer go away with IO pending.
             CancelIoEx(_file, ref io);
             GetOverlappedResult(_file, ref io, out _, true);
+            GC.KeepAlive(this);
             throw new IOException($"水冷屏未完成传输（{error}）。");
         }
-        GC.KeepAlive(_completed);
+        GC.KeepAlive(this);
         if (length != size) throw new IOException("水冷屏 USB 数据长度不匹配。");
     }
 
@@ -135,6 +136,21 @@ internal sealed class CoolerHid : IScreenPanel
     {
         if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2 || frame[12] != 2)
             throw new InvalidDataException("屏幕画面长度或类型不匹配。");
+        if (!_sequential && SupportsWindow(Model, Variant))
+        {
+            try
+            {
+                (_window ??= new FrameWindow()).Send(_file, frame, cancellation);
+                return;
+            }
+            catch (IOException)
+            {
+                // The panel may have accepted part of the frame. Let the normal re-open
+                // path re-establish framing before retrying with one report at a time.
+                _sequential = true;
+                throw;
+            }
+        }
         var deadline = Environment.TickCount64 + 3500;
         for (int offset = 0; offset < frame.Length; offset += TrccProtocol.Block)
         {
@@ -145,11 +161,88 @@ internal sealed class CoolerHid : IScreenPanel
         }
     }
 
+    internal static bool SupportsWindow(byte model, byte variant) => model == 51 && variant == 0;
+
+    // A single owner submits reports in wire order. A fresh manual-reset event and
+    // separate pinned storage for each outstanding I/O keep the USB endpoint busy
+    // while the worker sleeps. Never queue across a frame boundary.
+    internal sealed class FrameWindow : IDisposable
+    {
+        internal const int Depth = 16;
+        private const int Size = TrccProtocol.Block + 1;
+        private readonly byte[] _data = GC.AllocateArray<byte>(Size * Depth, pinned: true);
+        private readonly NativeOverlapped[] _ops = GC.AllocateArray<NativeOverlapped>(Depth, pinned: true);
+        private readonly EventWaitHandle[] _events = new EventWaitHandle[Depth];
+        private readonly nint[] _handles = new nint[Depth];
+        private readonly nint _start;
+
+        internal FrameWindow()
+        {
+            _start = Marshal.UnsafeAddrOfPinnedArrayElement(_data, 0);
+            try
+            {
+                for (int i = 0; i < Depth; i++)
+                {
+                    _events[i] = new EventWaitHandle(false, EventResetMode.ManualReset);
+                    _handles[i] = _events[i].SafeWaitHandle.DangerousGetHandle();
+                }
+            }
+            catch { Dispose(); throw; }
+        }
+
+        internal void Send(SafeFileHandle file, ReadOnlySpan<byte> frame, CancellationToken cancellation)
+        {
+            if (frame.Length != TrccProtocol.FrameBytes) throw new InvalidDataException("屏幕画面长度错误。");
+            long deadline = Environment.TickCount64 + 3500;
+            for (int offset = 0; offset < frame.Length;)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (Environment.TickCount64 > deadline) throw new IOException("水冷屏响应超时。");
+                int posted = 0;
+                try
+                {
+                    while (posted < Depth && offset < frame.Length)
+                    {
+                        int pos = posted * Size;
+                        frame.Slice(offset, TrccProtocol.Block).CopyTo(_data.AsSpan(pos + 1));
+                        _ops[posted] = new NativeOverlapped { EventHandle = _handles[posted] };
+                        if (!WriteFile(file, _start + pos, Size, 0, ref _ops[posted]) && Marshal.GetLastWin32Error() != 997)
+                            throw new IOException("水冷屏传输中断。");
+                        posted++;
+                        offset += TrccProtocol.Block;
+                    }
+                    // Wait once, then check every preceding result without blocking.
+                    // An incomplete earlier operation also forces the conservative path.
+                    for (int i = posted - 1; i >= 0; i--)
+                    {
+                        if (!GetOverlappedResultEx(file, ref _ops[i], out uint length, i == posted - 1 ? 650u : 0u, false))
+                            throw new IOException($"水冷屏未完成传输（{Marshal.GetLastWin32Error()}）。");
+                        if (length != Size) throw new IOException("水冷屏 USB 数据长度不匹配。");
+                    }
+                    posted = 0;
+                }
+                finally
+                {
+                    // CancelIoEx is only a request. Drain every issued operation before
+                    // reusing the slots or allowing their pinned buffers to be collected.
+                    for (int i = 0; i < posted; i++) CancelIoEx(file, ref _ops[i]);
+                    for (int i = 0; i < posted; i++) GetOverlappedResult(file, ref _ops[i], out _, true);
+                    GC.KeepAlive(this);
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (var signal in _events) signal?.Dispose();
+        }
+    }
+
     public void Dispose()
     {
+        _window?.Dispose();
         _file.Dispose();
         _completed.Dispose();
-        if (_pin.IsAllocated) _pin.Free();
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

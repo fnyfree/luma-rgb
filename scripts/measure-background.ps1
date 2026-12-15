@@ -57,6 +57,7 @@ function Get-LumaCounters {
         Engine = if ($engine.Count) { $engine[0].ProcessId } else { 0 }
         EngineCpu = if ($engine.Count) { $engine[0].KernelModeTime + $engine[0].UserModeTime } else { 0 }
         EngineWrites = if ($engine.Count) { $engine[0].WriteOperationCount } else { 0 }
+        EnginePrivate = if ($engine.Count) { $engine[0].PrivatePageCount } else { 0 }
     }
 }
 
@@ -64,15 +65,20 @@ function Measure-LumaInterval($Start, $End, $Label) {
     if ($End.Engine -ne $Start.Engine) { throw 'OpenRGB process changed during sampling.' }
     $seconds = $End.Time - $Start.Time
     $scale = 100 / (1e7 * $logical * $seconds)
+    $luma = ($End.Cpu - $Start.Cpu) * $scale
+    $openRgb = ($End.EngineCpu - $Start.EngineCpu) * $scale
     [pscustomobject]@{
         Window = $Label
         Seconds = [math]::Round($seconds, 2)
-        LumaCPUPercent = [math]::Round(($End.Cpu - $Start.Cpu) * $scale, 4)
-        OpenRGBCPUPercent = [math]::Round(($End.EngineCpu - $Start.EngineCpu) * $scale, 4)
+        LumaCPUPercent = [math]::Round($luma, 4)
+        OpenRGBCPUPercent = [math]::Round($openRgb, 4)
+        CombinedCPUPercent = [math]::Round($luma + $openRgb, 4)
         LumaMcyclesPerSec = [math]::Round(($End.Cycles - $Start.Cycles) / $seconds / 1e6, 2)
         LumaWritesPerSec = [math]::Round(($End.Writes - $Start.Writes) / $seconds, 2)
         OpenRGBWritesPerSec = [math]::Round(($End.EngineWrites - $Start.EngineWrites) / $seconds, 2)
         LumaPrivateMiB = [math]::Round($End.Private / 1MB, 2)
+        OpenRGBPrivateMiB = [math]::Round($End.EnginePrivate / 1MB, 2)
+        CombinedPrivateMiB = [math]::Round(($End.Private + $End.EnginePrivate) / 1MB, 2)
     }
 }
 

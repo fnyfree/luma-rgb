@@ -13,7 +13,7 @@ internal static class Worker
 
     private sealed class Backend : IOutputFactory
     {
-        internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError;
+        internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError, BatchTimeout;
         internal int Opens, Disposals, Conflicts;
         internal readonly ConcurrentQueue<Rgb> Colors = [];
         internal readonly ConcurrentQueue<HeaderPhase> Phases = [];
@@ -50,6 +50,7 @@ internal static class Worker
             }
             public async ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
             {
+                if (parent.BatchTimeout) throw new OpenRgbOutput.BatchTimeout(new OperationCanceledException());
                 if (parent.Fail) throw new IOException("connection unavailable");
                 if (parent.Block)
                 {
@@ -359,6 +360,34 @@ internal static class Worker
             worker.Send(settings, Rgb.Black);
             await Until(() => b.Disposals == 1);
             Equal(1, b.Colors.Count);
+        });
+        test("An interrupted SDK batch gets one early reconnect with only the latest color", async () =>
+        {
+            var b = new Backend();
+            var scene = settings with { Output = OutputKind.OpenRgb };
+            await using (var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time))
+            {
+                worker.Send(scene, Rgb.White);
+                await Until(() => b.Reports.Any(r => r.State == ConnectionState.Ready));
+                b.BatchTimeout = true;
+                worker.Send(scene, new Rgb(25, 50, 75));
+                await Until(() => b.Reports.Any(r => r.State == ConnectionState.Unavailable));
+                b.Time.Advance(1);
+                b.BatchTimeout = false;
+                worker.Send(scene, Rgb.Black);
+                await Until(() => b.Colors.Count == 2);
+                Equal(2, b.Opens);
+                True(b.Colors.SequenceEqual(new[] { Rgb.White, Rgb.Black }));
+                b.Fail = true;
+                worker.Send(scene, Rgb.White);
+                await Until(() => b.Reports.Count(r => r.State == ConnectionState.Unavailable) == 2);
+                b.Time.Advance(7);
+                b.Fail = false;
+                worker.Send(scene, Rgb.Black);
+            }
+            // Dispose drains the bounded queue. A second failure cannot trigger another early retry.
+            Equal(2, b.Opens);
+            Equal(2, b.Colors.Count);
         });
         test("Failed writes back off and recover after eight seconds", async () =>
         {

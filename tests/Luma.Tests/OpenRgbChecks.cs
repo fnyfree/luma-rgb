@@ -12,6 +12,20 @@ internal static partial class OpenRgbChecks
         RegisterHeaders(test, asyncTest);
         RegisterAsusHeaders(test, asyncTest);
         RegisterGigabyteHeaders(test, asyncTest);
+        test("LED fill preserves unaligned RGBX boundaries and clears every padding byte", () =>
+        {
+            foreach (int length in new[] { 0, 1, 7, 8, 9, 257, 4096 })
+            {
+                byte[] bytes = new byte[length * 4 + 9];
+                bytes.AsSpan().Fill(0xFF);
+                SdkWrite.Fill(bytes.AsSpan(6, length * 4), new(208, 61, 131));
+                True(bytes.AsSpan(0, 6).IndexOfAnyExcept((byte)255) < 0);
+                True(bytes.AsSpan(^3).IndexOfAnyExcept((byte)255) < 0);
+                for (int i = 0; i < length; i++) Equal(0x00833DD0, BitConverter.ToInt32(bytes, 6 + i * 4));
+            }
+        });
+        foreach (var group in Enum.GetValues<GroupTest>().Skip(1))
+            asyncTest($"SDK 6 independent direct controllers: {group}", () => EndToEnd(6, group: group));
         for (int v = 1; v <= 6; v++)
         {
             int version = v;
@@ -150,7 +164,7 @@ internal static partial class OpenRgbChecks
     }
 
     private static byte[] Description(int v, string mode, int type = 1, bool hidden = false,
-        int zones = 0, bool autoSave = false, bool effectsOnly = false)
+        int zones = 0, bool autoSave = false, bool effectsOnly = false, int leds = 2)
     {
         using var buffer = new MemoryStream();
         using var w = new BinaryWriter(buffer);
@@ -160,7 +174,8 @@ internal static partial class OpenRgbChecks
         w.Write((ushort)Math.Max(zones, 1));
         for (int i = 0; i < Math.Max(zones, 1); i++)
         {
-            Text(w, $"Zone {i}"); w.Write(1); w.Write(1); w.Write(32); w.Write(effectsOnly ? 30 : zones == 0 ? 2 : 1);
+            Text(w, $"Zone {i}"); w.Write(1); w.Write(1); w.Write(Math.Max(32, leds));
+            w.Write(effectsOnly ? 30 : zones == 0 ? leds : 1);
             w.Write((ushort)0);
             if (v >= 4)
             {
@@ -176,9 +191,10 @@ internal static partial class OpenRgbChecks
                 Text(w, "灯带");
             }
         }
-        w.Write((ushort)2);
-        for (int i = 0; i < 2; i++) { Text(w, "RGB"); if (v < 6) w.Write(i); }
-        w.Write((ushort)2); w.Write(0); w.Write(0);
+        w.Write((ushort)leds);
+        for (int i = 0; i < leds; i++) { Text(w, "RGB"); if (v < 6) w.Write(i); }
+        w.Write((ushort)leds);
+        for (int i = 0; i < leds; i++) w.Write(0);
         if (v >= 5) { w.Write((ushort)1); Text(w, "Label"); w.Write(hidden ? 8 : 1); }
         if (v >= 6) { Text(w, "书桌"); w.Write(3); w.Write("{}\0"u8); }
         var bytes = buffer.ToArray();
@@ -186,9 +202,15 @@ internal static partial class OpenRgbChecks
         return bytes;
     }
 
+    private enum GroupTest
+    {
+        None, Reverse, Reject, Duplicate, WrongId, WrongCode, ChangedId, Hotplug, Cancel, EndOfStream, CancelTarget,
+        ExactBuffer, OverBuffer, SerialRetry
+    }
+
     private static async Task EndToEnd(int v, bool reject = false, bool malformed = false,
         bool duplicate = false, bool badAck = false, bool notify = false, int changed = -1, int scanning = 0,
-        bool split = false, bool truncateAck = false)
+        bool split = false, bool truncateAck = false, GroupTest group = GroupTest.None)
     {
         using var server = new TcpListener(IPAddress.Loopback, 0);
         server.Start();
@@ -240,6 +262,11 @@ internal static partial class OpenRgbChecks
             throw new Exception("Accepted partial inventory");
         }
         int a = v < 6 ? 0 : 157, b = v < 6 ? 1 : unchecked((int)0xfe004242u);
+        // Two 22-byte headers plus 1,013 RGBX pixels fit exactly in 4,096 bytes.
+        int LedCount(int id) => id != a ? 2 : group switch
+        {
+            GroupTest.ExactBuffer => 1011, GroupTest.OverBuffer => 1012, _ => 2
+        };
         await Reply(0, 0, v < 6 ? Fields(2) : Fields(2, a, duplicate ? a : b));
         await Ack(0, 0);
         byte[]? pending = null;
@@ -249,7 +276,8 @@ internal static partial class OpenRgbChecks
             if (v < 6) Equal(v, BitConverter.ToInt32(req));
             else Equal(0, req.Length);
             var descriptor = malformed && id == a ? Fields(7) :
-                Description(v, id == a ? "Static" : "Direct", zones: split && id == b ? 2 : 0);
+                Description(v, id == a && group == GroupTest.None ? "Static" : "Direct",
+                    zones: split && id == b ? 2 : 0, leds: LedCount(id));
             if (notify && id == b)
             {
                 // The final inventory response also contains the beginning of an unsolicited
@@ -272,9 +300,144 @@ internal static partial class OpenRgbChecks
         int pass = 0;
         async Task Signal(int id, int reason = 0)
         {
-            byte[] data = reason == 0 ? new byte[10] : Description(6, "Static")[4..];
-            if (reason == 0) data[0] = 2;
+            byte[] data = reason == 0 ? new byte[2 + 4 * LedCount(id)] : Description(6, "Static")[4..];
+            if (reason == 0) BitConverter.TryWriteBytes(data, (ushort)LedCount(id));
             await Reply(id, 1150, [.. Fields(8 + data.Length, reason), .. data]);
+        }
+        if (group != GroupTest.None)
+        {
+            if (group == GroupTest.SerialRetry) sdk.UseSerialWrites();
+            async Task Pixels(int id, Rgb color)
+            {
+                var payload = await Read(id, 1050);
+                int count = LedCount(id);
+                Equal(6 + 4 * count, payload.Length);
+                Equal(payload.Length, BitConverter.ToInt32(payload));
+                Equal((ushort)count, BitConverter.ToUInt16(payload, 4));
+                for (int i = 0; i < count; i++)
+                    Equal(color.R | color.G << 8 | color.B << 16, BitConverter.ToInt32(payload, 6 + 4 * i));
+            }
+            var start = new Rgb(22, 51, 112);
+            var first = sdk.ApplyAsync(start, [], ct);
+            foreach (int id in new[] { a, b })
+            {
+                await Read(id, 1100);
+                await Ack(id, 1100);
+                await Pixels(id, start);
+                await Ack(id, 1050);
+            }
+            await first;
+            await sdk.ApplyAsync(start, [], ct); // unchanged frame must stay silent
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            if (group == GroupTest.CancelTarget)
+            {
+                var single = sdk.ApplyDeviceAsync(sdk.Devices[0].Id, Rgb.Black, cancel.Token).AsTask();
+                await Pixels(a, Rgb.Black);
+                await stream.WriteAsync(Packet(a, 10, Fields(1050, 0)).AsMemory(0, 19), ct);
+                cancel.Cancel();
+                await ThrowsAsync<OperationCanceledException>(() => single);
+                True(!sdk.IsAvailable);
+                await ThrowsAsync<IOException>(async () => await sdk.ApplyAsync(Rgb.White, [], ct));
+                return;
+            }
+            var update = sdk.ApplyAsync(Rgb.Black, [], cancel.Token).AsTask();
+            if (group is GroupTest.OverBuffer or GroupTest.SerialRetry)
+            {
+                await Pixels(a, Rgb.Black);
+                True(!stream.DataAvailable);
+                await Ack(a, 1050);
+                await Pixels(b, Rgb.Black);
+                await Ack(b, 1050);
+                await update;
+                True(sdk.IsAvailable);
+                return;
+            }
+            // Both independent packets must arrive before either ACK is returned.
+            await Pixels(a, Rgb.Black);
+            await Pixels(b, Rgb.Black);
+            await Signal(a);
+            await Ack(b, 1050);
+            await Signal(b);
+            True(!update.IsCompleted);
+            switch (group)
+            {
+                case GroupTest.Cancel:
+                    cancel.Cancel();
+                    await ThrowsAsync<OpenRgbOutput.BatchTimeout>(() => update);
+                    break;
+                case GroupTest.Hotplug:
+                    await Reply(0, 100, []);
+                    await ThrowsAsync<IOException>(() => update);
+                    break;
+                case GroupTest.EndOfStream:
+                    client.Client.Shutdown(SocketShutdown.Send);
+                    await ThrowsAsync<IOException>(() => update);
+                    break;
+                case GroupTest.ChangedId:
+                    await Ack(a, 1050, 4);
+                    await ThrowsAsync<IOException>(() => update);
+                    break;
+                case GroupTest.Duplicate:
+                case GroupTest.WrongId:
+                case GroupTest.WrongCode:
+                    await Ack(group == GroupTest.Duplicate ? b : group == GroupTest.WrongId ? 777 : a,
+                        group == GroupTest.WrongCode ? 1100 : 1050);
+                    await ThrowsAsync<InvalidDataException>(() => update);
+                    break;
+                default:
+                    bool rejected = group == GroupTest.Reject;
+                    await Ack(a, 1050, rejected ? 3 : 0);
+                    await update;
+                    Equal(rejected ? 1 : 2, sdk.Devices.Count);
+                    Equal(rejected ? 1 : 0, sdk.Skipped.Count);
+                    True(sdk.IsAvailable);
+                    await sdk.ApplyAsync(Rgb.Black, [], ct);
+                    var next = sdk.ApplyAsync(start, [], ct);
+                    if (!rejected) await Pixels(a, start);
+                    await Pixels(b, start);
+                    await Ack(b, 1050);
+                    if (!rejected) await Ack(a, 1050);
+                    await next;
+                    var target = sdk.ApplyDeviceAsync(sdk.Devices.Last().Id, Rgb.Black, ct);
+                    await Pixels(b, Rgb.Black);
+                    await Ack(b, 1050);
+                    await target;
+                    if (group == GroupTest.Reverse)
+                    {
+                        // A targeted blackout must survive a later global update
+                        // while excluded. Re-enabling sends only the missing color.
+                        string[] excluded = [sdk.Devices.Last().Id];
+                        var selected = sdk.ApplyAsync(Rgb.White, excluded, ct);
+                        await Pixels(a, Rgb.White);
+                        await Ack(a, 1050);
+                        await selected;
+                        var resume = sdk.ApplyAsync(Rgb.White, [], ct);
+                        await Pixels(b, Rgb.White);
+                        await Ack(b, 1050);
+                        await resume;
+
+                        // Alternate reply order on the same stream, splitting the
+                        // headers and payloads at different offsets on every frame.
+                        for (int i = 0; i < 48; i++)
+                        {
+                            var color = new Rgb((byte)i, (byte)(255 - i), 75);
+                            var tick = sdk.ApplyAsync(color, [], ct);
+                            await Pixels(a, color);
+                            await Pixels(b, color);
+                            int left = i % 2 == 0 ? a : b;
+                            int right = left == a ? b : a;
+                            byte[] replies = [.. Packet(left, 10, Fields(1050, 0)),
+                                .. Packet(right, 10, Fields(1050, 0))];
+                            await stream.WriteAsync(replies.AsMemory(0, i), ct);
+                            await stream.WriteAsync(replies.AsMemory(i), ct);
+                            await tick;
+                        }
+                        True(sdk.IsAvailable && sdk.Devices.Count == 2 && sdk.Skipped.Count == 0);
+                    }
+                    return;
+            }
+            True(!sdk.IsAvailable);
+            return;
         }
         foreach (var color in new[] { new Rgb(22, 51, 112), Rgb.Black, new Rgb(22, 51, 112) })
         {

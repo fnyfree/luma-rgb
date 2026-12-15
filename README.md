@@ -6,7 +6,7 @@
 
 ![Luma RGB 灯光面板，冰川蓝常亮 75%](docs/images/home.png)
 
-[为什么做 Luma RGB](docs/为什么开发Luma.md) · [1.2.5 更新记录](docs/releases/v1.2.5.md) · [源码构建](#从源码构建) · C# / WPF · MIT
+[为什么做 Luma RGB](docs/为什么开发Luma.md) · [1.2.5 更新记录](docs/releases/v1.2.5.md) · [1.2.6 性能实测](docs/PERFORMANCE.md) · [源码构建](#从源码构建) · C# / WPF · MIT
 
 ## 选择下载包
 
