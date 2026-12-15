@@ -401,6 +401,8 @@ internal static class Checks
         ComponentChecks.Offline(Require);
         Task.Run(PanelChecks.LocalPipe).GetAwaiter().GetResult();
         Require(true, "local panel state, edits, stale replies, exact frame bytes and optional engine status");
+        Task.Run(PanelChecks.HostedSync).GetAwaiter().GetResult();
+        Require(true, "hosted panel sync keeps tray authority, panel intent and no-op resync");
         Task.Run(PanelChecks.Guard).GetAwaiter().GetResult();
         Require(true, "wrong window process and invalid frame sizes are rejected");
         Task.Run(PanelPreviewChecks.Run).GetAwaiter().GetResult();

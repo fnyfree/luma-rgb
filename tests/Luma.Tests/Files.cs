@@ -245,6 +245,89 @@ internal static class Files
                 other.Delete();
             }
         }));
+        test("A configuration folder we cannot see is never mistaken for a first launch", () => WithTemp(folder =>
+        {
+            // A directory sitting where the settings file belongs makes the file invisible to
+            // existence checks while the open attempt fails with an access error.
+            var blocked = Path.Combine(folder, "blocked");
+            Directory.CreateDirectory(Path.Combine(blocked, "settings.json"));
+            try
+            {
+                var store = new SettingsStore(blocked);
+                var loaded = store.Load();
+                True(store.HasData);
+                Equal(OutputKind.Preview, loaded.Settings.Output);
+                True(loaded.Notice != null);
+            }
+            finally { Directory.Delete(blocked, true); }
+        }));
+        test("A locked settings file stays in preview and never seeds the writable fallback", () => WithTemp(folder =>
+        {
+            var fallback = Path.Combine(folder, "fallback");
+            Directory.CreateDirectory(fallback);
+            try
+            {
+                var store = new SettingsStore(folder, fallback);
+                store.Save(new Preferences { Power = false, Output = OutputKind.Preview });
+                using (File.Open(store.FilePath, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    var loaded = store.Load();
+                    True(store.HasData);
+                    Equal(OutputKind.Preview, loaded.Settings.Output);
+                    True(loaded.Notice != null);
+                    Equal(0, Directory.GetFiles(fallback).Length);
+                }
+                Equal(0, Directory.GetFiles(fallback).Length);
+                True(Directory.GetFiles(folder).All(file => Path.GetFileName(file) == "settings.json"));
+                var reread = new SettingsStore(folder, fallback).Load();
+                True(!reread.Settings.Power && reread.Settings.Output == OutputKind.Preview);
+                Equal(null, reread.Notice);
+                True(Directory.GetFiles(fallback).Length == 0);
+            }
+            finally { Directory.Delete(fallback); }
+        }));
+        test("The no-Replace fallback keeps the backup older than the fresh main file", () => WithTemp(folder =>
+        {
+            var path = Path.Combine(folder, "settings.json");
+            JsonFormat.WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(
+                new Preferences { Power = true, SdkPort = 6001 }, JsonFormat.Options));
+            var replaced = File.GetLastWriteTimeUtc(path);
+            JsonFormat.WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(
+                new Preferences { Power = false, SdkPort = 6002 }, JsonFormat.Options),
+                path + ".bak", (_, _, _) => throw NotSupportedReplace());
+            True(File.GetLastWriteTimeUtc(path + ".bak") <= File.GetLastWriteTimeUtc(path));
+            var loaded = new SettingsStore(folder).Load();
+            True(!loaded.Settings.Power);
+            Equal(6002, loaded.Settings.SdkPort);
+            True(File.ReadAllText(path + ".bak").Contains("6001"));
+            Equal(0, Directory.GetFiles(folder, "*.tmp").Length);
+        }));
+        test("Recovery picks the newest valid copy across directories, not the folder order", () => WithTemp(folder =>
+        {
+            var other = Directory.CreateTempSubdirectory("luma-test-");
+            try
+            {
+                var first = new SettingsStore(folder);
+                first.Save(new Preferences { Power = true });
+                File.Copy(first.FilePath, first.FilePath + ".bak");
+                File.SetLastWriteTimeUtc(first.FilePath + ".bak", DateTime.UtcNow.AddHours(-3));
+                File.WriteAllText(first.FilePath, "{bad");
+                File.SetLastWriteTimeUtc(first.FilePath, DateTime.UtcNow);
+                var second = new SettingsStore(other.FullName);
+                second.Save(new Preferences { Power = false });
+                File.SetLastWriteTimeUtc(second.FilePath, DateTime.UtcNow.AddHours(-2));
+                var reopened = new SettingsStore(folder, other.FullName);
+                var loaded = reopened.Load();
+                True(!loaded.Settings.Power && loaded.Notice != null && reopened.IsFallback);
+                Equal("{bad", File.ReadAllText(first.FilePath));
+                Equal(other.FullName, reopened.Folder);
+            }
+            finally
+            {
+                foreach (var file in other.GetFiles()) file.Delete();
+                other.Delete();
+            }
+        }));
         test("All paths blocked surfaces a real error and allows retry", () => WithTemp(folder =>
         {
             var file = Path.Combine(folder, "blocked");
@@ -263,6 +346,14 @@ internal static class Files
             Throws<InvalidDataException>(() => store.Save(new Preferences { SdkPort = -1 }));
             True(content.SequenceEqual(File.ReadAllBytes(store.FilePath)));
         }));
+    }
+
+    private static IOException NotSupportedReplace()
+    {
+        // ERROR_NOT_SUPPORTED: what removable volumes report for ReplaceFile.
+        var error = new IOException();
+        error.HResult = unchecked((int)0x80070032);
+        return error;
     }
 
     private static void WithTemp(Action<string> run)

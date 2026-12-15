@@ -71,6 +71,27 @@ internal static class ScreenChecks
             using var image = ScreenRenderer.Draw(photo with { Angle = 270, Overlay = true },
                 MonitorSample.Example, DateTime.Today, folder.FullName);
             verify(image.Width == 240 && image.Height == 320, "photo import and portrait overlay");
+            // The refusal is a pure string decision on drive-anchored paths: no normalisation,
+            // existence probe or long-path query may run for any UNC form, including ~ names.
+            string[] remote = [@"\\server\share\pic.png", "//server/share/pic.png", "//server/share/a~1.png",
+                "//localhost/c$/pic.png", @"\\?\unc\server\share\pic.png", @"\\?\C:\pic.png",
+                "/server/share/pic.png", @"C:pic.png", "pic.png", "", @"\\.\C:\pic.png"];
+            foreach (var candidate in remote)
+            {
+                if (ScreenRenderer.IsLocalFile(candidate)) throw new Exception($"Non-local path accepted: {candidate}");
+                try { ScreenRenderer.Import(candidate, folder.FullName); throw new Exception($"Remote image accepted: {candidate}"); }
+                catch (InvalidDataException e) when (e.Message == "请选择本地文件。") { }
+                // Keep a video extension so only the local-path check may refuse it.
+                var video = candidate.EndsWith(".png", StringComparison.Ordinal)
+                    ? candidate[..^4] + "clip.mp4" : candidate + "clip.mp4";
+                try { ScreenClip.Import(video, folder.FullName, default); throw new Exception($"Remote clip accepted: {candidate}"); }
+                catch (InvalidDataException e) when (e.Message == "请选择本地文件。") { }
+            }
+            verify(ScreenRenderer.IsLocalFile(Path.Combine(folder.FullName, "a~1.png")) &&
+                ScreenRenderer.IsLocalFile("D:/pics/sub/a~1.png") &&
+                ScreenRenderer.IsLocalFile(@"e:\single.png"),
+                "local drive paths with ~ and either separator are accepted");
+            verify(true, "UNC paths in any form are refused by the string check before any network IO");
             File.AppendAllText(Path.Combine(folder.FullName, "screen.png"), "altered");
             try
             {

@@ -31,7 +31,15 @@ public static class JsonFormat
         return bytes;
     }
 
-    public static void WriteAtomic(string path, byte[] bytes, string? backup = null)
+    internal delegate void ReplaceFile(string source, string destination, string backup);
+
+    public static void WriteAtomic(string path, byte[] bytes, string? backup = null) =>
+        WriteAtomic(path, bytes, backup, static (source, destination, saved) =>
+            File.Replace(source, destination, saved, ignoreMetadataErrors: true));
+
+    // The replace hook exists only so desktop-free checks can drive the removable-volume
+    // fallback; production always passes File.Replace.
+    internal static void WriteAtomic(string path, byte[] bytes, string? backup, ReplaceFile replace)
     {
         var full = Path.GetFullPath(path);
         var folder = Path.GetDirectoryName(full)!;
@@ -46,12 +54,16 @@ public static class JsonFormat
             }
             if (File.Exists(full) && backup != null)
             {
-                try { File.Replace(temp, full, backup, ignoreMetadataErrors: true); }
+                try { replace(temp, full, backup); }
                 catch (IOException error) when ((error.HResult & 0xffff) is 1 or 50 or 120)
                 {
-                    // Removable volumes may support rename but not ReplaceFile.
+                    // Removable volumes may support rename but not ReplaceFile. The backup
+                    // keeps the replaced file's timestamp: recovery picks the newest valid
+                    // copy by write time, so it must never outrank the fresh main file.
+                    var replaced = File.GetLastWriteTimeUtc(full);
                     WriteAtomic(backup, ReadLimited(full));
                     File.Move(temp, full, overwrite: true);
+                    File.SetLastWriteTimeUtc(backup, replaced);
                 }
             }
             else
@@ -93,44 +105,57 @@ public sealed class SettingsStore
             Profile(Environment.SpecialFolder.ApplicationData), Path.Combine(AppContext.BaseDirectory, "Data"));
     }
 
-    private static DateTime SavedAt(string folder)
+    private readonly record struct Candidate(string Folder, string Path, bool Backup, DateTime Written);
+
+    private IEnumerable<Candidate> Candidates()
     {
-        var path = Path.Combine(folder, "settings.json");
-        try
+        foreach (var folder in _folders)
         {
-            return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : File.GetLastWriteTimeUtc(path + ".bak");
+            var main = Path.Combine(folder, "settings.json");
+            foreach (var (path, backup) in new[] { (main, false), (main + ".bak", true) })
+            {
+                DateTime written;
+                try { written = File.GetLastWriteTimeUtc(path); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { written = DateTime.MinValue; }
+                yield return new(folder, path, backup, written);
+            }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return DateTime.MinValue; }
     }
 
     public LoadResult Load()
     {
         HasData = false;
         _invalid.Clear();
-        // A previous save may have switched locations. Never let an older copy silently win
-        // just because access to the preferred directory was restored between launches.
-        foreach (var folder in _folders.OrderByDescending(SavedAt))
+        // A previous save may have switched locations. Every copy competes by its own write
+        // time, so a healthy newer file always beats an older backup, whatever directory it
+        // lives in. Only a provably absent file counts as missing: a directory we cannot see
+        // may still hold a real configuration, so an access failure is never a first launch.
+        foreach (var candidate in Candidates().OrderByDescending(file => file.Written))
         {
-            var main = Path.Combine(folder, "settings.json");
-            foreach (var path in new[] { main, main + ".bak" })
+            byte[] bytes;
+            try { bytes = JsonFormat.ReadLimited(candidate.Path); }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { continue; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException
+                or InvalidDataException)
             {
-                if (!File.Exists(path)) continue;
                 HasData = true;
-                try
-                {
-                    var saved = JsonSerializer.Deserialize<Preferences>(JsonFormat.ReadLimited(path), JsonFormat.Options)
-                        ?? throw new InvalidDataException();
-                    var valid = saved.Validate();
-                    Folder = folder;
-                    if (path != main) _invalid.Add(folder);
-                    return new(valid, path != main ? "设置文件不可用，已从上一次备份恢复。" :
-                        _invalid.Count != 0 ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
-                }
-                catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException
-                    or UnauthorizedAccessException or NotSupportedException)
-                {
-                    _invalid.Add(folder);
-                }
+                _invalid.Add(candidate.Folder);
+                continue;
+            }
+            HasData = true;
+            try
+            {
+                var saved = JsonSerializer.Deserialize<Preferences>(bytes, JsonFormat.Options)
+                    ?? throw new InvalidDataException();
+                var valid = saved.Validate();
+                Folder = candidate.Folder;
+                if (candidate.Backup) _invalid.Add(candidate.Folder);
+                return new(valid, candidate.Backup ? "设置文件不可用，已从上一次备份恢复。" :
+                    _invalid.Count != 0 ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException)
+            {
+                _invalid.Add(candidate.Folder);
             }
         }
         return new(HasData ? new Preferences { Output = OutputKind.Preview } : new Preferences(),

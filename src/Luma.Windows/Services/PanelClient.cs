@@ -23,8 +23,12 @@ internal sealed class PanelClient(PanelWire wire, PanelPacket welcome) : IHardwa
     private EngineView? _engine = welcome.Engine;
     internal string Folder { get; private set; } = welcome.Folder ?? throw new InvalidDataException();
     internal int Revision { get; private set; }
+    // The server state version this view has actually accepted and builds its edits on.
+    internal int Version { get; private set; }
     internal void Send(PanelPacket item) => wire.Send(item);
-    internal void Edit(Preferences settings) => Send(new(PanelOp.Edit, ++Revision) { Settings = settings });
+    internal void Edit(Preferences settings) =>
+        Send(new(PanelOp.Edit, ++Revision) { Settings = settings, Version = Version });
+    internal void Confirmed(int version) => Version = version;
 
     internal void Update(PanelPacket packet)
     {
@@ -80,6 +84,7 @@ internal sealed partial class Session
             case PanelOp.Welcome:
             case PanelOp.State:
                 if (packet.Number < _client.Revision) return;
+                if (packet.Settings != null && packet.Version != 0) _client.Confirmed(packet.Version);
                 if (packet.Settings != null)
                 {
                     var previous = Settings.Theme;

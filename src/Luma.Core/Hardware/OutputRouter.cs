@@ -133,15 +133,37 @@ public sealed class OutputRouter : IAsyncDisposable
             else if (removed.Length != 0 || added.Length != 0) PublishCombined();
         }
         // Cancel in-flight handshakes before another backend can acquire the same device.
+        // Every teardown starts concurrently: one blocked or failing transport must not
+        // delay or cancel the others. Each leaves _active in its own finally, and any
+        // teardown error stays isolated to that worker.
         if (removed.Length != 0)
         {
-            await Task.WhenAll(removed.Select(key => _active[key].DisconnectAsync().AsTask())).ConfigureAwait(false);
-            foreach (var key in removed) _active.Remove(key);
+            await Task.WhenAll(removed.Select(async key =>
+            {
+                try { await _active[key].DisconnectAsync().AsTask().ConfigureAwait(false); }
+                catch (Exception e) when (e is OperationCanceledException or IOException or InvalidDataException
+                    or InvalidOperationException or ObjectDisposedException or UnauthorizedAccessException
+                    or System.Net.Sockets.SocketException or System.Runtime.InteropServices.COMException
+                    or DeviceBusyException) { }
+                finally { lock (_sync) _active.Remove(key); }
+            })).ConfigureAwait(false);
         }
         if (_factory is IOutputPlanner planner) planner.Activate(plan);
         foreach (var key in added)
             _active.Add(key, new OutputWorker(_factory, report => Report(key, report), _time,
                 intent => intent == Interlocked.Read(ref _intent)));
+    }
+
+    // A worker's pump can surface teardown errors the worker itself cannot predict: a native
+    // driver disposing in a cancelled state may throw well beyond IOException. Shutting one
+    // transport down must never fail the route change or the router's own disposal.
+    private static async Task Detach(OutputWorker worker)
+    {
+        try { await worker.DisposeAsync().AsTask().ConfigureAwait(false); }
+        catch (Exception e) when (e is OperationCanceledException or IOException or InvalidDataException
+            or InvalidOperationException or ObjectDisposedException or UnauthorizedAccessException
+            or System.Net.Sockets.SocketException or System.Runtime.InteropServices.COMException
+            or DeviceBusyException) { }
     }
 
     private async Task Pump()
@@ -208,7 +230,7 @@ public sealed class OutputRouter : IAsyncDisposable
         }
         finally
         {
-            await Task.WhenAll(_active.Values.Select(w => w.DisposeAsync().AsTask())).ConfigureAwait(false);
+            await Task.WhenAll(_active.Values.Select(Detach)).ConfigureAwait(false);
         }
     }
 

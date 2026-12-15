@@ -219,9 +219,12 @@ public sealed class OutputWorker : IAsyncDisposable
             }
         }
         // Native drivers and network providers can map aborted IO to an IOException instead of
-        // OperationCanceledException. Only suppress these errors during the bounded shutdown.
+        // OperationCanceledException. InvalidDataException and InvalidOperationException come
+        // from a half-read packet or a layout notification landing exactly on cancellation.
+        // Only suppress these errors during the bounded shutdown.
         catch (Exception e) when (token.IsCancellationRequested &&
-            e is OperationCanceledException or IOException or ObjectDisposedException or System.Net.Sockets.SocketException
+            e is OperationCanceledException or IOException or InvalidDataException or InvalidOperationException
+                or ObjectDisposedException or System.Net.Sockets.SocketException
                 or DeviceBusyException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException) { }
         finally { Reset(); }
     }

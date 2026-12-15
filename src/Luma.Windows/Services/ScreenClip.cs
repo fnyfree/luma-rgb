@@ -74,8 +74,7 @@ internal sealed class ScreenClip : IDisposable
         token.ThrowIfCancellationRequested();
         bool gif = IsGif(path);
         if (!gif && !IsVideo(path)) throw new InvalidDataException("请选择 GIF 或本机可解码的视频。");
-        if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal))
-            throw new InvalidDataException("请选择本地文件。");
+        if (!ScreenRenderer.IsLocalFile(path)) throw new InvalidDataException("请选择本地文件。");
         var input = new FileInfo(path);
         if (!input.Exists || input.Length < 8 || input.Length > (gif ? 32L * 1024 * 1024 : 2L * 1024 * 1024 * 1024))
             throw new InvalidDataException("无法读取文件。GIF 最大 32 MB，视频最大 2 GB。");

@@ -135,6 +135,98 @@ internal static class PanelChecks
         if ((await host.Receive(ct)).Op != PanelOp.Save) throw new Exception("Expected a final save.");
     }
 
+    // The real PanelHost serving loop over a live pipe, driven together with the real
+    // PanelClient session — no hand-made merge calls and no hand-written acknowledgements.
+    internal static async Task HostedSync()
+    {
+        using var deadline = new CancellationTokenSource(15000);
+        var ct = deadline.Token;
+        Guid id = Guid.NewGuid();
+        using var server = PanelWire.Listen(id);
+        var accepting = PanelWire.Accept(server, Environment.ProcessId, ct);
+        using var client = await PanelWire.Connect(id, Environment.ProcessId, ct);
+        using var wire = await accepting;
+        var preferences = new Preferences { Output = OutputKind.Preview, Screen = new() { Enabled = true } };
+        var area = Directory.CreateTempSubdirectory("luma-hosted-");
+        Session? model = null;
+        PanelHost? host = null;
+        Session? view = null;
+        try
+        {
+            // The owner keeps a real settings folder so the Welcome carries a data folder,
+            // while the fake factory guarantees no hardware is ever opened.
+            model = new Session(preferences, new SettingsStore(area.FullName), new NoHardware());
+            host = new PanelHost(model, () => { }, () => throw new Exception("unexpected exit"), () => { });
+            using var setup = new CancellationTokenSource(10000);
+            var serving = Task.Run(() => host.Serve(wire, setup));
+            try
+            {
+                var hello = await client.Receive(ct);
+                if (hello.Op != PanelOp.Welcome || hello.Settings?.Current != preferences.Current || hello.Version != 1)
+                    throw new Exception("Welcome must carry settings and the first state version.");
+                var remote = new PanelClient(client, hello);
+                view = new Session(remote, hello);
+                client.Send(new(PanelOp.Ready));
+                static async Task Until(Func<bool> check, CancellationToken token)
+                {
+                    while (!check()) await Task.Delay(5, token);
+                }
+                // The owner also streams preview colours and minute ticks; keep consuming
+                // packets until the view itself reaches the expected state. If no matching
+                // packet is ever sent, the bounded wait fails the check.
+                async Task SyncUntil(Func<bool> check)
+                {
+                    while (!check())
+                        view.Receive(await client.Receive(ct).WaitAsync(TimeSpan.FromSeconds(3)));
+                }
+
+                // 1. The tray turns the lights off and the panel has seen it; asking for lights
+                //    on again is a real change against that base and must reach the owner.
+                model.Set(preferences with { Power = false });
+                await SyncUntil(() => !view.Settings.Power);
+                if (remote.Version != 2) throw new Exception("The blackout never reached the view.");
+                view.TogglePower();
+                await Until(() => model.Settings.Power, ct);
+                await SyncUntil(() => view.Settings.Power);
+                if (!model.Settings.Power) throw new Exception("The panel's deliberate relight was swallowed.");
+
+                // 2. The tray blacks out again while that state is still in flight; a panel edit
+                //    built on the older view must not turn the lights back on.
+                model.Set(model.Settings with { Power = false });
+                view.Edit(view.Settings.Current with { Brightness = 33 });
+                await Until(() => !model.Settings.Power && model.Settings.Current.Brightness == 33, ct);
+                await SyncUntil(() => !view.Settings.Power && view.Settings.Current.Brightness == 33);
+
+                // 3. A panel edit that merges into exactly the authoritative settings must still
+                //    resync the view instead of leaving it on its stale fields.
+                model.Set(model.Settings with { Current = model.Settings.Current with { Brightness = 77 } });
+                view.Edit(view.Settings.Current with { Brightness = 77 });
+                await SyncUntil(() => view.Settings.Current.Brightness == 77);
+                if (model.Settings.Current.Brightness != 77)
+                    throw new Exception("A no-op merge never resynced the panel view.");
+            }
+            finally
+            {
+                client.Send(new(PanelOp.Close));
+                await serving.WaitAsync(TimeSpan.FromSeconds(5));
+                await host.StopAsync();
+            }
+        }
+        finally
+        {
+            if (view != null) await view.DisposeAsync();
+            if (model != null) await model.DisposeAsync();
+            area.Delete(true);
+        }
+    }
+
+    private sealed class NoHardware : IOutputFactory
+    {
+        public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken cancellation) =>
+            throw new IOException("Desktop checks never open hardware.");
+        public string? Conflict(OutputKind kind) => null;
+    }
+
     internal static async Task Guard()
     {
         using var deadline = new CancellationTokenSource(5000);

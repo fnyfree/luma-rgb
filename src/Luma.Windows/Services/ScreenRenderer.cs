@@ -294,12 +294,19 @@ internal static class ScreenRenderer
         finally { bitmap.UnlockBits(bits); }
     }
 
+    // Pure string check first: only a drive-anchored absolute path may proceed, which rules
+    // out //server/share, \\server\share and device paths without touching the filesystem.
+    // GetFullPath on a UNC containing ~ would query the network before we could refuse it.
+    internal static bool IsLocalFile(string path) =>
+        path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' &&
+        (path[2] == '\\' || path[2] == '/') &&
+        !Path.GetFullPath(path).StartsWith(@"\\", StringComparison.Ordinal);
+
     // Re-encode pixels into one bounded, local PNG. Never retain the source path, metadata or original file.
     internal static string Import(string path, string folder, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal))
-            throw new InvalidDataException("请选择本地文件。");
+        if (!IsLocalFile(path)) throw new InvalidDataException("请选择本地文件。");
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (stream.Length is 0 or > 16 * 1024 * 1024) throw new InvalidDataException("请选择 16 MB 以内的图片。");
         Span<byte> head = stackalloc byte[8];

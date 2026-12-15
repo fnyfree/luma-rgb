@@ -13,7 +13,8 @@ internal static class Worker
 
     private sealed class Backend : IOutputFactory
     {
-        internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError, BatchTimeout;
+        internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError, BatchTimeout, AbortAsInvalidData,
+            FailDisposal, FailDisposalAsCom;
         internal int Opens, Disposals, Conflicts;
         internal readonly ConcurrentQueue<Rgb> Colors = [];
         internal readonly ConcurrentQueue<HeaderPhase> Phases = [];
@@ -60,11 +61,22 @@ internal static class Worker
                     {
                         throw new IOException("The I/O operation has been aborted.");
                     }
+                    catch (OperationCanceledException) when (parent.AbortAsInvalidData)
+                    {
+                        throw new InvalidDataException("device layout changed during shutdown");
+                    }
                 }
                 parent.Colors.Enqueue(excluded.Contains("a") ? Rgb.Black : color);
             }
 
-            public void Dispose() => Interlocked.Increment(ref parent.Disposals);
+            public void Dispose()
+            {
+                Interlocked.Increment(ref parent.Disposals);
+                // A cancelled worker disposes its backend from the pump's finally clause, so
+                // these surface through DisconnectAsync on the router's teardown path.
+                if (parent.FailDisposal) throw new InvalidDataException("teardown lost the layout");
+                if (parent.FailDisposalAsCom) throw new System.Runtime.InteropServices.COMException("native teardown failed");
+            }
         }
     }
 
@@ -289,6 +301,47 @@ internal static class Worker
             await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
             Equal(1, b.Disposals);
             Equal(0, b.Colors.Count);
+        });
+        test("A layout notice thrown during cancellation shuts the worker down without faulting the pump", async () =>
+        {
+            var b = new Backend { Block = true, AbortAsInvalidData = true };
+            var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await b.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Equal(1, b.Disposals);
+            Equal(0, b.Colors.Count);
+        });
+        test("A transport failing its teardown neither strands the route nor the other lights", async () =>
+        {
+            var routes = new Routes();
+            routes.Board.FailDisposal = true;
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Colors.Count == 1 && routes.Gpu.Colors.Count == 1);
+            routes.SkipBoard = true;
+            time.Advance(3);
+            router.Send(settings, Rgb.Black);
+            await Until(() => routes.Gpu.Colors.Count == 2);
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+            True(routes.Board.Disposals >= 1);
+            routes.SkipBoard = false;
+            routes.Board.FailDisposal = false;
+            time.Advance(5);
+            router.Send(settings, new Rgb(30, 90, 200));
+            await Until(() => routes.Board.Colors.Count == 2);
+            Equal(new Rgb(30, 90, 200), routes.Board.Colors.Last());
+        });
+        test("Shutdown isolates a backend whose native teardown throws beyond IOException", async () =>
+        {
+            var routes = new Routes();
+            routes.Gpu.FailDisposalAsCom = true;
+            var router = new OutputRouter(routes, routes.Reports.Enqueue, new FakeTime());
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Gpu.Colors.Count == 1 && routes.Board.Colors.Count == 1);
+            await router.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            True(routes.Gpu.Disposals >= 1 && routes.Board.Disposals >= 1);
         });
         test("Switching to preview during connection never lights the old device", async () =>
         {
