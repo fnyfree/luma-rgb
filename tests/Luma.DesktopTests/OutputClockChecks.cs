@@ -109,6 +109,23 @@ internal static class OutputClockChecks
             Thread.Sleep(600);
             verify(sink.Writes == middle,
                 "a blocked tray stops replaying the scene once the sleep timer closes");
+
+            // A scheduled blackout has no SleepAt or manual override. The old
+            // scene must still expire while the tray dispatcher is blocked.
+            var start = DateTime.Now.AddSeconds(1.5);
+            var off = new ScheduleRule(Guid.NewGuid(), "熄灯", true, ScheduleRule.Daily,
+                TimeOnly.FromDateTime(start), TimeOnly.FromDateTime(start.AddMinutes(1)), null);
+            session.Set(settings with { SleepAt = null, Rules = [off] });
+            watch.Restart();
+            while (sink.Writes < middle + 3 && watch.ElapsedMilliseconds < 1100) Thread.Sleep(10);
+            verify(sink.Writes >= middle + 3, "the animation resumes before a scheduled blackout");
+            while (watch.ElapsedMilliseconds < 1900) Thread.Sleep(20);
+            middle = sink.Writes;
+            Thread.Sleep(450);
+            verify(sink.Writes == middle, "a scheduled blackout bounds the background animation snapshot");
+            session.Tick();
+            verify(session.State.Reason == Reason.ScheduledOff && session.NextChange == start.AddMinutes(1),
+                "the first resumed tick applies the blackout and advances the schedule");
         }
         finally
         {

@@ -139,17 +139,18 @@ internal sealed partial class Session : IAsyncDisposable
             (Report.State == ConnectionState.Ready || show);
         var interval = active ? Effects.Interval(State.Scene, State.Level) : TimeSpan.Zero;
         // Bound how long this snapshot may speak for the user: while the dispatcher is
-        // blocked nobody re-evaluates the override countdown, the sleep timer or the
-        // header test, so the clock itself must stop replaying them once the earliest
-        // window closes. The schedule is refreshed on every call, including phase changes.
-        long? deadline = null;
+        // blocked nobody re-evaluates schedule edges, the override, the sleep timer
+        // or the header test. The next effective rule change also applies when the
+        // current scene is manual and the upcoming rule turns off the lights.
+        DateTime? boundary = NextChange;
         // The override deadline is the one captured when this state snapshot was
         // evaluated. Reusing it keeps the bound alive after the override has lapsed
         // but before the next tick re-evaluates: a Ready report or a preview toggle
         // alone must not unbound a still-overridden snapshot. It applies even when the
         // state reports Idle, whose non-zero brightness keeps animating the scene.
-        if (_stateOverrideEnds is { } ends)
-            deadline = DeadlineStamp(ends - DateTime.Now);
+        if (_stateOverrideEnds is { } ends && (boundary == null || ends < boundary))
+            boundary = ends;
+        long? deadline = boundary is { } change ? DeadlineStamp(change - DateTime.Now) : null;
         if (Settings.Power && Settings.SleepAt is { } sleep)
         {
             var stamp = DeadlineStamp(sleep - DateTimeOffset.Now);
@@ -252,7 +253,7 @@ internal sealed partial class Session : IAsyncDisposable
         var expired = Automation.Expire(Settings, now);
         if (expired != Settings) Set(expired);
         var minute = now.LocalDateTime.Date.AddMinutes(now.Hour * 60 + now.Minute);
-        if (minute != _lastMinute || refresh)
+        if (minute != _lastMinute || refresh || NextChange <= now.LocalDateTime)
         {
             _lastMinute = minute;
             NextChange = Automation.NextChange(Settings, now.LocalDateTime);

@@ -304,6 +304,34 @@ internal static class Worker
             Equal(fresh, routes.Board.Colors.Last());
             Equal(fresh, routes.Gpu.Colors.Last());
         });
+        test("Refreshing a live route survives a driver error while releasing its old connection", async () =>
+        {
+            var b = new Backend { FailDisposalAsCom = true };
+            await using var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Colors.Count == 1);
+            worker.Send(settings, Rgb.Black, refresh: true);
+            await Until(() => b.Colors.Count == 2);
+            Equal(2, b.Opens);
+            Equal(1, b.Disposals);
+            Equal(Rgb.Black, b.Colors.Last());
+            b.FailDisposalAsCom = false;
+        });
+        test("A failed write followed by a failed release still reports the write and retries", async () =>
+        {
+            var b = new Backend { Fail = true, FailDisposalAsTimeout = true };
+            await using var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Reports.Any(r => r.State == ConnectionState.Unavailable));
+            Equal("connection unavailable", b.Reports.Last().Message);
+            Equal(1, b.Disposals);
+            b.Fail = b.FailDisposalAsTimeout = false;
+            b.Time.Advance(8);
+            worker.Send(settings, Rgb.Black);
+            await Until(() => b.Colors.Count == 1);
+            Equal(Rgb.Black, b.Colors.Single());
+            Equal(2, b.Opens);
+        });
         test("A teardown timeout on one route never stops the remaining lights", async () =>
         {
             var routes = new Routes();

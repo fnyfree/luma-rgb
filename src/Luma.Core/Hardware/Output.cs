@@ -126,11 +126,19 @@ public sealed class OutputWorker : IAsyncDisposable
             && old.Settings.HeaderLeds == next.Settings.HeaderLeds && old.Settings.Order == next.Settings.Order;
         void Reset()
         {
-            output?.Dispose();
+            // Refresh and error recovery also run here while this worker is still live.
+            // Detach first so a failed Dispose cannot terminate the pump, mask a write
+            // error or make the next frame reuse a half-closed transport.
+            var previous = output;
             output = null;
             last = null;
             lastPhase = HeaderPhase.None;
             exclusions = null;
+            try { previous?.Dispose(); }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+            {
+                System.Diagnostics.Debug.WriteLine($"Light output release failed: {e.GetType().Name} {e.HResult:X8}");
+            }
         }
 
         // Delivery shared by queued frames and the shutdown revive: the conflict check,
