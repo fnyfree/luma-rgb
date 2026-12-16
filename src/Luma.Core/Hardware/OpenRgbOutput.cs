@@ -63,7 +63,6 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         internal SdkWrite[]? ZoneFrames;
         internal int MinSpacing;
         internal long AvailableAt;
-        internal bool LateWindow;
 
         internal SdkWrite[] BuildZones()
         {
@@ -389,7 +388,6 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                     endpoint.Info.Delivery?.Written(started, animation);
                     if (endpoint.MinSpacing != 0)
                         endpoint.AvailableAt = ModeClock() + endpoint.MinSpacing;
-                    endpoint.LateWindow = false;
                     endpoint.Last = current;
                     endpoint.Phase = test;
                     endpoint.LastExclusions = excluded;
@@ -475,7 +473,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         return reports >= 10 ? Math.Min(150, 4 * reports) : 0;
     }
 
-    private readonly record struct Batch(int Size, int Slots, int Count, long Start, long Tick, bool Animation);
+    private readonly record struct Batch(int Size, int Slots, int Count, long Start, long Tick, bool Animation, Rgb BoardColor);
 
     private Batch? PrepareDirect(Rgb color, AnimationSample? sample)
     {
@@ -484,38 +482,30 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 e.LastExclusions is not { Length: 0 }) return null;
         int offset = 0, slots = 0, count = 0;
         long now = ModeClock();
+        // A blackout always supersedes both targets, even halfway through a window.
+        Rgb boardColor = color != Rgb.Black && sample is { Effect: Effect.Breathe, BoardColor: Rgb retained }
+            ? retained : color;
         for (int slot = 0; slot < _endpoints.Count; slot++)
         {
             var e = _endpoints[slot];
-            if (e.Last == color)
+            var target = e.MinSpacing > 0 ? boardColor : color;
+            if (e.Last == target) continue;
+            if (sample is { Effect: Effect.Breathe } && target != Rgb.Black &&
+                e.MinSpacing > 0 && now < e.AvailableAt)
             {
-                e.LateWindow = false;
+                if (_pendingDirect == 0 || e.AvailableAt < _pendingDirect) _pendingDirect = e.AvailableAt;
                 continue;
             }
-            if (sample is { Effect: Effect.Breathe } pulse && color != Rgb.Black && e.MinSpacing > 0)
-            {
-                // A quantized plateau can suppress a whole window. Do not let
-                // its first fast sample shift the board half a window out of
-                // phase. A delayed primary may still settle on the next tick.
-                if (now < e.AvailableAt || pulse.Intermediate && !e.LateWindow)
-                {
-                    if (!pulse.Intermediate) e.LateWindow = true;
-                    long due = Math.Max(now, e.AvailableAt);
-                    if (_pendingDirect == 0 || due < _pendingDirect) _pendingDirect = due;
-                    continue;
-                }
-            }
-            e.LateWindow = false;
             slots |= 1 << slot;
             count++;
             var pixels = e.Writes[1];
             var packet = _outgoing.AsSpan(offset, 16 + pixels.Body.Length);
             WriteHeader(packet, e.Index, pixels.Code, pixels.Body.Length);
             pixels.Body.AsSpan(0, 6).CopyTo(packet[16..]);
-            SdkWrite.Fill(packet[22..], color);
+            SdkWrite.Fill(packet[22..], target);
             offset += packet.Length;
         }
-        return new Batch(offset, slots, count, System.Diagnostics.Stopwatch.GetTimestamp(), now, sample.HasValue);
+        return new Batch(offset, slots, count, System.Diagnostics.Stopwatch.GetTimestamp(), now, sample.HasValue, boardColor);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -547,7 +537,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 }
                 else
                 {
-                    e.Last = color;
+                    e.Last = e.MinSpacing > 0 ? plan.BoardColor : color;
                     e.LastExclusions = excluded;
                     e.AvailableAt = plan.Tick + e.MinSpacing;
                     // A late board response must not be counted as RAM or GPU latency.

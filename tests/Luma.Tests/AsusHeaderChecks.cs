@@ -5,6 +5,52 @@ internal static partial class OpenRgbChecks
     private static void RegisterAsusHeaders(Action<string, Action> test, Action<string, Func<Task>> asyncTest)
     {
         const string firmware = "AULA3-AR32-0309";
+        asyncTest("An intermediate RAM frame cannot erase a queued board target while a reply is late", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var settings = new Preferences { Output = OutputKind.OpenRgb, SdkPort = peer.Port };
+            long tick = 1000;
+            var factory = new SdkFixture { ModeClock = () => Volatile.Read(ref tick) };
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var worker = new OutputWorker(factory, r =>
+                { if (r.State == ConnectionState.Ready) ready.TrySetResult(); });
+            worker.Send(settings, Rgb.White);
+            await peer.Accept(AsusPorts([3, 120, 120, 120], fixedFirst: true, firmware: firmware),
+                BoardOrRam(address: "0x71"));
+            foreach (int id in new[] { 1, 2 })
+            {
+                await peer.Expect(id, 1100);
+                await peer.Expect(id, 1050);
+            }
+            await ready.Task.WaitAsync(peer.Token);
+            Interlocked.Add(ref tick, 83);
+            worker.Send(settings, new Rgb(8, 16, 12), animation: Effect.Breathe);
+            await peer.Hold(1, 1050);
+            await peer.Expect(2, 1050);
+            // All of these arrive while the initial board ACK is outstanding.
+            // Only the most recent target for each controller should survive.
+            Interlocked.Add(ref tick, 83);
+            var board = new Rgb(10, 20, 16);
+            var ram = new Rgb(11, 22, 17);
+            worker.Send(settings, board, animation: Effect.Breathe);
+            Interlocked.Add(ref tick, 41);
+            worker.Send(settings, ram, animation: new AnimationSample(Effect.Breathe, board));
+            await peer.Confirm(1, 1050);
+            Equal(board.G, (await peer.Expect(1, 1050))[^3]);
+            Equal(ram.G, (await peer.Expect(2, 1050))[7]);
+            // Same fast color, new board target. Neither deduplication layer
+            // may swallow this final update or resend the other controller.
+            Interlocked.Add(ref tick, 83);
+            worker.Send(settings, ram, animation: new AnimationSample(Effect.Breathe, ram));
+            Equal(ram.G, (await peer.Hold(1, 1050))[^3]);
+            // A manual blackout queued during that board-only write must
+            // erase both animated targets, with no deferred color on exit.
+            worker.Send(settings, Rgb.White, animation: new AnimationSample(Effect.Breathe, board));
+            worker.Send(settings, Rgb.Black);
+            await peer.Confirm(1, 1050);
+            Equal((byte)0, (await peer.Expect(1, 1050))[^3]);
+            Equal((byte)0, (await peer.Expect(2, 1050))[7]);
+        });
         asyncTest("A long Aura frame can remain in flight while RAM advances, then settles on black or a plateau", async () =>
         {
             using var peer = new HeaderPeer();
@@ -58,11 +104,11 @@ internal static partial class OpenRgbChecks
             // The primary sample stayed white at a turn. Even after the
             // transport gate expires, its next subdivision is RAM-only.
             now += 200;
-            var subframe = new AnimationSample(Effect.Breathe, Intermediate: true);
+            var subframe = new AnimationSample(Effect.Breathe, Rgb.White);
             var between = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token, subframe);
             Equal(mint.G, (await peer.Expect(2, 1050))[7]);
             await between;
-            True(sdk.NeedsWrite);
+            True(!sdk.NeedsWrite);
             now += 41;
             var boundary = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token, Effect.Breathe);
             Equal(mint.G, (await peer.Expect(1, 1050))[^3]);

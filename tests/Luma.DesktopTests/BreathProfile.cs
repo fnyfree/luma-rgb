@@ -24,6 +24,31 @@ internal sealed class BreathProfile : IOutputFactory, ILightOutput
     }
     public void Dispose() { }
 
+    // Compare the transfer curves independently of Windows scheduling and USB latency.
+    // Normalize the Effects Plugin's sin³ shape to Luma's 8% floor and full period.
+    // Both references and the measured Aura layout are linked in docs/HARDWARE.md.
+    private static void CompareCurves(Scene scene, int level)
+    {
+        const int samples = 4096;
+        const double window = .083;
+        double period = 16 * Math.Pow(.1, (scene.Speed - 1) / 99d);
+        int MaximumStep(Func<double, int> at)
+        {
+            int max = 0;
+            for (int i = 0; i < samples; i++)
+            {
+                double t = period * i / samples;
+                max = Math.Max(max, Math.Abs(at(t + window) - at(t)));
+            }
+            return max;
+        }
+        int Channel(double value) => scene.Color.Scale(level / 100d * (.08 + .92 * value)).G;
+        int cosine = MaximumStep(t => Channel(.5 - .5 * Math.Cos(Math.Tau * t / period)));
+        int plugin = MaximumStep(t => Channel(Math.Pow(Math.Abs(Math.Sin(Math.PI * t / period)), 3)));
+        int current = MaximumStep(t => Effects.Sample(scene, level, t).G);
+        Console.WriteLine($"83 ms max green step ({samples} phases) cosine={cosine}, sin^3={plugin}, current={current}");
+    }
+
     internal static void Run(bool mixed = false, bool board = false)
     {
         var cases = board ? new[] { (40, 45, false), (52, 38, false), (55, 80, false) } :
@@ -102,6 +127,7 @@ internal sealed class BreathProfile : IOutputFactory, ILightOutput
                 Console.WriteLine($"SDK 6 loopback {level}% speed {speed} header 3 {Summary(peer!.Board)}");
                 Console.WriteLine($"RAM 2 {Summary(peer.SecondRam)}");
                 Console.WriteLine($"GPU {Summary(peer.Gpu)}");
+                CompareCurves(settings.Current, level);
             }
             else if (peer != null) Console.WriteLine($"SDK 6 loopback {level}% static {Summary(peer.Modes)}");
             Console.WriteLine($"Breathe {level}% speed {speed} visible={visible}, {Summary(sink._frames)}, " +

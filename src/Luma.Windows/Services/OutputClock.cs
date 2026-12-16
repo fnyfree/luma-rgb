@@ -18,7 +18,8 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
     private LightingState _state;
     private long _origin, _lastSend, _deadline = Never;
     private HeaderPhase _phase, _lastPhase;
-    private Rgb _lastColor;
+    private Rgb _lastColor, _windowColor;
+    private Rgb? _lastBoardColor;
     private bool _closed;
     private static readonly long Never = long.MaxValue;
 
@@ -59,6 +60,9 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
         {
             if (_closed) return;
             _phase = phase;
+            // A refresh can publish halfway through a window without changing
+            // the scene. Never let the next fast sample replay the old target.
+            _windowColor = color;
             Send(settings, color, refresh);
         }
     }
@@ -80,7 +84,8 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
                 double seconds = Stopwatch.GetElapsedTime(_origin, tick).TotalSeconds;
                 var color = _state.ColorAt(seconds);
                 delay = NextDelay(seconds, tick, out bool intermediate);
-                Send(_animated, color, false, new AnimationSample(_state.Scene.Effect, intermediate));
+                if (!intermediate) _windowColor = color;
+                Send(_animated, color, false, new AnimationSample(_state.Scene.Effect, _windowMs > 0 ? _windowColor : null));
             }
             else _slicesLeft = 0;
             // Never queue catch-up ticks. Skip to the current point in the effect.
@@ -142,11 +147,13 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
         // Otherwise keep only the heartbeat for retries and conflict checks.
         long now = Environment.TickCount64;
         if (!refresh && ReferenceEquals(settings, _lastSettings) && _lastColor == color &&
-            _lastPhase == _phase && now - _lastSend < 950 && !(sample.HasValue && output.NeedsRepeat)) return;
+            _lastBoardColor == sample?.BoardColor && _lastPhase == _phase &&
+            now - _lastSend < 950 && !(sample.HasValue && output.NeedsRepeat)) return;
         // The active scene may come from a schedule rather than the manual preset.
         output.Send(settings, color, refresh, _phase, sample);
         _lastSettings = settings;
         _lastColor = color;
+        _lastBoardColor = sample?.BoardColor;
         _lastPhase = _phase;
         _lastSend = now;
     }

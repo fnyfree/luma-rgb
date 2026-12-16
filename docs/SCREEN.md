@@ -41,6 +41,8 @@
 
 PM 51、SUB 0 的一帧分成 301 份 USB 报告。1.2.7 每组最多提交 32 份，逐份核对结果，整帧完成后再发送下一帧。驱动拒绝当前缓冲区或参数时，重连后将组长减至 16，再次拒绝则逐份发送。驱动明确不支持排队时直接改为逐份发送。休眠、拔插等短暂中断不会永久关闭分组。其他型号保持原有发送方式。
 
+可对照 TRCC Linux 的 [HID Type 2 帧格式](https://github.com/Lexonight1/thermalright-trcc-linux/blob/main/src/trcc/adapters/device/hid_lcd.py#L446-L478)和[按设备缓存、重发最近画面](https://github.com/Lexonight1/thermalright-trcc-linux/blob/main/src/trcc/services/device_sender.py#L138-L179)的实现。Luma 在 Windows 上由独立的屏幕线程按序交付整帧。监控画面不变或联动黑屏时沿用已测试的 250 毫秒保活间隔，避免设备切回内置画面。
+
 本功能只发送屏幕查询和画面，不调节风扇、水泵或温控策略，不刷固件。选中「仅预览」不会向面板写入。连接失败可尝试「重新连接」。实际拔插时请遵循设备说明，避免带电操作机箱内部接口。
 
 [返回快速开始](快速开始.md) · [设备兼容与排障](HARDWARE.md)

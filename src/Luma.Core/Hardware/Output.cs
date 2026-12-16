@@ -50,9 +50,10 @@ public interface ILightOutput : IDisposable
 // resumed on the next launch or sent to a different controller during a handover.
 public enum HeaderPhase { None, Colors, Dark }
 
-// Only fast controllers receive the intermediate samples in a board window.
+// Keep both targets in each sample. Dropping a queued frame must not lose
+// the slower controller's latest color when a faster one advances first.
 // Manual colors, diagnostics and shutdown carry no animation sample.
-public readonly record struct AnimationSample(Effect Effect, bool Intermediate = false)
+public readonly record struct AnimationSample(Effect Effect, Rgb? BoardColor = null)
 {
     public static implicit operator AnimationSample(Effect effect) => new(effect);
 }
@@ -141,7 +142,7 @@ public sealed class OutputWorker : IAsyncDisposable
         var retryAt = DateTimeOffset.MinValue;
         var checkAt = DateTimeOffset.MinValue;
         var token = _stopping.Token;
-        Rgb? last = null;
+        Rgb? last = null, lastBoard = null;
         var lastPhase = HeaderPhase.None;
         string[]? exclusions = null;
         // The newest frame parked by the retry cooldown, owned by this single reader.
@@ -160,7 +161,7 @@ public sealed class OutputWorker : IAsyncDisposable
             var previous = output;
             output = null;
             Volatile.Write(ref _pendingAt, 0);
-            last = null;
+            last = lastBoard = null;
             lastPhase = HeaderPhase.None;
             exclusions = null;
             try { previous?.Dispose(); }
@@ -220,12 +221,14 @@ public sealed class OutputWorker : IAsyncDisposable
                     // A slow connection can finish after the user has switched devices, selected
                     // preview mode or turned the lights off. Only the newest intent may be sent.
                     if (_frames.Reader.TryPeek(out var newest) && (!ConnectedTo(request, newest)
-                        || request.Color != newest.Color || settings.Excluded != newest.Settings.Excluded
+                        || request.Color != newest.Color || request.Animation?.BoardColor != newest.Animation?.BoardColor
+                        || settings.Excluded != newest.Settings.Excluded
                         || request.Phase != newest.Phase))
                         return;
                 }
                 if (output.Devices.Count == 0) return;
-                if (last == request.Color && lastPhase == request.Phase && ReferenceEquals(exclusions, settings.Excluded) &&
+                if (last == request.Color && lastBoard == request.Animation?.BoardColor &&
+                    lastPhase == request.Phase && ReferenceEquals(exclusions, settings.Excluded) &&
                     output is not OpenRgbOutput { NeedsWrite: true }) return;
                 if (Volatile.Read(ref _discard) != 0) return;
                 var firstWrite = last == null;
@@ -246,6 +249,7 @@ public sealed class OutputWorker : IAsyncDisposable
                 if (output is OpenRgbOutput server) Volatile.Write(ref _pendingAt, server.PendingAt);
                 _activity.Written(started, request.Animation.HasValue);
                 last = request.Color;
+                lastBoard = request.Animation?.BoardColor;
                 lastPhase = request.Phase;
                 exclusions = settings.Excluded;
                 if (firstWrite || previousCount != output.Devices.Count) _report(new(ConnectionState.Ready, output.Description, output.Devices)

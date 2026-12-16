@@ -123,6 +123,19 @@ OpenRGB SDK v6  已写入  灯区 5  跳过 1
 - 范围为 0 到设备上限，最多 240。填 0 取消该接口的颜色输出，原有灯珠可能保持最后一帧。想熄灯时用分区开关。需要撤销时填回先前的长度。未显示入口的设备，请按[上游说明](https://openrgb.org/resize.html)设置。
 - Luma 临时启动的普通用户引擎会在退出时释放专用配置目录。如果希望它长期管理华硕灯口，可在自动连接下保留主板直连，或使用已有的本机 OpenRGB 服务。
 
+### 呼吸灯如何送到不同设备
+
+同一场景共用一条时间轴。每个待发样本同时保留主板和快速设备各自最新的颜色。前一帧应答晚到时，新的内存采样可以替换旧采样，仍会带上主板上次应发的颜色。收到关灯命令会清掉两组目标色。这个做法参考了 RGB.NET [按灯位合并改动](https://github.com/DarthAffe/RGB.NET/blob/master/RGB.NET.Core/Update/Devices/UpdateQueue.cs#L91-L103)和[按设备更新颜色数组](https://github.com/DarthAffe/RGB.NET/blob/master/RGB.NET.Devices.OpenRGB/Generic/OpenRGBUpdateQueue.cs#L51-L59)的方式。
+
+| 开源实现 | 实际调用 | Luma 的处理 |
+| --- | --- | --- |
+| [OpenRGB 1.1 SDK](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/NetworkServer.cpp#L1490-L1533) | 服务器按控制器分派请求。[整帧更新](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/RGBController/RGBController.cpp#L2024-L2040)设置待更新标志，分区更新直接调用设备 | 协议 6 下把兼容的逐灯请求放在一次网络写入中，按设备编号分别校验回执。日志里的时间测到接口这一层 |
+| [华硕 Aura USB](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/AsusAuraUSBController/AsusAuraUSBController/RGBController_AsusAuraUSB.cpp#L311-L343) | 整板逐通道发送。更新单颗也会发送所在通道。[每包最多 20 颗](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraUSBController.h#L63)，[最后一包提交](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraUSBController.cpp#L148-L205) | 实测布局为 3 个固定位置和三路各 120 个位置，一帧共 19 包。此布局下以约 83 毫秒为一轮，避免将多帧挤在一起 |
+| [ENE 内存](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/ENESMBusController/ENESMBusController.cpp#L460-L487)和[七彩虹显卡](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/ColorfulGPUController/RGBController_ColorfulGPU.cpp#L70-L88) | ENE 的逐灯数据按总线允许的块长发送。该显卡控制器只取第一个颜色 | 两次主板更新之间按明暗变化速度补采样，颜色没变的控制器无需重发 |
+| [OpenRGB Effects 呼吸](https://gitlab.com/OpenRGBDevelopers/OpenRGBEffectsPlugin/-/blob/master/Effects/Breathing/Breathing.cpp#L48-81) | 使用正弦的三次方计算亮度，再向各分区应用颜色 | Luma 使用实际经过的时间，保留原周期与亮度范围，两端缓起缓落。中段匀速变化，限制慢设备相邻两帧的亮度跳变 |
+
+[华硕固件呼吸模式](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/AsusAuraUSBController/AsusAuraUSBController/RGBController_AsusAuraUSB.cpp#L63-L71)在这个版本的引擎里只暴露一种颜色，没有速度参数。[liquidctl 的实现](https://github.com/liquidctl/liquidctl/blob/main/liquidctl/driver/aura_led.py#L19-L36)也列出了硬件预设的分区限制。为保持软件中的速度和多设备同步，Luma 没有自动切换到主板预设。
+
 ### 设备表怎么读
 
 在 [OpenRGB 1.1 设备表](https://openrgb.org/devices_1.1.html)中，控制器条目可能包含一个型号、整个产品系列，或同一产品的不同版本。项目的 `scripts/compatibility.ps1` 校验并统计[上游快照](https://openrgb.org/data/supported_devices_1.1.csv)。其中 312 条记录分别有 239 条标注支持 Direct、55 条不支持、13 条警告、1 条禁止、4 条其他标记。内存分类有 9 条，其中 7 条标注 Direct。带警告的设备应先查阅厂商及上游说明，避免擅自试写。

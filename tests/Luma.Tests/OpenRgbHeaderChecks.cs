@@ -550,6 +550,9 @@ internal static partial class OpenRgbChecks
         private ValueTask Write(int id, int code, byte[] data) => Stream.WriteAsync(
             new ReadOnlyMemory<byte>([.. "ORGB"u8, .. Fields(id, code, data.Length), .. data]), Token);
 
+        internal Task<byte[]> Hold(int id, int code) => Read(id, code);
+        internal ValueTask Confirm(int id, int code) => Write(id, 10, Fields(code, 0));
+
         internal async Task<byte[]> Expect(int id, int code, byte[]? reply = null, int status = 0)
         {
             var body = await Read(id, code);
