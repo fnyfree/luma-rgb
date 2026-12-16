@@ -36,7 +36,9 @@ function New-LumaArchive([string] $Suffix, [Collections.IDictionary] $Map) {
     $archive = [ZipFile]::Open($temp, [ZipArchiveMode]::Create, [Text.Encoding]::UTF8)
     $expected = @{}
     try {
-        foreach ($name in ($Map.Keys | Sort-Object -CaseSensitive)) {
+        # Keep the release runner's order even on systems that sort Chinese
+        # filenames before Latin ones. ZIP entry order changes the digest.
+        foreach ($name in ($Map.Keys | Sort-Object -CaseSensitive -Culture 'en-US')) {
             if ($name -match '(^/|\\|:|(^|/)\.\.(/|$))') { throw "Invalid entry $name" }
             $source = Get-Item -LiteralPath $Map[$name] -Force
             if ($source.Attributes -band [FileAttributes]::ReparsePoint) { throw "Refusing link $source" }

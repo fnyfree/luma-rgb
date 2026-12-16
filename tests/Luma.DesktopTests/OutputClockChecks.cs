@@ -196,7 +196,9 @@ internal static class OutputClockChecks
                     new ScheduleRule(Guid.NewGuid(), "上午", true, 127, new(0, 0), new(12, 0), null),
                     new ScheduleRule(Guid.NewGuid(), "午后", true, 127, new(12, 0), new(0, 0), null)
                 ],
-                OverrideUntil = DateTime.Now.AddMilliseconds(800)
+                // This case exercises an active override. IdleOverride below
+                // covers inactivity with its own deterministic input source.
+                IdleEnabled = false
             };
             session = new Session(settings, new SettingsStore(folder.FullName), sink);
             var loop = new DispatcherFrame();
@@ -206,12 +208,18 @@ internal static class OutputClockChecks
             {
                 if (session.Report.State == ConnectionState.Ready) loop.Continue = false;
             };
-            var watch = Stopwatch.StartNew();
             session.Start();
             timeout.Start();
             Dispatcher.PushFrame(loop);
             timeout.Stop();
-            verify(session.State.Reason == Reason.ManualOverride && sink.Writes >= 1,
+            // Start the short override only after connection, so dispatcher
+            // startup on a busy runner cannot consume the test window.
+            int before = sink.Writes;
+            var watch = Stopwatch.StartNew();
+            session.Set(settings with { OverrideUntil = DateTime.Now.AddMilliseconds(800) });
+            while (sink.Writes <= before && watch.ElapsedMilliseconds < 1200) Thread.Sleep(10);
+            verify(session.Report.State == ConnectionState.Ready &&
+                session.State is { Reason: Reason.ManualOverride, Animated: true } && sink.Writes > before,
                 "the override holds with an animated scene");
 
             // Let the override lapse; the dispatcher stays unpumped, so no tick
