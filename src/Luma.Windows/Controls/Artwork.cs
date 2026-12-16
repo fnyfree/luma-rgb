@@ -55,7 +55,8 @@ internal sealed class LightRibbon
 
     internal LightRibbon(double x, double y, double w, double h, double phase, int lines, int opacity)
     {
-        _strokes = new (SolidColorBrush, double, byte)[lines];
+        var strokes = new List<(SolidColorBrush Brush, double Mix, byte Opacity)>(lines);
+        Pen? pen = null;
         using var drawing = _curves.Open();
         for (int i = 0; i < lines; i++)
         {
@@ -72,10 +73,20 @@ internal sealed class LightRibbon
                     new(x + w, y + h * (.15 + .5 * t)), true, true);
             }
             path.Freeze();
-            var brush = new SolidColorBrush();
-            _strokes[i] = (brush, .62 * Math.Pow(1 - t, 4), (byte)(opacity * (.08 + .92 * Math.Pow(1 - t, 3))));
-            drawing.DrawGeometry(null, new Pen(brush, i == 0 ? 1.35 : 1), path);
+            double mix = .62 * Math.Pow(1 - t, 4);
+            byte alpha = (byte)(opacity * (.08 + .92 * Math.Pow(1 - t, 3)));
+            // At the end of the ribbon even a black channel mixed with white
+            // rounds back to itself. Share identical pens without merging paths.
+            if (mix * 255 < .5) mix = 0;
+            if (pen == null || mix != 0 || strokes[^1].Mix != 0 || strokes[^1].Opacity != alpha)
+            {
+                var brush = new SolidColorBrush();
+                strokes.Add((brush, mix, alpha));
+                pen = new Pen(brush, i == 0 ? 1.35 : 1);
+            }
+            drawing.DrawGeometry(null, pen, path);
         }
+        _strokes = strokes.ToArray();
     }
 
     internal void Draw(DrawingContext context, Rgb color)
@@ -88,7 +99,10 @@ internal sealed class LightRibbon
     {
         if (_last == color) return;
         foreach (var (brush, mix, opacity) in _strokes)
-            brush.Color = color.Mix(Rgb.White, mix).ToColor(opacity);
+        {
+            var next = color.Mix(Rgb.White, mix).ToColor(opacity);
+            if (brush.Color != next) brush.Color = next;
+        }
         _last = color;
     }
 }

@@ -13,6 +13,8 @@ internal sealed class Performance : IOutputFactory, ILightOutput
 {
     private int _writes;
     private long _lastColor;
+    internal int Writes => Volatile.Read(ref _writes);
+    private AutoResetEvent? _written;
     private TaskCompletionSource<ILightOutput>? _pending;
     private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public IReadOnlyList<LightDevice> Devices { get; } = [new("simulated", "Simulated LED strip", "In memory", 120)];
@@ -29,10 +31,70 @@ internal sealed class Performance : IOutputFactory, ILightOutput
     {
         Interlocked.Increment(ref _writes);
         Interlocked.Exchange(ref _lastColor, color.R | color.G << 8 | color.B << 16);
+        _written?.Set();
         return ValueTask.CompletedTask;
     }
 
     public void Dispose() { }
+
+    internal static void TrayAnimation(Action<bool, string> check)
+    {
+        var folder = Directory.CreateTempSubdirectory("luma-clock-");
+        using var signal = new AutoResetEvent(false);
+        var sink = new Performance { _written = signal };
+        var settings = new Preferences
+        {
+            Current = Scene.Default with { Effect = Effect.Spectrum, Brightness = 40, Speed = 16 },
+            OffOnExit = true, IdleEnabled = false
+        };
+        var session = new Session(settings, new SettingsStore(folder.FullName), sink);
+        var loop = new DispatcherFrame();
+        var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        timeout.Tick += (_, _) => loop.Continue = false;
+        session.DevicesChanged += () =>
+        {
+            if (session.Report.State == ConnectionState.Ready) loop.Continue = false;
+        };
+        bool WaitForColors(int count, bool lit)
+        {
+            var elapsed = Stopwatch.StartNew();
+            long last = -1;
+            while (count > 0 && elapsed.ElapsedMilliseconds < 3000)
+            {
+                if (!signal.WaitOne(500)) continue;
+                long current = Interlocked.Read(ref sink._lastColor);
+                if (last != current && (current != 0) == lit) { count--; last = current; }
+            }
+            return count == 0;
+        }
+        try
+        {
+            session.Start();
+            timeout.Start();
+            Dispatcher.PushFrame(loop);
+            timeout.Stop();
+            // Deliberately do not pump the dispatcher again. Color changes must
+            // survive UI stalls, but a manual blackout must cancel future ticks.
+            check(session.Report.State == ConnectionState.Ready && WaitForColors(5, true),
+                "hidden animation continues during a blocked tray dispatcher");
+            session.TogglePower();
+            check(WaitForColors(1, false) && !signal.WaitOne(300) && Interlocked.Read(ref sink._lastColor) == 0,
+                "a manual blackout supersedes all pending animation ticks");
+            session.SetPreviewVisible(true);
+            session.TogglePower();
+            session.SetPreviewVisible(false);
+            check(WaitForColors(4, true), "closing the preview hands animation back to the tray");
+        }
+        finally
+        {
+            timeout.Stop();
+            session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+            folder.Delete(true);
+        }
+        signal.Reset();
+        check(Interlocked.Read(ref sink._lastColor) == 0 && !signal.WaitOne(200),
+            "animated exit sends a final blackout with no subsequent writes");
+    }
 
     internal static void ExitDuringConnection(Action<bool, string> check)
     {
@@ -81,6 +143,27 @@ internal sealed class Performance : IOutputFactory, ILightOutput
         watch.Stop();
         Console.WriteLine($"Recorded {frames} color frames, {watch.Elapsed.TotalMilliseconds / frames:F3} ms/frame, " +
             $"{bytes / 1024d / frames:F1} KiB/frame on the UI thread.");
+        allocated = GC.GetAllocatedBytesForCurrentThread();
+        watch.Restart();
+        for (int i = 0; i < frames; i++) preview.Color = Rgb.FromHsv(i * 1.5, .8, .75);
+        watch.Stop();
+        bytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Console.WriteLine($"Recolored {frames} retained frames, {watch.Elapsed.TotalMilliseconds / frames:F3} ms/frame, " +
+            $"{bytes / 1024d / frames:F1} KiB/frame on the UI thread.");
+        GC.KeepAlive(visual);
+
+        // Exercise the wire encoder separately from rendering, decoding and USB.
+        var pixels = new byte[TrccProtocol.PixelBytes];
+        new Random(51).NextBytes(pixels);
+        var packet = new byte[TrccProtocol.FrameBytes];
+        for (int i = 0; i < 32; i++) TrccProtocol.Encode(pixels, packet, 0, 88);
+        allocated = GC.GetAllocatedBytesForCurrentThread();
+        watch.Restart();
+        for (int i = 0; i < frames; i++) TrccProtocol.Encode(pixels, packet, i % 4 * 90, i % 100 + 1);
+        watch.Stop();
+        bytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Console.WriteLine($"Packed {frames} RGB565 frames, {watch.Elapsed.TotalMilliseconds / frames:F3} ms/frame, " +
+            $"{bytes} managed bytes total, no USB.");
     }
 
     // Explicit opt-in only. Exercise the actual Explorer notification area with a bounded

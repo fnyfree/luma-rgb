@@ -58,14 +58,13 @@ internal sealed class ScreenClip : IDisposable
         catch { _file.Dispose(); throw; }
     }
 
-    internal void Paint(int index, D.Graphics g, int width, int height, bool fit)
+    // Only the LCD owner reads this buffer. Dispose the image before opening the next frame.
+    internal MemoryStream OpenFrame(int index)
     {
         var (offset, size) = _positions[index];
         _file.Position = offset;
         _file.ReadExactly(_frame.AsSpan(0, size));
-        using var bytes = new MemoryStream(_frame, 0, size, writable: false);
-        using var frame = D.Image.FromStream(bytes, false, false);
-        ScreenRenderer.PaintImage(g, frame, width, height, fit);
+        return new MemoryStream(_frame, 0, size, writable: false);
     }
 
     public void Dispose() => _file.Dispose();
@@ -75,8 +74,7 @@ internal sealed class ScreenClip : IDisposable
         token.ThrowIfCancellationRequested();
         bool gif = IsGif(path);
         if (!gif && !IsVideo(path)) throw new InvalidDataException("请选择 GIF 或本机可解码的视频。");
-        if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal))
-            throw new InvalidDataException("请选择本地文件。");
+        if (!ScreenRenderer.IsLocalFile(path)) throw new InvalidDataException("请选择本地文件。");
         var input = new FileInfo(path);
         if (!input.Exists || input.Length < 8 || input.Length > (gif ? 32L * 1024 * 1024 : 2L * 1024 * 1024 * 1024))
             throw new InvalidDataException("无法读取文件。GIF 最大 32 MB，视频最大 2 GB。");

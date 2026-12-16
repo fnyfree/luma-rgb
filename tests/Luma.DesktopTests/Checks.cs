@@ -62,6 +62,14 @@ internal static class Checks
             "a disabled Aura Sync group permits direct control");
         var open = service with { OpenRgb = true };
         Require(Select(open).Kinds.SequenceEqual(new[] { OutputKind.OpenRgb }), "running OpenRGB owns its hardware");
+        Require(OutputFactory.ExclusiveSdk(OutputKind.Auto, false, true, false, 0) &&
+            OutputFactory.ExclusiveSdk(OutputKind.OpenRgb, false, true, true, 1234) &&
+            !OutputFactory.ExclusiveSdk(OutputKind.Auto, true, true, false, 0) &&
+            !OutputFactory.ExclusiveSdk(OutputKind.Auto, false, false, false, 0) &&
+            !OutputFactory.ExclusiveSdk(OutputKind.Auto, false, true, true, 0) &&
+            !OutputFactory.ExclusiveSdk(OutputKind.Auto, false, true, false, 1234) &&
+            !OutputFactory.ExclusiveSdk(OutputKind.Aura, false, true, false, 0),
+            "only a live exclusive SDK can skip unrelated vendor service queries");
         var owned = open with { SoleEnginePid = 1234, IdleGroup = true };
         Require(OutputFactory.CanRetainAura(owned, 1234, true) &&
             !OutputFactory.CanRetainAura(owned, 1234, false) && !OutputFactory.CanRetainAura(owned, 4321, true) &&
@@ -384,6 +392,12 @@ internal static class Checks
     {
         AuraChecks.Run(Require).GetAwaiter().GetResult();
         Performance.ExitDuringConnection(Require);
+        Performance.TrayAnimation(Require);
+        OutputClockChecks.Run(Require);
+        OutputClockChecks.SessionDeadlines(Require);
+        OutputClockChecks.HeaderTestFrames(Require);
+        OutputClockChecks.IdleOverride(Require);
+        OutputClockChecks.LapsedOverride(Require);
         CheckActivity();
         SnapshotChecks.Run();
         Require(true, "lighting conflict detection validates Windows process records and rejects partial snapshots");
@@ -392,16 +406,21 @@ internal static class Checks
         ComponentChecks.Offline(Require);
         Task.Run(PanelChecks.LocalPipe).GetAwaiter().GetResult();
         Require(true, "local panel state, edits, stale replies, exact frame bytes and optional engine status");
+        Task.Run(PanelChecks.HostedSync).GetAwaiter().GetResult();
+        Require(true, "hosted panel sync keeps tray authority, panel intent and no-op resync");
         Task.Run(PanelChecks.Guard).GetAwaiter().GetResult();
         Require(true, "wrong window process and invalid frame sizes are rejected");
         Task.Run(PanelPreviewChecks.Run).GetAwaiter().GetResult();
         Require(true, "preview reuse, legacy peers, progress, rotation, clearing and backpressure");
         ScreenChecks.Offline(Require);
         ScreenEfficiencyChecks.Run(Require);
+        HidWindowChecks.Run(Require);
         RigPreviewChecks.Run();
         Require(true, "retained lighting layers recolor, clip, turn off and recover");
         Task.Run(ScreenBusChecks.Exercise).GetAwaiter().GetResult();
         Require(true, "screen preview, conflict handoff, unplug, reconnect and final blackout on simulated USB");
+        Task.Run(ScreenBusChecks.WedgedExit).GetAwaiter().GetResult();
+        Require(true, "a wedged LCD transfer cannot hang the bounded shutdown wait");
         Theme.Apply(Appearance.Dark);
         Program.WithConnectedDevices(Appearance.Dark, CheckConnectedPanel);
         var settings = new Preferences { Theme = Appearance.Dark, Output = OutputKind.Preview, IdleEnabled = false };

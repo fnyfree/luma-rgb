@@ -133,15 +133,39 @@ public sealed class OutputRouter : IAsyncDisposable
             else if (removed.Length != 0 || added.Length != 0) PublishCombined();
         }
         // Cancel in-flight handshakes before another backend can acquire the same device.
+        // Every teardown starts concurrently: one blocked or failing transport must not
+        // delay or cancel the others. Each leaves _active in its own finally, and any
+        // teardown error stays isolated to that worker.
         if (removed.Length != 0)
         {
-            await Task.WhenAll(removed.Select(key => _active[key].DisconnectAsync().AsTask())).ConfigureAwait(false);
-            foreach (var key in removed) _active.Remove(key);
+            // Snapshot the retiring workers before any teardown starts: a synchronously
+            // completing disconnect would otherwise remove entries from _active while
+            // later lookups still read the dictionary without the lock.
+            var retiring = removed.Select(key => (key, worker: _active[key])).ToArray();
+            await Task.WhenAll(retiring.Select(async leaving =>
+            {
+                try { await leaving.worker.DisconnectAsync().AsTask().ConfigureAwait(false); }
+                // A backend may fail its teardown in any way — timeouts, native Win32
+                // errors, protocol faults. One failing transport must never abort the
+                // route change or the other lights; only truly fatal errors propagate.
+                catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
+                finally { lock (_sync) _active.Remove(leaving.key); }
+            })).ConfigureAwait(false);
         }
         if (_factory is IOutputPlanner planner) planner.Activate(plan);
         foreach (var key in added)
             _active.Add(key, new OutputWorker(_factory, report => Report(key, report), _time,
                 intent => intent == Interlocked.Read(ref _intent)));
+    }
+
+    // A worker's pump can surface teardown errors the worker itself cannot predict: a native
+    // driver disposing in a cancelled state may throw well beyond IOException — timeouts and
+    // Win32 errors included. Shutting one transport down must never fail the route change or
+    // the router's own disposal; only truly fatal errors propagate.
+    private static async Task Detach(OutputWorker worker)
+    {
+        try { await worker.DisposeAsync().AsTask().ConfigureAwait(false); }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
     }
 
     private async Task Pump()
@@ -208,7 +232,7 @@ public sealed class OutputRouter : IAsyncDisposable
         }
         finally
         {
-            await Task.WhenAll(_active.Values.Select(w => w.DisposeAsync().AsTask())).ConfigureAwait(false);
+            await Task.WhenAll(_active.Values.Select(Detach)).ConfigureAwait(false);
         }
     }
 

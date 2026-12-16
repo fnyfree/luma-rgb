@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Luma.Core.Hardware;
@@ -9,13 +10,14 @@ internal sealed record SdkWrite(int Code, byte[] Body, int ColorStart, bool Once
 {
     public void Paint(Rgb rgb)
     {
-        for (int i = ColorStart; i < Body.Length; i += 4)
-        {
-            Body[i] = rgb.R;
-            Body[i + 1] = rgb.G;
-            Body[i + 2] = rgb.B;
-            Body[i + 3] = 0;
-        }
+        Fill(Body.AsSpan(ColorStart), rgb);
+    }
+
+    internal static void Fill(Span<byte> pixels, Rgb rgb)
+    {
+        uint value = (uint)(rgb.R | rgb.G << 8 | rgb.B << 16);
+        MemoryMarshal.Cast<byte, uint>(pixels).Fill(BitConverter.IsLittleEndian ?
+            value : BinaryPrimitives.ReverseEndianness(value));
     }
 
     public void Paint(Rgb rgb, LightSection[] sections, uint disabled)

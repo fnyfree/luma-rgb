@@ -31,7 +31,15 @@ public static class JsonFormat
         return bytes;
     }
 
-    public static void WriteAtomic(string path, byte[] bytes, string? backup = null)
+    internal delegate void ReplaceFile(string source, string destination, string backup);
+
+    public static void WriteAtomic(string path, byte[] bytes, string? backup = null) =>
+        WriteAtomic(path, bytes, backup, static (source, destination, saved) =>
+            File.Replace(source, destination, saved, ignoreMetadataErrors: true));
+
+    // The replace hook exists only so desktop-free checks can drive the removable-volume
+    // fallback; production always passes File.Replace.
+    internal static void WriteAtomic(string path, byte[] bytes, string? backup, ReplaceFile replace)
     {
         var full = Path.GetFullPath(path);
         var folder = Path.GetDirectoryName(full)!;
@@ -46,11 +54,29 @@ public static class JsonFormat
             }
             if (File.Exists(full) && backup != null)
             {
-                try { File.Replace(temp, full, backup, ignoreMetadataErrors: true); }
+                try { replace(temp, full, backup); }
                 catch (IOException error) when ((error.HResult & 0xffff) is 1 or 50 or 120)
                 {
-                    // Removable volumes may support rename but not ReplaceFile.
-                    WriteAtomic(backup, ReadLimited(full));
+                    // Removable volumes may support rename but not ReplaceFile. The backup
+                    // keeps the replaced file's timestamp: recovery picks the newest valid
+                    // copy by write time, so it must never outrank the fresh main file.
+                    // Stage and stamp the backup first; only when it is safely in place is
+                    // the fresh main file published. A crash in between leaves the previous
+                    // ranking intact instead of promoting the old backup.
+                    var replaced = File.GetLastWriteTimeUtc(full);
+                    var stale = Path.Combine(folder, $".luma-{Guid.NewGuid():N}.tmp");
+                    try
+                    {
+                        using (var copy = new FileStream(stale, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            copy.Write(ReadLimited(full));
+                        File.SetLastWriteTimeUtc(stale, replaced);
+                        File.Move(stale, backup, overwrite: true);
+                    }
+                    finally
+                    {
+                        try { File.Delete(stale); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    }
                     File.Move(temp, full, overwrite: true);
                 }
             }
@@ -93,45 +119,75 @@ public sealed class SettingsStore
             Profile(Environment.SpecialFolder.ApplicationData), Path.Combine(AppContext.BaseDirectory, "Data"));
     }
 
-    private static DateTime SavedAt(string folder)
+    private readonly record struct Candidate(string Folder, string Path, bool Backup, DateTime Written);
+
+    // Reads one file. An absent file returns no candidate and stays silent; a damaged
+    // or unreadable one marks its directory, records its write time and lets the caller
+    // try the next copy. Only a provably absent file counts as missing: a directory we
+    // cannot see may still hold a real configuration, so an access failure is never a
+    // first launch.
+    private (Candidate? Found, Preferences? Settings) Resolve(string folder, string path, bool backup,
+        List<DateTime> damaged)
     {
-        var path = Path.Combine(folder, "settings.json");
+        DateTime written;
+        try { written = File.GetLastWriteTimeUtc(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { written = DateTime.MinValue; }
+        byte[] bytes;
+        try { bytes = JsonFormat.ReadLimited(path); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return (null, null); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException
+            or InvalidDataException)
+        {
+            HasData = true;
+            _invalid.Add(folder);
+            damaged.Add(written);
+            return (null, null);
+        }
+        HasData = true;
         try
         {
-            return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : File.GetLastWriteTimeUtc(path + ".bak");
+            var saved = JsonSerializer.Deserialize<Preferences>(bytes, JsonFormat.Options)
+                ?? throw new InvalidDataException();
+            return (new(folder, path, backup, written), saved.Validate());
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return DateTime.MinValue; }
+        catch (Exception e) when (e is JsonException or InvalidDataException)
+        {
+            _invalid.Add(folder);
+            damaged.Add(written);
+            return (null, null);
+        }
     }
 
     public LoadResult Load()
     {
         HasData = false;
         _invalid.Clear();
-        // A previous save may have switched locations. Never let an older copy silently win
-        // just because access to the preferred directory was restored between launches.
-        foreach (var folder in _folders.OrderByDescending(SavedAt))
+        // A directory speaks through its main file first: only when the main cannot be
+        // read or parsed does the same directory's backup step in. A 1.2.5 upgrade can
+        // leave a freshly stamped backup of an older state beside a healthy main file,
+        // so ranking the whole field by write time alone would resurrect that state.
+        // Between directories the surviving candidates still compete by their own times.
+        Candidate? best = null;
+        Preferences? loaded = null;
+        var damaged = new List<DateTime>();
+        foreach (var folder in _folders)
         {
             var main = Path.Combine(folder, "settings.json");
-            foreach (var path in new[] { main, main + ".bak" })
-            {
-                if (!File.Exists(path)) continue;
-                HasData = true;
-                try
-                {
-                    var saved = JsonSerializer.Deserialize<Preferences>(JsonFormat.ReadLimited(path), JsonFormat.Options)
-                        ?? throw new InvalidDataException();
-                    var valid = saved.Validate();
-                    Folder = folder;
-                    if (path != main) _invalid.Add(folder);
-                    return new(valid, path != main ? "设置文件不可用，已从上一次备份恢复。" :
-                        _invalid.Count != 0 ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
-                }
-                catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException
-                    or UnauthorizedAccessException or NotSupportedException)
-                {
-                    _invalid.Add(folder);
-                }
-            }
+            var (found, settings) = Resolve(folder, main, false, damaged);
+            if (found == null) (found, settings) = Resolve(folder, main + ".bak", true, damaged);
+            if (found is not { } candidate || best is { } prior && candidate.Written <= prior.Written) continue;
+            best = candidate;
+            loaded = settings;
+        }
+        if (best is { } winner && loaded is { } restored)
+        {
+            Folder = winner.Folder;
+            if (winner.Backup) _invalid.Add(winner.Folder);
+            // Announce a recovery only when a fallback really happened: a file that would
+            // have outranked the winner is damaged. A stale broken copy beside a healthy,
+            // newer main file must not raise the recovery notice at all.
+            return new(restored, winner.Backup ? "设置文件不可用，已从上一次备份恢复。" :
+                damaged.Any(time => time > winner.Written) ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
         }
         return new(HasData ? new Preferences { Output = OutputKind.Preview } : new Preferences(),
             HasData ? "未能读取设置，已安全切换到仅预览。原文件会保留。" : null);

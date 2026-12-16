@@ -27,6 +27,10 @@ internal sealed record PanelPacket(PanelOp Op,
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool SupportsPreviewReuse { get; init; }
+    // Server state version carried by Welcome/State packets that include settings; the
+    // view echoes the last version it accepted so the owner knows its real merge base.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Version { get; init; }
     public PanelPosition? Position { get; init; }
     public Preferences? Settings { get; init; }
     public string? Folder { get; init; }

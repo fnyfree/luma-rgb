@@ -29,9 +29,10 @@ internal sealed class CoolerHid : IScreenPanel
 {
     private readonly SafeFileHandle _file;
     private readonly EventWaitHandle _completed = new(false, EventResetMode.ManualReset);
-    private readonly byte[] _packet = new byte[TrccProtocol.Block + 1];
-    private GCHandle _pin;
+    private readonly byte[] _packet = GC.AllocateArray<byte>(TrccProtocol.Block + 1, pinned: true);
     private readonly nint _address, _event;
+    private FrameWindow? _window;
+    private static volatile bool _sequential;
     public byte Model { get; private set; }
     public byte Variant { get; private set; }
 
@@ -39,8 +40,7 @@ internal sealed class CoolerHid : IScreenPanel
     {
         _file = file;
         _event = _completed.SafeWaitHandle.DangerousGetHandle();
-        _pin = GCHandle.Alloc(_packet, GCHandleType.Pinned);
-        _address = _pin.AddrOfPinnedObject();
+        _address = Marshal.UnsafeAddrOfPinnedArrayElement(_packet, 0);
     }
 
     internal static bool MatchesPath(string path) =>
@@ -125,9 +125,10 @@ internal sealed class CoolerHid : IScreenPanel
             // Never let the stack OVERLAPPED or pinned buffer go away with IO pending.
             CancelIoEx(_file, ref io);
             GetOverlappedResult(_file, ref io, out _, true);
+            GC.KeepAlive(this);
             throw new IOException($"水冷屏未完成传输（{error}）。");
         }
-        GC.KeepAlive(_completed);
+        GC.KeepAlive(this);
         if (length != size) throw new IOException("水冷屏 USB 数据长度不匹配。");
     }
 
@@ -135,6 +136,32 @@ internal sealed class CoolerHid : IScreenPanel
     {
         if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2 || frame[12] != 2)
             throw new InvalidDataException("屏幕画面长度或类型不匹配。");
+        if (_window is { Usable: false }) _window = null;
+        // Reclaim before the serial short-circuit: retired windows must be released as
+        // soon as their stuck operations complete, even after the process has been pinned
+        // to single reports by a real refusal.
+        FrameWindow.Reclaim();
+        if (!_sequential && SupportsWindow(Model, Variant) && FrameWindow.HasRoom())
+        {
+            try
+            {
+                (_window ??= new FrameWindow()).Send(_file, frame, cancellation);
+                return;
+            }
+            catch (IOException e) when (RejectsQueuedWrites(e.HResult))
+            {
+                // Only a definitive refusal — the function is unsupported, a parameter is
+                // invalid or the driver rejects the queued buffer — pins the process to
+                // single reports. Transient outcomes (a still-pending wait, an aborted
+                // transfer, a gone device) recover on their own after sleep, resume or
+                // a replug and must never latch.
+                _sequential = true;
+                throw;
+            }
+        }
+        // The serial path also serves frames while retired windows still drain: that is
+        // local throttling, not a device refusal, so grouping resumes on its own once
+        // the stuck operations complete and the retire limit frees up again.
         var deadline = Environment.TickCount64 + 3500;
         for (int offset = 0; offset < frame.Length; offset += TrccProtocol.Block)
         {
@@ -145,11 +172,159 @@ internal sealed class CoolerHid : IScreenPanel
         }
     }
 
+    internal static bool SupportsWindow(byte model, byte variant) => model == 51 && variant == 0;
+
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER and
+    // ERROR_INVALID_USER_BUFFER are the controller plainly refusing queued reports.
+    internal static bool RejectsQueuedWrites(int hresult) => hresult is 1 or 50 or 87 or 1784;
+
+    // A single owner submits reports in wire order. A fresh manual-reset event and
+    // separate pinned storage for each outstanding I/O keep the USB endpoint busy
+    // while the worker sleeps. Never queue across a frame boundary.
+    internal sealed class FrameWindow : IDisposable
+    {
+        internal const int Depth = 16;
+        private const int Size = TrccProtocol.Block + 1;
+        // A driver that ignores CancelIoEx would hang an unbounded drain and with it the
+        // whole shutdown. Retired windows are never reused: their pinned buffers stay
+        // valid for the kernel, and Reclaim frees them once every stuck operation has
+        // completed. Windows still stuck also count against a reopen limit, so one
+        // wedged controller cannot accumulate unbounded pinned memory.
+        private const int DrainMilliseconds = 2000, PendingLimit = 3;
+        private static readonly List<FrameWindow> _retired = [];
+        private readonly byte[] _data = GC.AllocateArray<byte>(Size * Depth, pinned: true);
+        private readonly NativeOverlapped[] _ops = GC.AllocateArray<NativeOverlapped>(Depth, pinned: true);
+        private readonly EventWaitHandle[] _events = new EventWaitHandle[Depth];
+        private readonly nint[] _handles = new nint[Depth];
+        private readonly nint _start;
+        private int _issued;
+        internal bool Usable { get; private set; } = true;
+
+        internal FrameWindow()
+        {
+            _start = Marshal.UnsafeAddrOfPinnedArrayElement(_data, 0);
+            try
+            {
+                for (int i = 0; i < Depth; i++)
+                {
+                    _events[i] = new EventWaitHandle(false, EventResetMode.ManualReset);
+                    _handles[i] = _events[i].SafeWaitHandle.DangerousGetHandle();
+                }
+            }
+            catch { Dispose(); throw; }
+        }
+
+        // Frees every retired window whose stuck operations have all completed. Runs on
+        // each frame, serial ones included, so completed windows never linger.
+        internal static void Reclaim() => ReclaimCore();
+
+        // A queued window may open when the retire limit has room. While it does not,
+        // Display simply uses the serial path and retries grouping on a later frame:
+        // local throttling, never a device verdict.
+        internal static bool HasRoom()
+        {
+            lock (_retired) return _retired.Count < PendingLimit;
+        }
+
+        // Each stuck operation signals its event as the driver finally completes it.
+        // Once every event of a retired window has fired, its resources are released.
+        private static void ReclaimCore()
+        {
+            lock (_retired)
+            {
+                for (int i = _retired.Count - 1; i >= 0; i--)
+                {
+                    var window = _retired[i];
+                    bool done = true;
+                    for (int j = 0; done && j < window._issued; j++) done = window._events[j].WaitOne(0);
+                    if (!done) continue;
+                    _retired.RemoveAt(i);
+                    window.Release();
+                }
+            }
+        }
+
+        internal void Send(SafeFileHandle file, ReadOnlySpan<byte> frame, CancellationToken cancellation)
+        {
+            if (frame.Length != TrccProtocol.FrameBytes) throw new InvalidDataException("屏幕画面长度错误。");
+            long deadline = Environment.TickCount64 + 3500;
+            for (int offset = 0; offset < frame.Length;)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (Environment.TickCount64 > deadline) throw new IOException("水冷屏响应超时。", 258);
+                int posted = 0;
+                try
+                {
+                    while (posted < Depth && offset < frame.Length)
+                    {
+                        int pos = posted * Size;
+                        frame.Slice(offset, TrccProtocol.Block).CopyTo(_data.AsSpan(pos + 1));
+                        _ops[posted] = new NativeOverlapped { EventHandle = _handles[posted] };
+                        // Manual-reset events stay signaled after use; clear each slot
+                        // before its operation is queued so a wait never sees a stale one.
+                        _events[posted].Reset();
+                        if (!WriteFile(file, _start + pos, Size, 0, ref _ops[posted]) &&
+                            Marshal.GetLastWin32Error() is int code and not 997)
+                            throw new IOException("水冷屏传输中断。", code);
+                        posted++;
+                        offset += TrccProtocol.Block;
+                    }
+                    // Wait once, then check every preceding result without blocking.
+                    // An incomplete earlier operation also forces the conservative path.
+                    for (int i = posted - 1; i >= 0; i--)
+                    {
+                        if (!GetOverlappedResultEx(file, ref _ops[i], out uint length, i == posted - 1 ? 650u : 0u, false))
+                        {
+                            int error = Marshal.GetLastWin32Error();
+                            throw new IOException($"水冷屏未完成传输（{error}）。", error);
+                        }
+                        // A short write is an incomplete transfer, not a refusal of queued
+                        // reports: reconnect serially for this frame but never latch.
+                        if (length != Size) throw new IOException("水冷屏 USB 数据长度不匹配。", 996);
+                    }
+                    posted = 0;
+                }
+                finally
+                {
+                    // CancelIoEx is only a request. Drain every issued operation with a
+                    // bounded wait before the slots may be reused; one that never
+                    // completes retires this window instead of hanging shutdown.
+                    for (int i = 0; i < posted; i++) CancelIoEx(file, ref _ops[i]);
+                    long budget = Environment.TickCount64 + DrainMilliseconds;
+                    for (int i = 0; i < posted && Usable; i++)
+                    {
+                        int left = (int)Math.Max(0, budget - Environment.TickCount64);
+                        if (!GetOverlappedResultEx(file, ref _ops[i], out _, (uint)left, false) &&
+                            Marshal.GetLastWin32Error() is 258 or 996)
+                        {
+                            Usable = false;
+                            _issued = posted;
+                            lock (_retired) _retired.Add(this);
+                        }
+                    }
+                    GC.KeepAlive(this);
+                }
+            }
+        }
+
+        private void Release()
+        {
+            foreach (var signal in _events) signal?.Dispose();
+        }
+
+        public void Dispose()
+        {
+            // A retired window keeps its events until Reclaim sees every operation done.
+            if (!Usable) return;
+            Release();
+        }
+    }
+
     public void Dispose()
     {
+        _window?.Dispose();
         _file.Dispose();
         _completed.Dispose();
-        if (_pin.IsAllocated) _pin.Free();
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

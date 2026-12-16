@@ -43,8 +43,58 @@ internal static class TrccChecks
             Throws<ArgumentException>(() => TrccProtocol.Encode(bgra, frame[..^1], 0, 100));
         });
 
+        check("Repeated LCD encoding and direct RGBX fills allocate no managed frames", () =>
+        {
+            var pixels = new byte[TrccProtocol.PixelBytes];
+            var packet = new byte[TrccProtocol.FrameBytes];
+            var lights = new byte[6 + 4 * 363];
+            new Random(51).NextBytes(pixels);
+            void Update(int index)
+            {
+                TrccProtocol.Encode(pixels, packet, (index % 4) * 90, index % 100 + 1);
+                SdkWrite.Fill(lights.AsSpan(6), new Rgb(63, (byte)index, 22));
+            }
+            for (int i = 0; i < 8; i++) Update(i);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 100; i++) Update(i);
+            Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+            Equal((byte)99, lights[7]);
+        });
+
         foreach (int angle in new[] { 0, 90, 180, 270 })
         {
+            check($"TRCC {angle}° preserves every RGB565 pixel and brightness rounding", () =>
+            {
+                var (w, h) = TrccProtocol.Canvas(angle);
+                var pixels = new byte[TrccProtocol.PixelBytes];
+                new Random(5302 + angle).NextBytes(pixels);
+                var frame = new byte[TrccProtocol.FrameBytes];
+                var expected = new byte[TrccProtocol.PayloadBytes];
+                foreach (int level in new[] { 100, 1, 25, 33, 50, 88, 99, 0 })
+                {
+                    TrccProtocol.Encode(pixels, frame, angle, level);
+                    for (int y = 0; y < h; y++)
+                    for (int x = 0; x < w; x++)
+                    {
+                        int target = angle switch
+                        {
+                            0 => x * h + h - 1 - y,
+                            90 => y * w + x,
+                            180 => (w - 1 - x) * h + y,
+                            _ => (h - 1 - y) * w + w - 1 - x
+                        };
+                        int src = 4 * (y * w + x);
+                        int b = (pixels[src] * level + 50) / 100;
+                        int g = (pixels[src + 1] * level + 50) / 100;
+                        int r = (pixels[src + 2] * level + 50) / 100;
+                        int word = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+                        expected[2 * target] = (byte)word;
+                        expected[2 * target + 1] = (byte)(word >> 8);
+                    }
+                    True(frame.AsSpan(TrccProtocol.Header, expected.Length).SequenceEqual(expected));
+                    True(frame.AsSpan(TrccProtocol.Header + expected.Length).IndexOfAnyExcept((byte)0) == -1);
+                }
+            });
             check($"TRCC {angle}° preserves all four corner colors and pixel order", () =>
             {
                 var (w, h) = TrccProtocol.Canvas(angle);

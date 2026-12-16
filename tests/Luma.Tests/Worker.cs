@@ -7,13 +7,19 @@ internal static class Worker
     private sealed class FakeTime : TimeProvider
     {
         private long _seconds;
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddSeconds(Interlocked.Read(ref _seconds));
+        internal int Reads;
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Increment(ref Reads);
+            return DateTimeOffset.UnixEpoch.AddSeconds(Interlocked.Read(ref _seconds));
+        }
         public void Advance(int seconds) => Interlocked.Add(ref _seconds, seconds);
     }
 
     private sealed class Backend : IOutputFactory
     {
-        internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError;
+        internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError, BatchTimeout, AbortAsInvalidData,
+            FailDisposal, FailDisposalAsCom, FailDisposalAsTimeout;
         internal int Opens, Disposals, Conflicts;
         internal readonly ConcurrentQueue<Rgb> Colors = [];
         internal readonly ConcurrentQueue<HeaderPhase> Phases = [];
@@ -50,6 +56,7 @@ internal static class Worker
             }
             public async ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
             {
+                if (parent.BatchTimeout) throw new OpenRgbOutput.BatchTimeout(new OperationCanceledException());
                 if (parent.Fail) throw new IOException("connection unavailable");
                 if (parent.Block)
                 {
@@ -59,11 +66,23 @@ internal static class Worker
                     {
                         throw new IOException("The I/O operation has been aborted.");
                     }
+                    catch (OperationCanceledException) when (parent.AbortAsInvalidData)
+                    {
+                        throw new InvalidDataException("device layout changed during shutdown");
+                    }
                 }
                 parent.Colors.Enqueue(excluded.Contains("a") ? Rgb.Black : color);
             }
 
-            public void Dispose() => Interlocked.Increment(ref parent.Disposals);
+            public void Dispose()
+            {
+                Interlocked.Increment(ref parent.Disposals);
+                // A cancelled worker disposes its backend from the pump's finally clause, so
+                // these surface through DisconnectAsync on the router's teardown path.
+                if (parent.FailDisposal) throw new InvalidDataException("teardown lost the layout");
+                if (parent.FailDisposalAsCom) throw new System.Runtime.InteropServices.COMException("native teardown failed");
+                if (parent.FailDisposalAsTimeout) throw new TimeoutException("native teardown timed out");
+            }
         }
     }
 
@@ -263,6 +282,51 @@ internal static class Worker
             Equal(1, routes.Gpu.Opens);
             Equal(Rgb.Black, routes.Gpu.Colors.Last());
         });
+        test("Removing several outputs at once tears every one down and the route continues", async () =>
+        {
+            var routes = new Routes();
+            routes.Board.Block = true;
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await routes.Board.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Until(() => routes.Gpu.Colors.Count == 1);
+            router.Send(settings with { Output = OutputKind.Preview }, Rgb.Black);
+            await Until(() => routes.Board.Disposals == 1 && routes.Gpu.Disposals == 1);
+            routes.Board.Wait.SetResult();
+            routes.SkipBoard = false;
+            time.Advance(3);
+            var fresh = new Rgb(30, 200, 90);
+            router.Send(settings, fresh);
+            // The board's blocked first frame was cancelled by the teardown, so only the
+            // fresh frame reaches it after the whole route was rebuilt.
+            await Until(() => routes.Board.Colors.Count == 1 && routes.Gpu.Colors.Count == 2);
+            Equal(fresh, routes.Board.Colors.Last());
+            Equal(fresh, routes.Gpu.Colors.Last());
+        });
+        test("A teardown timeout on one route never stops the remaining lights", async () =>
+        {
+            var routes = new Routes();
+            routes.Board.FailDisposalAsTimeout = true;
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Colors.Count == 1 && routes.Gpu.Colors.Count == 1);
+            routes.SkipBoard = true;
+            time.Advance(3);
+            router.Send(settings, Rgb.Black);
+            await Until(() => routes.Gpu.Colors.Count == 2);
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+            True(routes.Board.Disposals >= 1);
+            routes.SkipBoard = false;
+            routes.Board.FailDisposalAsTimeout = false;
+            time.Advance(5);
+            var fresh = new Rgb(30, 90, 200);
+            router.Send(settings, fresh);
+            await Until(() => routes.Board.Colors.Count == 2 && routes.Gpu.Colors.Count == 3);
+            Equal(fresh, routes.Board.Colors.Last());
+            Equal(fresh, routes.Gpu.Colors.Last());
+        });
         test("Preview releases all active outputs and shutdown drains the last blackout", async () =>
         {
             var routes = new Routes();
@@ -288,6 +352,47 @@ internal static class Worker
             await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
             Equal(1, b.Disposals);
             Equal(0, b.Colors.Count);
+        });
+        test("A layout notice thrown during cancellation shuts the worker down without faulting the pump", async () =>
+        {
+            var b = new Backend { Block = true, AbortAsInvalidData = true };
+            var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await b.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Equal(1, b.Disposals);
+            Equal(0, b.Colors.Count);
+        });
+        test("A transport failing its teardown neither strands the route nor the other lights", async () =>
+        {
+            var routes = new Routes();
+            routes.Board.FailDisposal = true;
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Colors.Count == 1 && routes.Gpu.Colors.Count == 1);
+            routes.SkipBoard = true;
+            time.Advance(3);
+            router.Send(settings, Rgb.Black);
+            await Until(() => routes.Gpu.Colors.Count == 2);
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+            True(routes.Board.Disposals >= 1);
+            routes.SkipBoard = false;
+            routes.Board.FailDisposal = false;
+            time.Advance(5);
+            router.Send(settings, new Rgb(30, 90, 200));
+            await Until(() => routes.Board.Colors.Count == 2);
+            Equal(new Rgb(30, 90, 200), routes.Board.Colors.Last());
+        });
+        test("Shutdown isolates a backend whose native teardown throws beyond IOException", async () =>
+        {
+            var routes = new Routes();
+            routes.Gpu.FailDisposalAsCom = true;
+            var router = new OutputRouter(routes, routes.Reports.Enqueue, new FakeTime());
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Gpu.Colors.Count == 1 && routes.Board.Colors.Count == 1);
+            await router.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            True(routes.Gpu.Disposals >= 1 && routes.Board.Disposals >= 1);
         });
         test("Switching to preview during connection never lights the old device", async () =>
         {
@@ -360,6 +465,35 @@ internal static class Worker
             await Until(() => b.Disposals == 1);
             Equal(1, b.Colors.Count);
         });
+        test("An interrupted SDK batch gets one early reconnect with only the latest color", async () =>
+        {
+            var b = new Backend();
+            var scene = settings with { Output = OutputKind.OpenRgb };
+            await using (var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time))
+            {
+                worker.Send(scene, Rgb.White);
+                await Until(() => b.Reports.Any(r => r.State == ConnectionState.Ready));
+                b.BatchTimeout = true;
+                worker.Send(scene, new Rgb(25, 50, 75));
+                await Until(() => b.Reports.Any(r => r.State == ConnectionState.Unavailable));
+                b.Time.Advance(1);
+                b.BatchTimeout = false;
+                worker.Send(scene, Rgb.Black);
+                await Until(() => b.Colors.Count == 2);
+                Equal(2, b.Opens);
+                True(b.Colors.SequenceEqual(new[] { Rgb.White, Rgb.Black }));
+                b.Fail = true;
+                worker.Send(scene, Rgb.White);
+                await Until(() => b.Reports.Count(r => r.State == ConnectionState.Unavailable) == 2);
+                b.Time.Advance(7);
+                b.Fail = false;
+                worker.Send(scene, Rgb.Black);
+            }
+            // Dispose delivers the final blackout once despite the retry cooldown, so the
+            // hardware ends dark; the earlier failure cannot trigger another early retry.
+            Equal(3, b.Opens);
+            True(b.Colors.SequenceEqual(new[] { Rgb.White, Rgb.Black, Rgb.Black }));
+        });
         test("Failed writes back off and recover after eight seconds", async () =>
         {
             var b = new Backend { Fail = true };
@@ -388,6 +522,58 @@ internal static class Worker
             }
             True(b.Colors.SequenceEqual(new[] { Rgb.White, Rgb.Black }));
             Equal(1, b.Disposals);
+        });
+        test("A shutdown blackout inside the retry cooldown still reaches the device once", async () =>
+        {
+            var b = new Backend { Fail = true };
+            var scene = settings with { Output = OutputKind.OpenRgb };
+            var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(scene, Rgb.White);
+            await Until(() => b.Reports.Any(r => r.State == ConnectionState.Unavailable));
+            b.Fail = false;
+            worker.Send(scene, Rgb.Black);
+            await worker.DisposeAsync();
+            True(b.Colors.SequenceEqual(new[] { Rgb.Black }));
+            Equal(2, b.Opens);
+        });
+        test("Leaving for preview never revives a cooldown-parked frame at exit", async () =>
+        {
+            var b = new Backend { Fail = true };
+            var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Reports.Any(r => r.State == ConnectionState.Unavailable));
+            b.Fail = false;
+            // This frame is parked by the cooldown. Wait until the pump has consumed it
+            // before switching: the bounded queue would otherwise drop it outright and
+            // the check below would pass without ever exercising the parking path.
+            int consumed = b.Time.Reads;
+            worker.Send(settings, new Rgb(60, 120, 180));
+            await Until(() => b.Time.Reads > consumed);
+            worker.Send(settings with { Output = OutputKind.Preview }, Rgb.Black);
+            await Until(() => b.Reports.Any(r => r.State == ConnectionState.Preview));
+            await worker.DisposeAsync();
+            Equal(0, b.Colors.Count);
+            Equal(1, b.Opens);
+        });
+        test("A shutdown revive never connects while a conflicting app owns the device", async () =>
+        {
+            var b = new Backend { Busy = true };
+            var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Reports.Any(r => r.State == ConnectionState.Paused));
+            // The parked blackout must be refused by the conflict check on exit, not
+            // delivered through a side door that skips it. The clock counter only moves
+            // once a frame has passed the last-frame decision, so the blackout is parked
+            // before disposal; the second conflict probe proves the revive ran the
+            // normal delivery path.
+            int consumed = b.Time.Reads;
+            worker.Send(settings, Rgb.Black);
+            await Until(() => b.Time.Reads > consumed);
+            await worker.DisposeAsync();
+            Equal(0, b.Opens);
+            Equal(0, b.Colors.Count);
+            Equal(2, b.Conflicts);
+            True(b.Reports.Any(r => r.State == ConnectionState.Paused));
         });
     }
 }

@@ -6,7 +6,7 @@
 
 ![Luma RGB 灯光面板，冰川蓝常亮 75%](docs/images/home.png)
 
-[为什么做 Luma RGB](docs/为什么开发Luma.md) · [1.2.5 更新记录](docs/releases/v1.2.5.md) · [源码构建](#从源码构建) · C# / WPF · MIT
+[为什么做 Luma RGB](docs/为什么开发Luma.md) · [1.2.6 更新记录](docs/releases/v1.2.6.md) · [1.2.6 性能实测](docs/PERFORMANCE.md) · [源码构建](#从源码构建) · C# / WPF · MIT
 
 ## 选择下载包
 
@@ -48,7 +48,7 @@
 
 ![设备页示例。两条内存、显卡、主板分区和水冷屏使用模拟清单展示。](docs/images/devices.png)
 
-- 「设备」上半部分列出接受了首帧的灯区，可单独开关。下方列出已识别、尚未取得灯控的内存或显卡。系统读到了型号，也可能没有可用的 RGB 接口。
+- 「设备」上半部分列出接受了首帧的灯区，可单独开关。下方列出已识别、尚未取得灯控的内存或显卡。系统能读到型号，不代表一定有可用的 RGB 接口。
 - 自动连接可以同时使用华硕 USB 和显卡灯控。内存可通过已安装的 ASUS Aura SDK 或支持该型号的本机 OpenRGB 接入。部分第三方接口需要额外的驱动或权限，Luma 不会自动安装或提权。
 - 外部 OpenRGB 已经运行时，默认由其 SDK 统一控制。若它只接管内存，可在「设备 → 连接选项」启用「OpenRGB 仅接入内存」。由 Luma 启动引擎时，自动连接可以保留华硕主板直连，让其他设备使用 OpenRGB。
 - 实测两条光威 DDR5 经 PawnIO 和 OpenRGB 1.1 系统服务接入，每条有 8 个可写位置。设备页用控制器地址区分同名内存，地址不能代表物理插槽。主板、显卡和内存可同时使用一个场景，也可以逐项关灯。
@@ -70,7 +70,7 @@
 
 ## 每天会用到的操作
 
-- **调色**　拖动色轮，输入 HEX 或 RGB，选常亮、呼吸、双色渐变或光谱。上方的桌面插图会跟随颜色变化。插图展示整体效果，实际灯区以「设备」页为准。
+- **调色**　拖动色轮，输入 HEX 或 RGB，选常亮、呼吸、双色渐变或光谱。上方的桌面插图会跟着换色；整体效果以「设备」页的实际灯区为准。
 - **关灯**　点右上角总开关，或在应用内按 `Ctrl+L`。手动关灯之后，键鼠活动、解锁和定时规则都不会自行开灯。
 - **存场景**　按 `Ctrl+S` 保存。再次保存同名场景会更新引用它的时段。导入遇到同名场景会自动加序号，保留原场景。
 - **常驻托盘**　关窗约 2 秒后，若没有导入或下载任务，面板进程会退出。左键打开面板，中键开关灯，右键选亮度、场景、倒计时或退出。登录时启动默认关闭，在「设置」中手动开启即可静默进入托盘。
@@ -126,8 +126,18 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Render
 
 ## 参与项目
 
-欢迎在 [Issues](https://github.com/fnyfree/luma-rgb/issues) 反馈新板型或实测结果。请附上版本、连接方式和可复现的步骤。先分享脱敏日志，检查过设备报告后再按需补充型号。如果 Luma 对你有帮助，欢迎给项目点一颗 Star。
+欢迎在 [Issues](https://github.com/fnyfree/luma-rgb/issues) 反馈新板型或实测结果。请附上版本、连接方式和可复现的步骤。先分享脱敏日志，检查过设备报告后再按需补充型号。
 
 [测试方法与边界](docs/TESTING.md) · [快速开始](docs/快速开始.md) · [参与开发](CONTRIBUTING.md) · [第三方说明](NOTICE.md) · [MIT 许可](LICENSE)
+
+## 如果 Luma 帮到了你
+
+这个项目是我在业余时间一点点写出来的：每一条兼容性都要翻协议文档，每一处修复都要在实机上反复验证。如果 Luma 让你的桌面安静了一点、灯效省心了一点，欢迎到[项目主页](https://github.com/fnyfree/luma-rgb)点一颗 ⭐ Star——不用留言，也不用做别的。这颗星会告诉我，这些夜晚值得。
+
+也欢迎把 Luma 分享给同样被灯控软件困扰的朋友，这就是最好的支持。
+
+---
+
+If Luma has made your desktop a little quieter and your lighting a little calmer, please consider giving it a ⭐ on GitHub. It costs nothing and truly keeps a solo developer going — sharing it with a friend tired of RGB bloatware helps just as much. Thank you.
 
 Luma RGB is an independent, local-first RGB controller for Windows 11. It has no affiliation with the vendors and projects listed above.

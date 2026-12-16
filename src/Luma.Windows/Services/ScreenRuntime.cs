@@ -74,6 +74,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     private long _minute = -1, _nextSensor, _nextFind, _nextTry, _nextConflict, _generation = -1, _seek = -1;
     private bool _found, _other, _wanted;
     private string? _error;
+    private string _panelLabel = "";
     internal int Frames { get; private set; }
     internal int Renders { get; private set; }
     internal long TransferMilliseconds { get; private set; }
@@ -82,7 +83,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     {
         _notify = notify;
         _bus = bus ?? new ScreenBus();
-        // A frame performs hundreds of sequential, blocking USB transfers. Keep the
+        // A frame performs hundreds of ordered USB transfers. Keep the
         // complete stream on one worker, independent of the pool used by RGB and IPC.
         _pump = Task.Factory.StartNew(Run, CancellationToken.None,
             TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
@@ -118,6 +119,10 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                     ReleasePanel();
                     CloseClip();
                     _background.Clear();
+                    // A failed in-place draw may already have cleared part of the
+                    // buffer. Repaint even if the user returns to the previous face.
+                    _last = null;
+                    _preview = null;
                     _error = e switch
                     {
                         DeviceBusyException or InvalidDataException => e.Message,
@@ -131,7 +136,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                         _failedMedia = request.Options;
                     _nextTry = now + delay;
                     _nextFind = 0;
-                    Report(new(_found, false, _error, default));
+                    Report(_error);
                 }
             }
         }
@@ -189,6 +194,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         if (wants && _found && !_other && _panel == null && now >= _nextTry)
         {
             _panel = _bus.Connect(_stop.Token);
+            _panelLabel = $"已连接  ·  320 × 240  ·  PM {_panel.Model}";
             _error = null;
         }
 
@@ -199,7 +205,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             !wants ? "已检测到利民水冷屏，开启后开始显示。" :
             _other ? "TRCC 正在运行，退出后自动恢复。" :
             _panel == null ? _error ?? "准备连接屏幕…" :
-            black ? "已连接，屏幕已熄灭。" : $"已连接  ·  320 × 240  ·  PM {_panel.Model}";
+            black ? "已连接，屏幕已熄灭。" : _panelLabel;
 
         if (!view && (_panel == null || black))
         {
@@ -215,7 +221,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                 else _playback.Update(now, true, opt.Loop, opt.SpeedPercent);
             }
             if (!wants) { _pixels = _frame = null; _last = null; }
-            Report(new(_found, _panel != null, label, default));
+            Report(label);
             return _panel != null ? ScreenRefresh.KeepAlive : wants ? 1500 : 45000;
         }
 
@@ -252,17 +258,16 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         else CloseClip();
 
         _pixels ??= new byte[TrccProtocol.PixelBytes];
-        var clock = DateTime.Now;
-        long minute = opt.Face is ScreenFace.Monitor or ScreenFace.Clock || opt.Overlay
-            ? clock.Ticks / TimeSpan.TicksPerMinute : -1;
+        bool showTime = opt.Face is ScreenFace.Monitor or ScreenFace.Clock || opt.Overlay;
+        var clock = showTime ? DateTime.Now : default;
+        long minute = showTime ? clock.Ticks / TimeSpan.TicksPerMinute : -1;
         bool render = _last == null || _last.Face != opt.Face || _last.Angle != opt.Angle ||
             _last.FitImage != opt.FitImage || _last.Overlay != opt.Overlay ||
             _last.ImageHash != opt.ImageHash || _last.ClipHash != opt.ClipHash ||
             _index != index || minute != _minute || ScreenRenderer.ReadingsChanged(opt, _drawnSample, _sample);
         if (render)
         {
-            using var art = ScreenRenderer.Draw(opt, _sample, clock, request.Folder, _clip, index, _background);
-            ScreenRenderer.Pixels(art, _pixels);
+            ScreenRenderer.RenderPixels(opt, _sample, clock, request.Folder, _clip, index, _background, _pixels);
             _index = index;
             _minute = minute;
             _drawnSample = _sample;
@@ -297,15 +302,21 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             if (hold == 0) Transfer(_panel, _frame, now);
             else interval = hold;
         }
-        Report(new(_found, _panel != null, label, _sample, _preview, _clip?.Info, view ? position : 0, ended));
+        Report(label, _sample, _preview, _clip?.Info, view ? position : 0, ended);
         return interval;
     }
 
-    private void Report(ScreenReport value)
+    private void Report(string message, MonitorSample sample = default, ScreenPreview? preview = null,
+        ClipInfo? clip = null, int position = 0, bool ended = false)
     {
-        if (value == _reported) return;
-        _reported = value;
-        _notify(value);
+        // While in the tray, a keep-alive or a new playback frame normally has
+        // no changes to publish. Avoid allocating an identical UI snapshot.
+        bool connected = _panel != null;
+        if (_reported.Found == _found && _reported.Connected == connected && _reported.Message == message &&
+            _reported.Sensors == sample && _reported.Preview == preview && _reported.Clip == clip &&
+            _reported.Position == position && _reported.Ended == ended) return;
+        _reported = new(_found, connected, message, sample, preview, clip, position, ended);
+        _notify(_reported);
     }
 
     private void SendBlack()
@@ -349,8 +360,33 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         _closing = true;
         _stop.CancelAfter(1800);
         _wake.Set();
-        try { await _pump.ConfigureAwait(false); }
-        finally { _stop.Dispose(); _wake.Dispose(); }
+        try
+        {
+            // The worker's own transfers are bounded, but a controller wedged inside a
+            // driver must not hang the whole exit on it. After a final grace period the
+            // cleanup is left to process teardown instead of waiting forever.
+            await _pump.WaitAsync(TimeSpan.FromSeconds(6)).ConfigureAwait(false);
+        }
+        catch (TimeoutException) { }
+        finally
+        {
+            if (_pump.IsCompleted)
+            {
+                _stop.Dispose();
+                _wake.Dispose();
+            }
+            else
+            {
+                // The worker is still wedged inside its transfer. Release its
+                // synchronization primitives whenever it finally unwinds, instead
+                // of leaking them outright.
+                _ = _pump.ContinueWith(_ =>
+                {
+                    _stop.Dispose();
+                    _wake.Dispose();
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
     }
 
     public ValueTask DisposeAsync() => CloseAsync(false);

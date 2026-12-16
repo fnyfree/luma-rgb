@@ -7,7 +7,15 @@ public sealed class RigPreview : FrameworkElement
     public Rgb Color
     {
         get => _color;
-        set { if (_color == value) return; _color = value; InvalidateVisual(); }
+        set
+        {
+            if (_color == value) return;
+            _color = value;
+            // WPF keeps the brushes referenced by the recorded drawing. Changes to
+            // them update the composition without invalidating layout on every tick.
+            if (_painted.HasValue) Recolor(value);
+            else InvalidateVisual();
+        }
     }
 
     private static readonly Rgb Ink = new(9, 13, 23);
@@ -59,8 +67,17 @@ public sealed class RigPreview : FrameworkElement
     private SolidColorBrush Solid(Func<Lighting, Color> color)
     {
         var brush = new SolidColorBrush();
-        _tints.Add(p => brush.Color = color(p));
+        _tints.Add(p =>
+        {
+            var next = color(p);
+            if (brush.Color != next) brush.Color = next;
+        });
         return brush;
+    }
+
+    private static void SetStop(GradientStop stop, Color color)
+    {
+        if (stop.Color != color) stop.Color = color;
     }
 
     private LinearGradientBrush Blend(Func<Lighting, Rgb> start, Func<Lighting, Rgb> end, double angle = 90)
@@ -69,8 +86,8 @@ public sealed class RigPreview : FrameworkElement
         var stops = brush.GradientStops;
         _tints.Add(p =>
         {
-            stops[0].Color = start(p).ToColor();
-            stops[1].Color = end(p).ToColor();
+            SetStop(stops[0], start(p).ToColor());
+            SetStop(stops[1], end(p).ToColor());
         });
         return brush;
     }
@@ -82,9 +99,9 @@ public sealed class RigPreview : FrameworkElement
         _tints.Add(p =>
         {
             var color = source(p);
-            stops[0].Color = color.ToColor(opacity);
-            stops[1].Color = color.ToColor((byte)(opacity * .35));
-            stops[2].Color = color.ToColor(0);
+            SetStop(stops[0], color.ToColor(opacity));
+            SetStop(stops[1], color.ToColor((byte)(opacity * .35)));
+            SetStop(stops[2], color.ToColor(0));
         });
         return brush;
     }
@@ -97,12 +114,13 @@ public sealed class RigPreview : FrameworkElement
         var baseTone = new Rgb(20, 29, 49).Mix(color, .115);
         var lighting = new Lighting(color, accent, shine, baseTone, value);
         foreach (var tint in _tints) tint(lighting);
-        _fade.GradientStops[0].Color = baseTone.ToColor();
-        _fade.GradientStops[1].Color = baseTone.ToColor(237);
-        _fade.GradientStops[2].Color = baseTone.ToColor(0);
+        SetStop(_fade.GradientStops[0], baseTone.ToColor());
+        SetStop(_fade.GradientStops[1], baseTone.ToColor(237));
+        SetStop(_fade.GradientStops[2], baseTone.ToColor(0));
         _halo.Recolor(accent);
         _ambient.Recolor(color);
-        _screenLines.Opacity = value > 0 ? 1 : 0;
+        if (_painted == null || (_painted == Black) != (color == Black))
+            _screenLines.Opacity = value > 0 ? 1 : 0;
         if (value > 0)
         {
             _sky.Recolor(accent);

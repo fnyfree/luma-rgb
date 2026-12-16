@@ -14,7 +14,8 @@ internal sealed partial class Session : IAsyncDisposable
     private readonly DispatcherTimer _heartbeat = new(DispatcherPriority.Background);
     private readonly DispatcherTimer _animation = new(DispatcherPriority.Background);
     private readonly DispatcherTimer _saveDelay = new(DispatcherPriority.Background);
-    private readonly Stopwatch _phase = Stopwatch.StartNew();
+    private long _phaseStart = Stopwatch.GetTimestamp();
+    private readonly OutputClock? _clock;
     private readonly Stopwatch _painting = Stopwatch.StartNew();
     private readonly Stopwatch _lastIntent = new();
     private readonly Func<TimeSpan> _idle;
@@ -24,10 +25,8 @@ internal sealed partial class Session : IAsyncDisposable
     private bool _started;
     private bool _disposed;
     private DateTime _lastMinute;
-    private Preferences? _lastSettings;
-    private Rgb _lastColor;
-    private HeaderPhase _lastPhase;
-    private long _lastSend;
+    // The override deadline of the current state snapshot, captured at evaluation time.
+    private DateTime? _stateOverrideEnds;
 
     public Preferences Settings { get; private set; }
     public LightingState State { get; private set; }
@@ -67,6 +66,7 @@ internal sealed partial class Session : IAsyncDisposable
         Settings = Automation.Expire(preferences.Validate(), DateTimeOffset.Now);
         _dirty = Settings != preferences || store is { HasData: false };
         State = Automation.Evaluate(Settings, DateTime.Now, TimeSpan.Zero, false);
+        _stateOverrideEnds = HeldOverride(DateTime.Now);
         NextChange = Automation.NextChange(Settings, DateTime.Now);
         PreviewColor = State.ColorAt(0);
         Report = store == null ? new(ConnectionState.Preview, "预览会话，设备输出与设置保存已暂停。", [])
@@ -80,6 +80,7 @@ internal sealed partial class Session : IAsyncDisposable
                 if (!_dispatcher.HasShutdownStarted)
                     _dispatcher.BeginInvoke(() => OnReport(report));
             });
+            _clock = new OutputClock(_output);
             if (factory == null && transport is OutputFactory hardware)
             {
                 if (!IsPackaged)
@@ -122,20 +123,50 @@ internal sealed partial class Session : IAsyncDisposable
         if (_renderPreview == visible) return;
         _renderPreview = visible;
         if (_client != null) { _client.Send(new(PanelOp.WatchHome, visible ? 1 : 0)); return; }
-        UpdateTimers();
-        if (visible) Publish(forcePreview: true);
+        var animating = UpdateTimers();
+        if (visible || animating) Publish(forcePreview: visible);
     }
 
-    private void UpdateTimers()
+    // A snapshot's deadline as a Stopwatch timestamp from a wall-clock remaining time.
+    private static long DeadlineStamp(TimeSpan remaining) => remaining <= TimeSpan.Zero ?
+        Stopwatch.GetTimestamp() :
+        Stopwatch.GetTimestamp() + (long)Math.Ceiling(remaining.TotalSeconds * Stopwatch.Frequency);
+
+    private bool UpdateTimers()
     {
-        var active = _started && State.Animated &&
-            (Report.State == ConnectionState.Ready || (_renderPreview && !Settings.ReduceMotion));
-        if (active)
+        bool show = _renderPreview && !Settings.ReduceMotion;
+        bool active = !_disposed && _started && State.Animated &&
+            (Report.State == ConnectionState.Ready || show);
+        var interval = active ? Effects.Interval(State.Scene, State.Level) : TimeSpan.Zero;
+        // Bound how long this snapshot may speak for the user: while the dispatcher is
+        // blocked nobody re-evaluates the override countdown, the sleep timer or the
+        // header test, so the clock itself must stop replaying them once the earliest
+        // window closes. The schedule is refreshed on every call, including phase changes.
+        long? deadline = null;
+        // The override deadline is the one captured when this state snapshot was
+        // evaluated. Reusing it keeps the bound alive after the override has lapsed
+        // but before the next tick re-evaluates: a Ready report or a preview toggle
+        // alone must not unbound a still-overridden snapshot. It applies even when the
+        // state reports Idle, whose non-zero brightness keeps animating the scene.
+        if (_stateOverrideEnds is { } ends)
+            deadline = DeadlineStamp(ends - DateTime.Now);
+        if (Settings.Power && Settings.SleepAt is { } sleep)
         {
-            var interval = Effects.Interval(State.Scene, State.Level);
-            if (_animation.Interval != interval) _animation.Interval = interval;
+            var stamp = DeadlineStamp(sleep - DateTimeOffset.Now);
+            deadline = deadline is { } first ? Math.Min(first, stamp) : stamp;
         }
-        _animation.IsEnabled = active;
+        if (HeaderTest != HeaderPhase.None)
+        {
+            var left = TimeSpan.FromSeconds(HeaderTest == HeaderPhase.Colors ? 30 : 40) -
+                Stopwatch.GetElapsedTime(_headerStart);
+            var stamp = DeadlineStamp(left);
+            deadline = deadline is { } first ? Math.Min(first, stamp) : stamp;
+        }
+        // One animation timer at a time. The visible preview needs the dispatcher.
+        _clock?.Schedule(Settings, State, _phaseStart, HeaderTest, show ? TimeSpan.Zero : interval, deadline);
+        if (active && show && _animation.Interval != interval) _animation.Interval = interval;
+        _animation.IsEnabled = active && show;
+        return active;
     }
 
     private void OnReport(DeviceReport report)
@@ -230,40 +261,35 @@ internal sealed partial class Session : IAsyncDisposable
         Update(false, refresh);
     }
 
+    // An override holds while a rule is actually held back, matching Evaluate's own
+    // decision at the same instant.
+    private DateTime? HeldOverride(DateTime localNow) =>
+        Settings.OverrideUntil is { } ends && ends > localNow &&
+        Automation.ActiveRule(Settings, localNow) != null ? ends : null;
+
     private void Update(bool changed, bool refresh = false)
     {
         var idle = _started && Settings.IdleEnabled ? _idle() : TimeSpan.Zero;
         // UI Automation and some accessibility devices do not advance LASTINPUTINFO.
         if (_lastIntent.IsRunning && _lastIntent.Elapsed < idle) idle = _lastIntent.Elapsed;
-        var state = Automation.Evaluate(Settings, DateTime.Now, idle, _locked);
-        if (state.Scene.Effect != State.Scene.Effect) _phase.Restart();
+        var localNow = DateTime.Now;
+        var state = Automation.Evaluate(Settings, localNow, idle, _locked);
+        // Snapshot the override deadline together with the state it belongs to.
+        _stateOverrideEnds = HeldOverride(localNow);
+        if (state.Scene.Effect != State.Scene.Effect) _phaseStart = Stopwatch.GetTimestamp();
         var notify = changed || State != state;
         State = state;
         var phaseChange = UpdateHeaderTest(refresh || notify);
         SendScreen();
-        UpdateTimers();
-        if (refresh || notify || phaseChange || !_animation.IsEnabled) Publish(refresh, notify);
+        var animating = UpdateTimers();
+        if (refresh || notify || phaseChange || !animating) Publish(refresh, notify);
         if (notify) Changed?.Invoke();
     }
 
     private void Publish(bool refresh = false, bool forcePreview = false)
     {
-        var color = State.ColorAt(_phase.Elapsed.TotalSeconds);
-        if (_started && _output != null)
-        {
-            // Quantization often repeats a color near the end of a breath. Avoid waking both
-            // output queues, but keep the heartbeat for conflict detection and reconnection.
-            var now = Environment.TickCount64;
-            if (refresh || !ReferenceEquals(Settings, _lastSettings) || color != _lastColor ||
-                HeaderTest != _lastPhase || now - _lastSend >= 950)
-            {
-                _output.Send(Settings, color, refresh, HeaderTest);
-                _lastSettings = Settings;
-                _lastColor = color;
-                _lastPhase = HeaderTest;
-                _lastSend = now;
-            }
-        }
+        var color = State.ColorAt(Stopwatch.GetElapsedTime(_phaseStart).TotalSeconds);
+        if (_started) _clock?.Publish(Settings, color, refresh, HeaderTest);
         if (!forcePreview && (!_renderPreview || _painting.ElapsedMilliseconds < 75)) return;
         if (Settings.ReduceMotion) color = State.ColorAt(0);
         if (PreviewColor != color || forcePreview)
@@ -333,6 +359,7 @@ internal sealed partial class Session : IAsyncDisposable
         _disposed = true;
         _heartbeat.Stop();
         _animation.Stop();
+        _clock?.Dispose();
         Flush();
         if (_started)
         {
@@ -351,7 +378,7 @@ internal sealed partial class Session : IAsyncDisposable
         // Make black the last desired frame even then. Preview and conflict checks still apply.
         if (_started && Settings.OffOnExit) _output.Send(Settings, Rgb.Black);
         else if (_started && HeaderTest != HeaderPhase.None)
-            _output.Send(Settings, State.ColorAt(_phase.Elapsed.TotalSeconds));
+            _output.Send(Settings, State.ColorAt(Stopwatch.GetElapsedTime(_phaseStart).TotalSeconds));
         try { await _output.DisposeAsync().ConfigureAwait(false); }
         finally
         {

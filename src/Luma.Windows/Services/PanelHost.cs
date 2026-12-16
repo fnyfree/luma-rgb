@@ -17,6 +17,16 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     private bool _stopping, _show, _hidden;
     private string? _message;
     private int _revision;
+    // Observed during Serve, so an exception after the panel was ready cannot lose it.
+    private bool _panelReady, _panelRetired;
+    // Server state versions let the owner learn which state the view has really seen.
+    // Every settings-bearing Welcome/State bumps _version and stores its snapshot; an
+    // edit echoes the last accepted version, so the merge base is exact instead of guessed.
+    internal const int KeptSnapshots = 8;
+    private readonly Dictionary<int, Preferences> _snapshots = [];
+    private int _version;
+    private int _lastEditVersion;
+    private Preferences? _lastEdited;
 
     internal void Show(string? notice)
     {
@@ -37,7 +47,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     {
         // Yield once before any possible launch failure so Show always records this task.
         await Task.Yield();
-        bool ready = false, retired = false;
+        _panelReady = false;
         try
         {
             if (_stopping) return;
@@ -53,38 +63,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             _child = Process.Start(command) ?? throw new IOException("无法启动面板。");
             using var setup = _starting = new CancellationTokenSource(14000);
             using var wire = await PanelWire.Accept(pipe, _child.Id, setup.Token);
-            _wire = wire;
-            _revision = 0;
-            _hidden = false;
-            _sent = model.Settings;
-            wire.Send(WithState(new(PanelOp.Welcome, Text: _message)
-            {
-                Devices = model.Report, Engine = EngineSnapshot(), Screen = model.Screen, Paused = model.ClipPaused,
-                Position = _last, Settings = model.Settings, HeaderTest = model.HeaderTest,
-                ChangingHeaders = model.ChangingHeaders
-            }));
-            _message = null;
-            Listen();
-            while (!_stopping)
-            {
-                var packet = await wire.Receive(ready ? default : setup.Token);
-                if (_stopping) break;
-                if (packet.Op == PanelOp.Ready)
-                {
-                    ready = true;
-                    setup.CancelAfter(Timeout.Infinite);
-                    _starting = null;
-                    _show = false;
-                    continue;
-                }
-                if (packet.Op == PanelOp.Close)
-                {
-                    retired = true;
-                    _wire = null;
-                    break;
-                }
-                Handle(packet);
-            }
+            await Serve(wire, setup);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -120,14 +99,125 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             _lifetime = null;
             if (!_stopping)
             {
-                if (!ready || !retired && !_hidden) fallback();
+                if (!_panelReady || !_panelRetired && !_hidden) fallback();
                 else if (_show) Show(_message);
             }
         }
     }
 
+    // The connected phase of a panel lifetime. Split from Run so desktop checks can drive
+    // the real serving loop over an accepted pipe without spawning a window process.
+    // The outcome is recorded in fields as it happens: an exception after the panel was
+    // ready (or hid itself) must not lose that and force the single-process fallback.
+    internal async Task<(bool Ready, bool Retired)> Serve(PanelWire wire, CancellationTokenSource setup)
+    {
+        bool ready = false, retired = false;
+        _wire = wire;
+        _panelReady = _panelRetired = false;
+        // A fresh connection starts a new edit chain; a version echoed from the previous
+        // panel must never ride on that panel's last accepted edit.
+        _lastEditVersion = 0;
+        _lastEdited = null;
+        _revision = 0;
+        _hidden = false;
+        _sent = model.Settings;
+        _version++;
+        _snapshots[_version] = model.Settings;
+        TrimSnapshots();
+        wire.Send(WithState(new(PanelOp.Welcome, Text: _message)
+        {
+            Devices = model.Report, Engine = EngineSnapshot(), Screen = model.Screen, Paused = model.ClipPaused,
+            Position = _last, Settings = model.Settings, HeaderTest = model.HeaderTest,
+            ChangingHeaders = model.ChangingHeaders, Version = _version
+        }));
+        _message = null;
+        Listen();
+        while (!_stopping)
+        {
+            var packet = await wire.Receive(ready ? default : setup.Token);
+            if (_stopping) break;
+            if (packet.Op == PanelOp.Ready)
+            {
+                ready = _panelReady = true;
+                setup.CancelAfter(Timeout.Infinite);
+                _starting = null;
+                _show = false;
+                continue;
+            }
+            if (packet.Op == PanelOp.Close)
+            {
+                retired = _panelRetired = true;
+                _wire = null;
+                break;
+            }
+            Handle(packet);
+        }
+        return (ready, retired);
+    }
+
+    private void TrimSnapshots()
+    {
+        while (_snapshots.Count > KeptSnapshots)
+            _snapshots.Remove(_snapshots.Keys.Min());
+    }
+
     private EngineView? EngineSnapshot() => model.Engine is { } engine
         ? new(engine.Busy, engine.Installing, engine.Running, engine.Status) : null;
+
+    /// <summary>
+    /// A panel edit writes back the whole view it holds, which may be older than the tray's
+    /// latest actions. Only fields that differ from the panel's last known view were really
+    /// changed by the user; every other field keeps the tray's authoritative value. The
+    /// current scene merges per field so a tray brightness change survives a colour edit.
+    /// </summary>
+    internal static Preferences Merge(Preferences current, Preferences known, Preferences edited)
+    {
+        if (edited == known) return current;
+        bool Changed<T>(T a, T b) => !EqualityComparer<T>.Default.Equals(a, b);
+        bool ChangedList<T>(T[] a, T[] b) => !ReferenceEquals(a, b) && !a.SequenceEqual(b);
+        return current with
+        {
+            Power = Changed(edited.Power, known.Power) ? edited.Power : current.Power,
+            Current = Changed(edited.Current, known.Current)
+                ? MergeScene(current.Current, known.Current, edited.Current) : current.Current,
+            Presets = ChangedList(edited.Presets, known.Presets) ? edited.Presets : current.Presets,
+            Rules = ChangedList(edited.Rules, known.Rules) ? edited.Rules : current.Rules,
+            ScheduleEnabled = Changed(edited.ScheduleEnabled, known.ScheduleEnabled) ? edited.ScheduleEnabled : current.ScheduleEnabled,
+            OverrideUntil = Changed(edited.OverrideUntil, known.OverrideUntil) ? edited.OverrideUntil : current.OverrideUntil,
+            SleepAt = Changed(edited.SleepAt, known.SleepAt) ? edited.SleepAt : current.SleepAt,
+            IdleEnabled = Changed(edited.IdleEnabled, known.IdleEnabled) ? edited.IdleEnabled : current.IdleEnabled,
+            IdleMinutes = Changed(edited.IdleMinutes, known.IdleMinutes) ? edited.IdleMinutes : current.IdleMinutes,
+            IdleBrightness = Changed(edited.IdleBrightness, known.IdleBrightness) ? edited.IdleBrightness : current.IdleBrightness,
+            LockOff = Changed(edited.LockOff, known.LockOff) ? edited.LockOff : current.LockOff,
+            Theme = Changed(edited.Theme, known.Theme) ? edited.Theme : current.Theme,
+            CloseToTray = Changed(edited.CloseToTray, known.CloseToTray) ? edited.CloseToTray : current.CloseToTray,
+            OffOnExit = Changed(edited.OffOnExit, known.OffOnExit) ? edited.OffOnExit : current.OffOnExit,
+            ReduceMotion = Changed(edited.ReduceMotion, known.ReduceMotion) ? edited.ReduceMotion : current.ReduceMotion,
+            Output = Changed(edited.Output, known.Output) ? edited.Output : current.Output,
+            SdkPort = Changed(edited.SdkPort, known.SdkPort) ? edited.SdkPort : current.SdkPort,
+            OpenRgbMemoryOnly = Changed(edited.OpenRgbMemoryOnly, known.OpenRgbMemoryOnly) ? edited.OpenRgbMemoryOnly : current.OpenRgbMemoryOnly,
+            StartHardwareEngine = Changed(edited.StartHardwareEngine, known.StartHardwareEngine) ? edited.StartHardwareEngine : current.StartHardwareEngine,
+            Screen = Changed(edited.Screen, known.Screen) ? edited.Screen : current.Screen,
+            HeaderLeds = Changed(edited.HeaderLeds, known.HeaderLeds) ? edited.HeaderLeds : current.HeaderLeds,
+            Order = Changed(edited.Order, known.Order) ? edited.Order : current.Order,
+            Excluded = ChangedList(edited.Excluded, known.Excluded) ? edited.Excluded : current.Excluded
+        };
+    }
+
+    private static Scene MergeScene(Scene current, Scene known, Scene edited)
+    {
+        if (edited == known) return current;
+        bool Changed<T>(T a, T b) => !EqualityComparer<T>.Default.Equals(a, b);
+        return current with
+        {
+            Name = Changed(edited.Name, known.Name) ? edited.Name : current.Name,
+            Color = Changed(edited.Color, known.Color) ? edited.Color : current.Color,
+            Secondary = Changed(edited.Secondary, known.Secondary) ? edited.Secondary : current.Secondary,
+            Effect = Changed(edited.Effect, known.Effect) ? edited.Effect : current.Effect,
+            Brightness = Changed(edited.Brightness, known.Brightness) ? edited.Brightness : current.Brightness,
+            Speed = Changed(edited.Speed, known.Speed) ? edited.Speed : current.Speed
+        };
+    }
 
     private PanelPacket WithState(PanelPacket packet) => packet with
     {
@@ -138,7 +228,15 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     private void StateChanged()
     {
         var next = model.Settings;
-        _wire?.Send(WithState(new(PanelOp.State, _revision) { Settings = _sent == next ? null : next }));
+        var settings = _sent == next ? null : next;
+        var version = _version;
+        if (settings != null)
+        {
+            version = ++_version;
+            _snapshots[version] = next;
+            TrimSnapshots();
+        }
+        _wire?.Send(WithState(new(PanelOp.State, _revision) { Settings = settings, Version = version }));
         _sent = next;
     }
 
@@ -207,11 +305,37 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
         switch (packet.Op)
         {
             case PanelOp.Edit when packet.Settings != null && packet.Number > _revision:
-                var settings = packet.Settings.Validate();
-                model.UserActivity();
+                var edited = packet.Settings.Validate();
+                // The merge base is the state the panel confirms having seen. Two edits on
+                // the same confirmation ride on the panel's own previous edit instead.
+                var known = packet.Version != 0 && packet.Version == _lastEditVersion && _lastEdited is { } prior
+                    ? prior
+                    : _snapshots.TryGetValue(packet.Version, out var snap) ? snap : null;
                 _revision = packet.Number;
-                _sent = settings;
+                if (known == null)
+                {
+                    // The confirmation is too old to still be remembered. Applying the whole
+                    // stale view would resurrect fields the tray has since moved, so the edit
+                    // is refused: the authoritative state is pushed back for a fresh base.
+                    _lastEditVersion = 0;
+                    _lastEdited = null;
+                    _sent = edited;
+                    StateChanged();
+                    break;
+                }
+                var settings = Merge(model.Settings, known, edited);
+                var before = model.Settings;
+                model.UserActivity();
+                _lastEditVersion = packet.Version;
+                _lastEdited = edited;
+                // The panel still holds its own stale view; sending it as _sent forces the
+                // merged result back so the view resyncs to the tray's newer actions.
+                _sent = edited;
                 model.Set(settings);
+                if (settings == before)
+                    // Session.Set skipped the change notification for a no-op merge; the
+                    // view would keep its stale fields until the next unrelated change.
+                    StateChanged();
                 break;
             case PanelOp.Hide:
                 _last = packet.Position;

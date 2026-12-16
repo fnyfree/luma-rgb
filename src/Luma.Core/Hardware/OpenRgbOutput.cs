@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 
 namespace Luma.Core.Hardware;
@@ -22,7 +23,11 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     private byte[]? _notification;
     private readonly record struct Reply(int Id, int Code, int Status);
     private Channel<Reply>? _replies;
+    private readonly Reply[] _group = new Reply[8];
+    private int _directBytes;
+    private bool _serial;
     private int _expecting;
+    private int _writing;
     private volatile bool _disconnected;
     private NetworkStream _stream = null!;
     private long _nextModeWrite;
@@ -184,6 +189,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     {
         Devices = _endpoints.Where(e => !e.Failed).Select(e => e.Info).ToArray();
         Skipped = _skipped.ToArray();
+        _directBytes = DirectSize();
     }
 
     public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation) =>
@@ -199,62 +205,92 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         return ApplyFrameAsync(color, [], HeaderPhase.None, deviceId, cancellation);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ApplyFrameAsync(Rgb color, string[] excluded, HeaderPhase phase, string? deviceId,
         CancellationToken cancellation)
     {
         if (!IsAvailable) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
-        bool changed = false, wroteMode = false;
-        foreach (var endpoint in _endpoints)
+        // One writer per whole frame, taken before any shared buffer is assembled: a
+        // concurrent public call — global or targeted — fails here instead of
+        // interleaving its fragments between another sender's per-command ACK slots
+        // or disposing the connection out from under the legitimate sender.
+        if (Interlocked.CompareExchange(ref _writing, 1, 0) != 0)
+            throw new InvalidOperationException("OpenRGB 输出必须依次发送。");
+        try
         {
-            if (endpoint.Failed || deviceId != null && endpoint.Info.Id != deviceId) continue;
-            var disabled = excluded.Contains(endpoint.Info.Id);
-            var current = disabled ? Rgb.Black : color;
-            var test = disabled || endpoint.Info.Headers.Length == 0 ? HeaderPhase.None : phase;
-            var mask = endpoint.Disabled(excluded);
-            if (endpoint.Last == current && endpoint.Mask == mask && endpoint.Phase == test)
+            if (_directBytes > 0 && excluded.Length == 0 && phase == HeaderPhase.None && deviceId == null)
             {
-                endpoint.LastExclusions = excluded;
-                continue;
-            }
-            if (endpoint.Info.UniformColor)
-            {
-                // Hardware effects use a slower control path. Backpressure coalesces intermediate
-                // animation frames while preserving the final intent. Blackout never waits here.
-                long wait = _nextModeWrite - Environment.TickCount64;
-                if (!wroteMode && current != Rgb.Black && wait > 0)
-                    await Task.Delay((int)Math.Min(100, wait), cancellation).ConfigureAwait(false);
-                wroteMode = true;
-            }
-            try
-            {
-                foreach (var write in endpoint.Writes)
+                BeginRequest(_endpoints.Count);
+                if (PrepareDirect(color))
                 {
-                    if (write.Once && endpoint.Last.HasValue) continue;
-                    write.Paint(current, endpoint.Info.Sections, mask);
-                    if (test != HeaderPhase.None && write.Code == 1050)
-                        PaintHeaders(write, endpoint.Info.Headers, test, excluded);
-                    if (_disconnected) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
-                    if (_replies != null && Interlocked.Exchange(ref _expecting, 1) != 0)
-                        throw new InvalidOperationException("OpenRGB 输出必须依次发送。");
-                    await SendAsync(endpoint.Index, write.Code, write.Body, cancellation).ConfigureAwait(false);
-                    await AckAsync(endpoint.Index, write.Code, cancellation).ConfigureAwait(false);
+                    await SendDirectAsync(color, excluded, cancellation).ConfigureAwait(false);
+                    return;
                 }
-                endpoint.Last = current;
-                endpoint.Phase = test;
-                endpoint.LastExclusions = excluded;
-                endpoint.Mask = mask;
+                Interlocked.Exchange(ref _expecting, 0);
             }
-            catch (RejectedCommand e)
+            bool changed = false, wroteMode = false;
+            foreach (var endpoint in _endpoints)
             {
-                endpoint.Failed = true;
-                changed = true;
-                _skipped.Add(new(endpoint.Info, e.Message));
-                if (deviceId != null) { Snapshot(); throw; }
+                if (endpoint.Failed || deviceId != null && endpoint.Info.Id != deviceId) continue;
+                var disabled = excluded.Contains(endpoint.Info.Id);
+                var current = disabled ? Rgb.Black : color;
+                var test = disabled || endpoint.Info.Headers.Length == 0 ? HeaderPhase.None : phase;
+                var mask = endpoint.Disabled(excluded);
+                if (endpoint.Last == current && endpoint.Mask == mask && endpoint.Phase == test)
+                {
+                    endpoint.LastExclusions = excluded;
+                    continue;
+                }
+                if (endpoint.Info.UniformColor)
+                {
+                    // Hardware effects use a slower control path. Backpressure coalesces intermediate
+                    // animation frames while preserving the final intent. Blackout never waits here.
+                    long wait = _nextModeWrite - Environment.TickCount64;
+                    if (!wroteMode && current != Rgb.Black && wait > 0)
+                        await Task.Delay((int)Math.Min(100, wait), cancellation).ConfigureAwait(false);
+                    wroteMode = true;
+                }
+                try
+                {
+                    foreach (var write in endpoint.Writes)
+                    {
+                        if (write.Once && endpoint.Last.HasValue) continue;
+                        write.Paint(current, endpoint.Info.Sections, mask);
+                        if (test != HeaderPhase.None && write.Code == 1050)
+                            PaintHeaders(write, endpoint.Info.Headers, test, excluded);
+                        if (_disconnected) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
+                        if (_replies != null) BeginRequest(1);
+                        await SendAsync(endpoint.Index, write.Code, write.Body, cancellation).ConfigureAwait(false);
+                        await AckAsync(endpoint.Index, write.Code, cancellation).ConfigureAwait(false);
+                    }
+                    endpoint.Last = current;
+                    endpoint.Phase = test;
+                    endpoint.LastExclusions = excluded;
+                    endpoint.Mask = mask;
+                }
+                catch (RejectedCommand e)
+                {
+                    endpoint.Failed = true;
+                    changed = true;
+                    _skipped.Add(new(endpoint.Info, e.Message));
+                    if (deviceId != null) { Snapshot(); throw; }
+                }
+                catch
+                {
+                    // An interrupted serial command can leave a partial ACK in the
+                    // stream. Never let it satisfy a later command on this connection.
+                    Dispose();
+                    throw;
+                }
             }
+            if (wroteMode) _nextModeWrite = Environment.TickCount64 + 100;
+            if (changed) Snapshot();
+            if (Devices.Count == 0) throw new IOException("没有设备接受本次调色，请检查设备报告。");
         }
-        if (wroteMode) _nextModeWrite = Environment.TickCount64 + 100;
-        if (changed) Snapshot();
-        if (Devices.Count == 0) throw new IOException("没有设备接受本次调色，请检查设备报告。");
+        finally
+        {
+            Volatile.Write(ref _writing, 0);
+        }
     }
 
     private static void PaintHeaders(SdkWrite frame, SdkHeader[] headers, HeaderPhase phase, string[] excluded)
@@ -264,16 +300,110 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             if (header.Count == 0 || excluded.Contains(header.Section)) continue;
             var rgb = AuraProtocol.HeaderColor((byte)(header.Number - 1), phase, default);
             var pixels = frame.Body.AsSpan(frame.ColorStart + header.First * 4, header.Count * 4);
-            for (int i = 0; i < pixels.Length; i += 4)
-            {
-                pixels[i] = rgb.R;
-                pixels[i + 1] = rgb.G;
-                pixels[i + 2] = rgb.B;
-            }
+            SdkWrite.Fill(pixels, rgb);
         }
     }
 
-    private sealed class RejectedCommand(int status) : IOException($"OpenRGB 拒绝了调色请求（代码 {status}）。");
+    // SDK 6 dispatches writes by controller. Combine only established, independent
+    // direct updates. Mode selection, resizing, diagnostic phases and targeted writes
+    // retain the serial request/acknowledgement path.
+    private int DirectSize()
+    {
+        if (_serial || Version != 6 || _endpoints.Count < 2 || _endpoints.Count > _group.Length) return 0;
+        int size = 0;
+        foreach (var e in _endpoints)
+        {
+            if (e.Failed || e.Writes is not [{ Once: true }, { Code: 1050, ColorStart: 6 }]) return 0;
+            size += 16 + e.Writes[1].Body.Length;
+            if (size > _outgoing.Length) return 0;
+        }
+        return size;
+    }
+
+    internal void UseSerialWrites()
+    {
+        _serial = true;
+        _directBytes = 0;
+    }
+
+    internal sealed class BatchTimeout(OperationCanceledException error)
+        : OperationCanceledException(error.Message, error, error.CancellationToken);
+
+    private bool PrepareDirect(Rgb color)
+    {
+        foreach (var e in _endpoints)
+            if (!e.Last.HasValue || e.Last == color || e.Phase != HeaderPhase.None ||
+                e.LastExclusions is not { Length: 0 }) return false;
+        int offset = 0;
+        foreach (var e in _endpoints)
+        {
+            var pixels = e.Writes[1];
+            var packet = _outgoing.AsSpan(offset, 16 + pixels.Body.Length);
+            WriteHeader(packet, e.Index, pixels.Code, pixels.Body.Length);
+            pixels.Body.AsSpan(0, 6).CopyTo(packet[16..]);
+            SdkWrite.Fill(packet[22..], color);
+            offset += packet.Length;
+        }
+        return true;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendDirectAsync(Rgb color, string[] excluded, CancellationToken cancellation)
+    {
+        try
+        {
+            await _stream.WriteAsync(_outgoing.AsMemory(0, _directBytes), cancellation).ConfigureAwait(false);
+            _group[0] = await NextReplyAsync(cancellation).ConfigureAwait(false);
+            // Different controllers may answer in any order. Require exactly one
+            // acknowledgement per wire ID before publishing the new state.
+            int seen = 0;
+            bool changed = false;
+            for (int i = 0; i < _endpoints.Count; i++)
+            {
+                var reply = _group[i];
+                int slot = 0;
+                while (slot < _endpoints.Count && _endpoints[slot].Index != reply.Id) slot++;
+                if (slot == _endpoints.Count || reply.Code != 1050 || (seen & (1 << slot)) != 0)
+                    throw new InvalidDataException("OpenRGB 应答与命令不符。");
+                if (reply.Status == 4) throw new IOException("设备编号已更改，正在重新连接。");
+                seen |= 1 << slot;
+                var e = _endpoints[slot];
+                if (reply.Status != 0)
+                {
+                    e.Failed = changed = true;
+                    _skipped.Add(new(e.Info, RejectionMessage(reply.Status)));
+                }
+                else
+                {
+                    e.Last = color;
+                    e.LastExclusions = excluded;
+                }
+            }
+            if (changed) Snapshot();
+            if (Devices.Count == 0) throw new IOException("没有设备接受本次调色，请检查设备报告。");
+        }
+        catch (OperationCanceledException e) when (cancellation.IsCancellationRequested)
+        {
+            Dispose();
+            throw new BatchTimeout(e);
+        }
+        catch
+        {
+            // Do not let a late reply satisfy a later frame after timeout or desync.
+            Dispose();
+            throw;
+        }
+    }
+
+    private void BeginRequest(int count)
+    {
+        if (_disconnected) throw new IOException("OpenRGB 已断开连接。");
+        if (Interlocked.CompareExchange(ref _expecting, count, 0) != 0)
+            throw new InvalidOperationException("OpenRGB 输出必须依次发送。");
+    }
+
+    private static string RejectionMessage(int status) => $"OpenRGB 拒绝了调色请求（代码 {status}）。";
+    private sealed class RejectedCommand(int status) : IOException(RejectionMessage(status));
 
     private async ValueTask AckAsync(int index, int code, CancellationToken ct)
     {
@@ -285,18 +415,21 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 throw new InvalidDataException("OpenRGB 应答长度无效。");
             reply = await ReadReplyAsync(index, ct).ConfigureAwait(false);
         }
-        else
-        {
-            try { reply = await _replies.Reader.ReadAsync(ct).ConfigureAwait(false); }
-            catch (ChannelClosedException e)
-            {
-                throw new IOException(e.InnerException?.Message ?? "OpenRGB 已断开连接。", e.InnerException);
-            }
-        }
+        else reply = await NextReplyAsync(ct).ConfigureAwait(false);
         if (reply.Id != index || reply.Code != code)
             throw new InvalidDataException("OpenRGB 应答与命令不符。");
         if (reply.Status == 4) throw new IOException("设备编号已更改，正在重新连接。");
         if (reply.Status != 0) throw new RejectedCommand(reply.Status);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<Reply> NextReplyAsync(CancellationToken ct)
+    {
+        try { return await _replies!.Reader.ReadAsync(ct).ConfigureAwait(false); }
+        catch (ChannelClosedException e)
+        {
+            throw new IOException(e.InnerException?.Message ?? "OpenRGB 已断开连接。", e.InnerException);
+        }
     }
 
     private async ValueTask<Reply> ReadReplyAsync(int id, CancellationToken ct)
@@ -319,10 +452,15 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             while (true)
             {
                 var (id, code, size) = await NextHeaderAsync(default).ConfigureAwait(false);
-                if (code != 10 || size != 8 || Interlocked.Exchange(ref _expecting, 0) == 0)
+                if (code != 10 || size != 8)
                     throw new InvalidDataException("OpenRGB 设备列表或应答已改变，正在重新连接。");
+                int remaining = Interlocked.Decrement(ref _expecting);
+                if ((uint)remaining >= _group.Length) throw new InvalidDataException("OpenRGB 返回意外应答。");
                 var reply = await ReadReplyAsync(id, default).ConfigureAwait(false);
-                if (!writer.TryWrite(reply)) throw new InvalidDataException("OpenRGB 返回重复应答。");
+                // The final channel write makes earlier replies visible to the single
+                // sender. One wakeup per frame even if the peer sends a packet per LED strip.
+                if (remaining != 0) _group[remaining] = reply;
+                else if (!writer.TryWrite(reply)) throw new InvalidDataException("OpenRGB 返回重复应答。");
             }
         }
         catch (Exception e)
@@ -333,12 +471,17 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         }
     }
 
+    private static void WriteHeader(Span<byte> header, int index, int code, int size)
+    {
+        "ORGB"u8.CopyTo(header);
+        BinaryPrimitives.WriteInt32LittleEndian(header[4..], index);
+        BinaryPrimitives.WriteInt32LittleEndian(header[8..], code);
+        BinaryPrimitives.WriteInt32LittleEndian(header[12..], size);
+    }
+
     private ValueTask SendAsync(int index, int code, byte[] body, CancellationToken ct)
     {
-        "ORGB"u8.CopyTo(_outgoing);
-        BinaryPrimitives.WriteInt32LittleEndian(_outgoing.AsSpan(4), index);
-        BinaryPrimitives.WriteInt32LittleEndian(_outgoing.AsSpan(8), code);
-        BinaryPrimitives.WriteInt32LittleEndian(_outgoing.AsSpan(12), body.Length);
+        WriteHeader(_outgoing, index, code, body.Length);
         if (body.Length > _outgoing.Length - 16) return SendLargeAsync(body, ct);
         body.AsSpan().CopyTo(_outgoing.AsSpan(16));
         return _stream.WriteAsync(_outgoing.AsMemory(0, 16 + body.Length), ct);
@@ -352,6 +495,9 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
 
     // Discovery hands this same byte stream to ReadUpdatesAsync, including any partial
     // notification following the last descriptor ACK. Never wait for a full buffer.
+    // The single reader always awaits each operation exactly once. Recycle its state
+    // machines instead of allocating them again for every asynchronous socket read.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ReadExactAsync(Memory<byte> target, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -368,8 +514,13 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             await _stream.ReadExactlyAsync(target, ct).ConfigureAwait(false);
             return;
         }
-        int count = await _stream.ReadAtLeastAsync(buffer, target.Length, throwOnEndOfStream: true,
-            cancellationToken: ct).ConfigureAwait(false);
+        int count = 0;
+        do
+        {
+            int bytes = await _stream.ReadAsync(buffer.AsMemory(count), ct).ConfigureAwait(false);
+            if (bytes == 0) throw new EndOfStreamException();
+            count += bytes;
+        } while (count < target.Length);
         buffer.AsMemory(0, target.Length).CopyTo(target);
         _pending = buffer.AsMemory(target.Length, count - target.Length);
     }
@@ -382,6 +533,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         return size;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<(int Id, int Code, int Size)> NextHeaderAsync(CancellationToken ct)
     {
         while (true)
@@ -413,6 +565,11 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 (reason == 1 && size < 16))
                 throw new InvalidDataException($"OpenRGB 灯区已改变（{reason}），正在重新连接。");
             int left = size - 10;
+            // The layout above is validated, but we do not use the echoed RGBX pixels.
+            // Advance over any already buffered payload without copying it a second time.
+            int buffered = Math.Min(left, _pending.Length);
+            _pending = _pending[buffered..];
+            left -= buffered;
             while (left > 0)
             {
                 int chunk = Math.Min(left, _notification.Length);
