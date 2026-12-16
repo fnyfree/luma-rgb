@@ -291,9 +291,14 @@ internal static class Checks
         Require(!Has(HardwareSummary.AuraDark) && !Has(HardwareSummary.AuraRecovery),
             "returning to a static vendor preset removes the hint");
         var previous = view.Report;
+        page.ApplyInventory(new("MPG B850 EDGE TI WIFI (MS-7E62)", [], [], false));
+        Arrange(window, 875, 588);
+        Require(Find<CheckBox>(page, "由微星控制主板灯光").IsChecked == true && view.Settings == initial,
+            "a new companion offers a conservative MSI scan default before its USB interfaces are visible");
         Program.ShowEmptyMsi(window, view);
         Arrange(window, 875, 588);
-        Require(Has("JARGB 1 未启用") && Has("JAF 未启用") && Find<Button>(page, "设置灯口").IsEnabled &&
+        Require(Find<CheckBox>(page, "由微星控制主板灯光").IsChecked == false &&
+                Has("JARGB 1 未启用") && Has("JAF 未启用") && Find<Button>(page, "设置灯口").IsEnabled &&
                 !Find<Button>(page, "测试风扇灯").IsEnabled && !Has("已连接 1 个灯区"),
             "an unconfigured MSI board offers explicit setup without enabling test frames");
         view.Receive(new(PanelOp.Devices) { Devices = previous });
@@ -404,6 +409,7 @@ internal static class Checks
         CheckSelection();
         CheckNvidiaZones();
         ComponentChecks.Offline(Require);
+        DiagnosticChecks.Run(Require);
         Task.Run(PanelChecks.LocalPipe).GetAwaiter().GetResult();
         Require(true, "local panel state, edits, stale replies, exact frame bytes and optional engine status");
         Task.Run(PanelChecks.HostedSync).GetAwaiter().GetResult();

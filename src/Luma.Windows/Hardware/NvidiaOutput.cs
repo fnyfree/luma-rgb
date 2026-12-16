@@ -56,7 +56,8 @@ internal sealed class NvidiaOutput : ILightOutput
                 }
                 if (zones.Count > 0) output._cards.Add(new(gpu, bytes, zones));
             }
-            if (output._cards.Count == 0) throw new IOException("NVIDIA 驱动没有提供可控灯区，可检查本机 OpenRGB。");
+            if (output._cards.Count == 0) throw new OutputIOException(OutputProblem.NoDevices,
+                "NVIDIA 驱动没有提供可控灯区，可检查本机 OpenRGB。");
             return output;
         }
         catch { api.Dispose(); throw; }

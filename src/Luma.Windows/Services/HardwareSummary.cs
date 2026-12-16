@@ -72,6 +72,19 @@ internal static class HardwareSummary
         "MSI" => "微星", "Gigabyte" => "技嘉", "ASUS" => "华硕", _ => "主板"
     };
 
+    internal static string SteelStatus(SteelSeriesPort port, DeviceReport? report)
+    {
+        if (report?.Devices.Any(d => d.SteelSeriesProduct == port.Product) == true) return "已接入灯区";
+        if (report?.Skipped.Any(s => s.Device.SteelSeriesProduct == port.Product) == true) return "已跳过，见上方原因";
+        if (port.Receiver != null && !port.Interface3) return "未发现接收器的灯控接口，请唤醒外设并重新连接接收器。";
+        if (port.LampArray == true) return "可用 Windows 动态照明。请先退出其他灯控，再切换输出方式。";
+        bool sdk = report?.Sources.Any(s => s.Kind == OutputKind.OpenRgb && s.SdkVersion > 0) == true;
+        if (port.Receiver == null) return sdk ? "OpenRGB 未返回匹配灯区，请核对设备型号。" :
+            "尚未取得灯控。请在「硬件扩展」检查接口。";
+        return sdk ? "OpenRGB 未返回匹配灯区。请唤醒外设，检查 GG 灯光同步后重新扫描。" :
+            "已匹配 OpenRGB 1.1 接收器。请唤醒外设，在「硬件扩展」检查接口。";
+    }
+
     private static string PackageLabel(PackageState? package) => package switch
     {
         PackageState.Bundled => "  ·  随附离线包",
@@ -98,6 +111,9 @@ internal static class HardwareSummary
             text.AppendLine();
             if (machine.Board.Length > 0) text.AppendLine($"主板  {Clean(machine.Board)}");
             if (machine.Aura) text.AppendLine("发现 ASUS Aura USB 接口");
+            if (machine.CommonMystic) text.AppendLine("发现微星 Mystic Light USB 接口");
+            foreach (var port in machine.SteelSeries)
+                text.AppendLine($"{port.Label}  ·  {SteelStatus(port, report)}");
             foreach (var group in machine.Memory.GroupBy(m => (m.Manufacturer, m.Part, m.Standard, m.Capacity)))
             {
                 var m = group.Key;
@@ -151,6 +167,8 @@ internal static class HardwareSummary
                     text.AppendLine("华硕 Aura  ·  工作状态预设  ·  恒亮");
             }
             if (state is { IGame: true }) text.AppendLine("iGame Center  ·  正在运行");
+            if (state is { MysticLight: true }) text.AppendLine("MSI Mystic Light  ·  正在运行");
+            if (state is { SteelSeries: true }) text.AppendLine("SteelSeries GG / Engine  ·  正在运行");
             if (background.Trcc) text.AppendLine("TRCC  ·  正在运行");
         }
         return text.ToString().TrimEnd();

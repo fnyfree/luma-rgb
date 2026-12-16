@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading.Channels;
 
@@ -10,8 +11,6 @@ public enum DeviceClass
     Mousemat, Headset, HeadsetStand, Gamepad, Light, Speaker, Virtual, Storage, Case,
     Microphone, Accessory, Keypad, Laptop, Monitor
 }
-
-public sealed record SkippedLight(LightDevice Device, string Reason);
 
 public sealed record LightSection(string Id, string Name, int First, int Count);
 
@@ -27,6 +26,11 @@ public sealed record LightDevice(string Id, string Name, string Detail, int LedC
     public LightSection[] Sections { get; init; } = [];
     public SdkHeader[] Headers { get; init; } = [];
     public byte? MemoryAddress { get; init; }
+    public ushort? SteelSeriesProduct { get; init; }
+    // The tray reads this directly when exporting a mixed SDK connection.
+    // No per-frame status messages or counters are sent to the panel.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public OutputActivity? Delivery { get; internal init; }
     public static string Key(string prefix, string identity) =>
         prefix + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)).AsSpan(0, 12));
 }
@@ -56,16 +60,27 @@ public sealed record DeviceReport(ConnectionState State, string Message, IReadOn
     public static readonly DeviceReport Searching = new(ConnectionState.Searching, "正在查找设备…", []);
     public IReadOnlyList<SourceStatus> Sources { get; init; } = [];
     public IReadOnlyList<SkippedLight> Skipped { get; init; } = [];
+    public OutputFault? Fault { get; init; }
+    public int SdkVersion { get; init; }
+    internal OutputActivity? Activity { get; init; }
 }
 
-public sealed record SourceStatus(OutputKind Kind, ConnectionState State, string Message);
-
-public sealed class DeviceBusyException(string message) : Exception(message);
+// Sources retain the same order as the two flattened device lists in a report.
+public sealed record SourceStatus(OutputKind Kind, ConnectionState State, string Message,
+    int Devices = 0, int Skipped = 0, int SdkVersion = 0, OutputFault? Fault = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public OutputActivity? Activity { get; internal init; }
+}
 
 public interface IOutputFactory
 {
     Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken cancellation);
     string? Conflict(OutputKind kind);
+    void CheckConflict(OutputKind kind)
+    {
+        if (Conflict(kind) is { } message) throw new DeviceBusyException(message);
+    }
 }
 
 /// <summary>
@@ -75,7 +90,7 @@ public interface IOutputFactory
 public sealed class OutputWorker : IAsyncDisposable
 {
     private readonly record struct Request(Preferences Settings, Rgb Color, long Generation, long Intent,
-        HeaderPhase Phase);
+        HeaderPhase Phase, bool Animation);
     private readonly Channel<Request> _frames = Channel.CreateBounded<Request>(new BoundedChannelOptions(1)
     {
         SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
@@ -86,6 +101,9 @@ public sealed class OutputWorker : IAsyncDisposable
     private readonly CancellationTokenSource _stopping = new();
     private readonly TimeProvider _time;
     private readonly Func<long, bool>? _isCurrent;
+    private readonly OutputActivity _activity = new();
+    private long _pendingAt;
+    internal bool ModeDue => Volatile.Read(ref _pendingAt) is > 0 and var at && Environment.TickCount64 >= at;
     private long _generation;
     private int _discard;
 
@@ -100,10 +118,10 @@ public sealed class OutputWorker : IAsyncDisposable
     }
 
     public void Send(Preferences settings, Rgb color, bool refresh = false, long intent = 0,
-        HeaderPhase phase = HeaderPhase.None)
+        HeaderPhase phase = HeaderPhase.None, bool animation = false)
     {
         var stamp = refresh ? Interlocked.Increment(ref _generation) : Interlocked.Read(ref _generation);
-        _frames.Writer.TryWrite(new(settings, color, stamp, intent, phase));
+        _frames.Writer.TryWrite(new(settings, color, stamp, intent, phase, animation));
     }
 
     private async Task PumpAsync()
@@ -123,6 +141,7 @@ public sealed class OutputWorker : IAsyncDisposable
         Request? stashed = null;
         bool ConnectedTo(Request old, Request next) => old.Generation == next.Generation
             && old.Settings.Output == next.Settings.Output && old.Settings.SdkPort == next.Settings.SdkPort
+            && old.Settings.PreserveMsiBoard == next.Settings.PreserveMsiBoard
             && old.Settings.HeaderLeds == next.Settings.HeaderLeds && old.Settings.Order == next.Settings.Order;
         void Reset()
         {
@@ -131,6 +150,7 @@ public sealed class OutputWorker : IAsyncDisposable
             // error or make the next frame reuse a half-closed transport.
             var previous = output;
             output = null;
+            Volatile.Write(ref _pendingAt, 0);
             last = null;
             lastPhase = HeaderPhase.None;
             exclusions = null;
@@ -144,29 +164,49 @@ public sealed class OutputWorker : IAsyncDisposable
         // Delivery shared by queued frames and the shutdown revive: the conflict check,
         // the superseded-intent gate, deduplication and the ready report all apply
         // equally to both. Only the retry cooldown is bypassed, and only by the revive.
-        async Task Deliver(Request request)
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        async ValueTask Deliver(Request request)
         {
             var settings = request.Settings;
             var now = _time.GetUtcNow();
+            var stage = OutputStage.Conflict;
             try
             {
                 if (now >= checkAt || output == null || lastPhase != request.Phase)
                 {
-                    if (_factory.Conflict(settings.Output) is string reason)
-                        throw new DeviceBusyException(reason);
+                    _factory.CheckConflict(settings.Output);
                     checkAt = now.AddSeconds(4);
-                    if (output is { IsAvailable: false }) Reset();
+                    stage = OutputStage.Connect;
+                    if (output is { IsAvailable: false })
+                    {
+                        Reset();
+                        _report(new(ConnectionState.Searching, "接口已断开，正在重新连接。", [])
+                            { Fault = new(OutputStage.Connect, OutputProblem.Disconnected) });
+                    }
                 }
                 if (output == null)
                 {
+                    stage = OutputStage.Connect;
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     // Some ASUS HALs take more than 50 s to enumerate even in a normal desktop
                     // session. Only this worker waits. Switching devices and shutdown still cancel it.
                     timeout.CancelAfter(TimeSpan.FromSeconds(settings.Output == OutputKind.AuraSdk ? 85 : 6));
                     output = await _factory.ConnectAsync(settings, timeout.Token).ConfigureAwait(false);
                     if (output is OpenRgbOutput sdk && serialPort == settings.SdkPort) sdk.UseSerialWrites();
+                    stage = OutputStage.Enumerate;
+                    // A user-reserved board is a valid, idle connection. Keep the
+                    // SDK listening for topology changes instead of treating that
+                    // choice as a failure and repeatedly enumerating the board.
+                    if (output.Devices.Count == 0 && output.Skipped.Count != 0 &&
+                        output.Skipped.All(s => s.Cause == SkipCause.ReservedMsi))
+                    {
+                        _report(new(ConnectionState.Paused, "主板灯光由微星控制。", [])
+                            { Skipped = output.Skipped, SdkVersion = (output as OpenRgbOutput)?.Version ?? 0 });
+                        return;
+                    }
                     if (output.Devices.Count == 0)
-                        throw new IOException(output.Skipped.Count == 0 ? "没有找到可用的灯光设备。" :
+                        throw new OutputIOException(output.Skipped.Count == 0 ? OutputProblem.NoDevices : OutputProblem.AllSkipped,
+                            output.Skipped.Count == 0 ? "没有找到可用的灯光设备。" :
                             "已发现控制器，暂时没有能实时调色的灯区。请查看下方说明。");
                     // A slow connection can finish after the user has switched devices, selected
                     // preview mode or turned the lights off. Only the newest intent may be sent.
@@ -175,7 +215,9 @@ public sealed class OutputWorker : IAsyncDisposable
                         || request.Phase != newest.Phase))
                         return;
                 }
-                if (last == request.Color && lastPhase == request.Phase && ReferenceEquals(exclusions, settings.Excluded)) return;
+                if (output.Devices.Count == 0) return;
+                if (last == request.Color && lastPhase == request.Phase && ReferenceEquals(exclusions, settings.Excluded) &&
+                    output is not OpenRgbOutput { NeedsWrite: true }) return;
                 if (Volatile.Read(ref _discard) != 0) return;
                 var firstWrite = last == null;
                 // The router may still be validating a newer request while a vendor
@@ -183,20 +225,28 @@ public sealed class OutputWorker : IAsyncDisposable
                 if (firstWrite && _isCurrent?.Invoke(request.Intent) == false) return;
                 using var write = CancellationTokenSource.CreateLinkedTokenSource(token);
                 write.CancelAfter(TimeSpan.FromSeconds(2));
+                stage = OutputStage.Write;
                 var previousCount = output.Devices.Count;
-                if (output is IHeaderOutput headers)
+                long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (request.Animation && output is OpenRgbOutput streaming)
+                    await streaming.ApplyAnimationAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
+                else if (output is IHeaderOutput headers)
                     await headers.ApplyAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
                 else
                     await output.ApplyAsync(request.Color, settings.Excluded, write.Token).ConfigureAwait(false);
+                if (output is OpenRgbOutput server) Volatile.Write(ref _pendingAt, server.PendingAt);
+                _activity.Written(started, request.Animation);
                 last = request.Color;
                 lastPhase = request.Phase;
                 exclusions = settings.Excluded;
                 if (firstWrite || previousCount != output.Devices.Count) _report(new(ConnectionState.Ready, output.Description, output.Devices)
-                    { Skipped = output.Skipped });
+                    { Skipped = output.Skipped, SdkVersion = (output as OpenRgbOutput)?.Version ?? 0, Activity = _activity });
             }
             catch (Exception error) when (!token.IsCancellationRequested)
             {
+                _activity.Failed();
                 var skipped = output?.Skipped ?? [];
+                int sdkVersion = (output as OpenRgbOutput)?.Version ?? 0;
                 Reset();
                 var reason = error switch
                 {
@@ -211,10 +261,12 @@ public sealed class OutputWorker : IAsyncDisposable
                 bool fallback = error is OpenRgbOutput.BatchTimeout && settings.Output == OutputKind.OpenRgb &&
                     serialPort != settings.SdkPort;
                 if (fallback) serialPort = settings.SdkPort;
-                retryAt = _time.GetUtcNow().AddSeconds(fallback ? 1 : error is DeviceBusyException ? 2 :
-                    settings.Output is OutputKind.AuraSdk or OutputKind.Nvidia ? 90 : 8);
+                int retry = fallback ? 1 : error is DeviceBusyException ? 2 :
+                    settings.Output is OutputKind.AuraSdk or OutputKind.Nvidia ? 90 : 8;
+                retryAt = _time.GetUtcNow().AddSeconds(retry);
                 _report(new(error is DeviceBusyException ? ConnectionState.Paused : ConnectionState.Unavailable,
-                    reason, []) { Skipped = skipped });
+                    reason, []) { Skipped = skipped, SdkVersion = sdkVersion, Fault = OutputFault.From(error, stage, retry),
+                        Activity = _activity });
             }
         }
 

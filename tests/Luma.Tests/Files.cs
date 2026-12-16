@@ -161,6 +161,21 @@ internal static class Files
                 ok with { Current = null! }, ok with { Current = Scene.Default with { Name = new string('a', 33) } } };
             foreach (var item in invalid) Throws<InvalidDataException>(() => item.Validate());
         });
+        test("Older preferences keep automatic MSI protection and both explicit choices survive restart", () => WithTemp(folder =>
+        {
+            var store = new SettingsStore(folder);
+            store.Save(new Preferences { Current = Scene.Default with { Brightness = 37 } });
+            var legacy = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(store.FilePath))!.AsObject();
+            legacy.Remove("preserveMsiBoard");
+            File.WriteAllText(store.FilePath, legacy.ToJsonString());
+            var initial = store.Load();
+            True(initial.Notice == null && initial.Settings.PreserveMsiBoard == null && initial.Settings.Current.Brightness == 37);
+            foreach (bool? value in new bool?[] { false, true, null })
+            {
+                store.Save(initial.Settings with { PreserveMsiBoard = value });
+                Equal(value, new SettingsStore(folder).Load().Settings.PreserveMsiBoard);
+            }
+        }));
         test("Atomic settings round trip, backup and recovery without destroying backup", () => WithTemp(folder =>
         {
             var store = new SettingsStore(folder);

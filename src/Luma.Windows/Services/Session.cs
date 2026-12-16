@@ -11,6 +11,7 @@ internal sealed partial class Session : IAsyncDisposable
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
     private readonly SettingsStore? _store;
     private readonly OutputRouter? _output;
+    private readonly OutputFactory? _hardware;
     private readonly DispatcherTimer _heartbeat = new(DispatcherPriority.Background);
     private readonly DispatcherTimer _animation = new(DispatcherPriority.Background);
     private readonly DispatcherTimer _saveDelay = new(DispatcherPriority.Background);
@@ -74,7 +75,9 @@ internal sealed partial class Session : IAsyncDisposable
         if (store != null)
         {
             Record(new(LogArea.Session, LogState.Start));
+            Record(new(LogArea.Mode, LogState.Applied, Source: Settings.Output));
             var transport = factory ?? new OutputFactory();
+            _hardware = transport as OutputFactory;
             _output = new OutputRouter(transport, report =>
             {
                 if (!_dispatcher.HasShutdownStarted)
@@ -98,7 +101,7 @@ internal sealed partial class Session : IAsyncDisposable
         _heartbeat.Interval = TimeSpan.FromSeconds(1);
         _heartbeat.Tick += (_, _) => Tick();
         _animation.Interval = TimeSpan.FromMilliseconds(50);
-        _animation.Tick += (_, _) => Publish();
+        _animation.Tick += (_, _) => PaintPreview(false);
         _saveDelay.Interval = TimeSpan.FromMilliseconds(500);
         _saveDelay.Tick += (_, _) => Flush();
     }
@@ -123,8 +126,8 @@ internal sealed partial class Session : IAsyncDisposable
         if (_renderPreview == visible) return;
         _renderPreview = visible;
         if (_client != null) { _client.Send(new(PanelOp.WatchHome, visible ? 1 : 0)); return; }
-        var animating = UpdateTimers();
-        if (visible || animating) Publish(forcePreview: visible);
+        UpdateTimers();
+        if (visible) PaintPreview(true);
     }
 
     // A snapshot's deadline as a Stopwatch timestamp from a wall-clock remaining time.
@@ -132,12 +135,31 @@ internal sealed partial class Session : IAsyncDisposable
         Stopwatch.GetTimestamp() :
         Stopwatch.GetTimestamp() + (long)Math.Ceiling(remaining.TotalSeconds * Stopwatch.Frequency);
 
+    // Keep preview independent. A mode-only group cannot accept the full
+    // pixel cadence, and a disabled group needs only the normal heartbeat.
+    internal static TimeSpan HardwareInterval(LightingState state, IReadOnlyList<LightDevice> lights, string[] excluded)
+    {
+        if (!state.Animated || lights.Count == 0) return TimeSpan.Zero;
+        var interval = Effects.Interval(state.Scene, state.Level);
+        bool uniform = false;
+        for (int i = 0; i < lights.Count; i++)
+        {
+            var light = lights[i];
+            if (excluded.Length > 0 && excluded.Contains(light.Id)) continue;
+            if (!light.UniformColor) return interval;
+            uniform = true;
+        }
+        if (!uniform) return TimeSpan.Zero;
+        return interval.TotalMilliseconds < OpenRgbOutput.ModeIntervalMs
+            ? TimeSpan.FromMilliseconds(OpenRgbOutput.ModeIntervalMs) : interval;
+    }
+
     private bool UpdateTimers()
     {
         bool show = _renderPreview && !Settings.ReduceMotion;
-        bool active = !_disposed && _started && State.Animated &&
-            (Report.State == ConnectionState.Ready || show);
-        var interval = active ? Effects.Interval(State.Scene, State.Level) : TimeSpan.Zero;
+        bool active = !_disposed && _started && State.Animated;
+        var interval = active && Report.State == ConnectionState.Ready
+            ? HardwareInterval(State, Report.Devices, Settings.Excluded) : TimeSpan.Zero;
         // Bound how long this snapshot may speak for the user: while the dispatcher is
         // blocked nobody re-evaluates schedule edges, the override, the sleep timer
         // or the header test. The next effective rule change also applies when the
@@ -163,21 +185,21 @@ internal sealed partial class Session : IAsyncDisposable
             var stamp = DeadlineStamp(left);
             deadline = deadline is { } first ? Math.Min(first, stamp) : stamp;
         }
-        // One animation timer at a time. The visible preview needs the dispatcher.
-        _clock?.Schedule(Settings, State, _phaseStart, HeaderTest, show ? TimeSpan.Zero : interval, deadline);
-        if (active && show && _animation.Interval != interval) _animation.Interval = interval;
+        // The dispatcher only paints the visible preview. Never move the hardware
+        // clock onto the message loop or restart it as the panel opens and closes.
+        _clock?.Schedule(Settings, State, _phaseStart, HeaderTest, interval, deadline);
         _animation.IsEnabled = active && show;
-        return active;
+        return interval != TimeSpan.Zero;
     }
 
     private void OnReport(DeviceReport report)
     {
         if (_disposed) return;
-        if (Report.State == report.State && Report.Message == report.Message &&
+        if (Report.State == report.State && Report.Message == report.Message && Report.Fault == report.Fault &&
             Report.Devices.SequenceEqual(report.Devices) && Report.Skipped.SequenceEqual(report.Skipped) &&
             Report.Sources.SequenceEqual(report.Sources)) return;
+        _log.Connection(Report, report);
         Report = report;
-        Record(LogEvent.Connection(report));
         UpdateTimers();
         if (HeaderTest != HeaderPhase.None && !CanTestHeaders) TestHeaders(false);
         else DevicesChanged?.Invoke();
@@ -188,8 +210,10 @@ internal sealed partial class Session : IAsyncDisposable
         if (next == Settings) return;
         var previous = Settings;
         Settings = next.Validate();
+        if (_store != null && Settings.Output != previous.Output)
+            Record(new(LogArea.Mode, LogState.Applied, Source: Settings.Output));
         if (Settings.SdkPort != previous.SdkPort || Settings.Output != previous.Output ||
-            Settings.OpenRgbMemoryOnly != previous.OpenRgbMemoryOnly)
+            Settings.OpenRgbMemoryOnly != previous.OpenRgbMemoryOnly || Settings.PreserveMsiBoard != previous.PreserveMsiBoard)
             _headerChange?.Cancel();
         _client?.Edit(next);
         if (previous.Screen.ClipHash != next.Screen.ClipHash || previous.Screen.Face != next.Screen.Face)
@@ -212,7 +236,7 @@ internal sealed partial class Session : IAsyncDisposable
         }
         if (next.Rules != previous.Rules || previous.ScheduleEnabled != next.ScheduleEnabled)
             NextChange = Automation.NextChange(next, DateTime.Now);
-        Update(true, next.OpenRgbMemoryOnly != previous.OpenRgbMemoryOnly ||
+        Update(true, next.OpenRgbMemoryOnly != previous.OpenRgbMemoryOnly || next.PreserveMsiBoard != previous.PreserveMsiBoard ||
             next.SdkPort != previous.SdkPort && next.Output == OutputKind.Auto);
     }
 
@@ -240,8 +264,26 @@ internal sealed partial class Session : IAsyncDisposable
     public void Refresh()
     {
         if (_client != null) { _client.Send(new(PanelOp.Refresh)); return; }
+        Record(new(LogArea.Reconnect, LogState.Start));
         _lastIntent.Restart();
         Tick(true);
+    }
+
+    internal void RefreshReceiver()
+    {
+        if (_disposed || _locked || IsPreviewSession || Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb) ||
+            !State.IsLit || ChangingHeaders || HeaderTest != HeaderPhase.None || Engine?.Busy == true ||
+            !Report.Devices.Any(d => SteelSeriesUsb.CanResend(d) && !Settings.Excluded.Contains(d.Id))) return;
+        if (_client != null) { _client.Send(new(PanelOp.RefreshReceiver)); return; }
+        if (_hardware?.RequestReceiverRefresh() != true || _output == null)
+        {
+            Record(new(LogArea.Receiver, LogState.Unavailable));
+            Inform("赛睿接收器已断开，请重新连接。");
+            return;
+        }
+        Record(new(LogArea.Receiver, LogState.Start));
+        _output.Send(Settings, State.ColorAt(Stopwatch.GetElapsedTime(_phaseStart).TotalSeconds));
+        Inform("已请求重发赛睿无线灯效。");
     }
     public void Inform(string message) => Notice?.Invoke(message);
 
@@ -278,6 +320,8 @@ internal sealed partial class Session : IAsyncDisposable
         // Snapshot the override deadline together with the state it belongs to.
         _stateOverrideEnds = HeldOverride(localNow);
         if (state.Scene.Effect != State.Scene.Effect) _phaseStart = Stopwatch.GetTimestamp();
+        if (_store != null && state.Reason != State.Reason)
+            Record(new(LogArea.Control, LogState.Applied, Decision: state.Reason));
         var notify = changed || State != state;
         State = state;
         var phaseChange = UpdateHeaderTest(refresh || notify);
@@ -291,8 +335,13 @@ internal sealed partial class Session : IAsyncDisposable
     {
         var color = State.ColorAt(Stopwatch.GetElapsedTime(_phaseStart).TotalSeconds);
         if (_started) _clock?.Publish(Settings, color, refresh, HeaderTest);
-        if (!forcePreview && (!_renderPreview || _painting.ElapsedMilliseconds < 75)) return;
-        if (Settings.ReduceMotion) color = State.ColorAt(0);
+        if (forcePreview || _renderPreview && !_animation.IsEnabled) PaintPreview(forcePreview);
+    }
+
+    private void PaintPreview(bool forcePreview)
+    {
+        if (!forcePreview && (!_renderPreview || _painting.ElapsedMilliseconds < 40)) return;
+        var color = State.ColorAt(Settings.ReduceMotion ? 0 : Stopwatch.GetElapsedTime(_phaseStart).TotalSeconds);
         if (PreviewColor != color || forcePreview)
         {
             _painting.Restart();

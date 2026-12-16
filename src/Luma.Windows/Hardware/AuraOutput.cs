@@ -38,7 +38,7 @@ internal sealed class AuraOutput : IHeaderOutput
         {
             if (devices.Any(d => d.Error is 5 or 32))
                 throw new DeviceBusyException("Aura 接口被占用，请先退出其他灯控软件。");
-            throw new IOException("未找到兼容的华硕 Aura USB 主板。可以尝试使用 OpenRGB SDK。");
+            throw new OutputIOException(OutputProblem.NoDevices, "未找到兼容的华硕 Aura USB 主板。可以尝试使用 OpenRGB SDK。");
         }
 
         ct.ThrowIfCancellationRequested();

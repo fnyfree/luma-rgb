@@ -4,8 +4,10 @@ namespace Luma.Core.Hardware;
 
 public sealed record OutputPlan(OutputKind[] Kinds, DeviceReport? Idle = null)
 {
-    public static OutputPlan Paused(string reason) => new([], new(ConnectionState.Paused, reason, []));
-    public static OutputPlan None(string reason) => new([], new(ConnectionState.Unavailable, reason, []));
+    public static OutputPlan Paused(string reason, OutputFault? fault = null) =>
+        new([], new(ConnectionState.Paused, reason, []) { Fault = fault });
+    public static OutputPlan None(string reason) => new([], new(ConnectionState.Unavailable, reason, [])
+        { Fault = new(OutputStage.Routing, OutputProblem.NoDevices, RetrySeconds: 3) });
     public static readonly OutputPlan Preview = new([], new(ConnectionState.Preview, "仅预览，未向设备发送颜色。", []));
 }
 
@@ -22,7 +24,8 @@ public interface IOutputPlanner
 /// </summary>
 public sealed class OutputRouter : IAsyncDisposable
 {
-    private readonly record struct Frame(Preferences Settings, Rgb Color, long Generation, long Intent, HeaderPhase Phase);
+    private readonly record struct Frame(Preferences Settings, Rgb Color, long Generation, long Intent, HeaderPhase Phase,
+        bool Animation);
     private readonly Channel<Frame> _frames = Channel.CreateBounded<Frame>(new BoundedChannelOptions(1)
     {
         SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
@@ -36,6 +39,14 @@ public sealed class OutputRouter : IAsyncDisposable
     private readonly object _sync = new();
     private readonly object _input = new();
     private Frame? _latest;
+    // The common case is a single SDK or USB worker. While the plan stays
+    // current, enqueue directly into that worker's bounded queue. Never run
+    // hardware or conflict detection on the producer's thread.
+    private readonly record struct RouteCache(Preferences Input, OutputWorker Worker, Preferences Target,
+        DateTimeOffset Recheck);
+    private RouteCache? _stable;
+    private volatile OutputWorker? _sdkWorker;
+    public bool NeedsRepeat => _sdkWorker?.ModeDue == true;
     private Pause? _pause;
     private bool _closed;
     private long _generation;
@@ -49,14 +60,28 @@ public sealed class OutputRouter : IAsyncDisposable
         _pump = Task.Run(Pump);
     }
 
-    public void Send(Preferences settings, Rgb color, bool refresh = false, HeaderPhase phase = HeaderPhase.None)
+    public void Send(Preferences settings, Rgb color, bool refresh = false, HeaderPhase phase = HeaderPhase.None,
+        bool animation = false)
     {
         lock (_input)
         {
             if (_closed) return;
             if (refresh) _generation++;
-            var frame = new Frame(settings, color, _generation, Interlocked.Increment(ref _intent), phase);
+            var frame = new Frame(settings, color, _generation, Interlocked.Increment(ref _intent), phase, animation);
             _latest = frame;
+            if (animation && !refresh && phase == HeaderPhase.None && _pause == null &&
+                _stable is { } route && ReferenceEquals(settings, route.Input))
+            {
+                var remaining = route.Recheck - _time.GetUtcNow();
+                if (remaining > TimeSpan.Zero && remaining <= TimeSpan.FromSeconds(5))
+                {
+                    route.Worker.Send(route.Target, color, intent: frame.Intent, animation: true);
+                    return;
+                }
+            }
+            // Invalidate before enqueuing any plan change. A pause, user edit,
+            // retry, header phase or final blackout always takes the normal path.
+            _stable = null;
             _frames.Writer.TryWrite(frame);
         }
     }
@@ -111,14 +136,17 @@ public sealed class OutputRouter : IAsyncDisposable
     private void PublishCombined()
     {
         var ready = _reports.Values.Where(x => x.State == ConnectionState.Ready).ToArray();
-        var sources = _reports.Select(entry => new SourceStatus(entry.Key, entry.Value.State, entry.Value.Message)).ToArray();
+        var sources = _reports.Select(entry => new SourceStatus(entry.Key, entry.Value.State, entry.Value.Message,
+            entry.Value.Devices.Count, entry.Value.Skipped.Count, entry.Value.SdkVersion, entry.Value.Fault)
+            { Activity = entry.Value.Activity }).ToArray();
         var output = ready.Length > 0
             ? new DeviceReport(ConnectionState.Ready, string.Join("  ·  ", ready.Select(x => x.Message)),
                 ready.SelectMany(x => x.Devices).ToArray())
             : _reports.Values.FirstOrDefault(r => r.State == ConnectionState.Searching) ??
               _reports.Values.FirstOrDefault(r => r.State == ConnectionState.Paused) ??
               _reports.Values.FirstOrDefault() ?? DeviceReport.Searching;
-        _publish(output with { Sources = sources, Skipped = _reports.Values.SelectMany(r => r.Skipped).ToArray() });
+        _publish(output with { Sources = sources, Skipped = _reports.Values.SelectMany(r => r.Skipped).ToArray(),
+            Fault = null, SdkVersion = 0, Activity = null });
     }
 
     private async Task Route(OutputPlan plan)
@@ -156,6 +184,7 @@ public sealed class OutputRouter : IAsyncDisposable
         foreach (var key in added)
             _active.Add(key, new OutputWorker(_factory, report => Report(key, report), _time,
                 intent => intent == Interlocked.Read(ref _intent)));
+        _sdkWorker = _active.GetValueOrDefault(OutputKind.OpenRgb);
     }
 
     // A worker's pump can surface teardown errors the worker itself cannot predict: a native
@@ -204,7 +233,7 @@ public sealed class OutputRouter : IAsyncDisposable
                     }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or DeviceBusyException)
                     {
-                        plan = OutputPlan.Paused(e.Message);
+                        plan = OutputPlan.Paused(e.Message, OutputFault.From(e, OutputStage.Routing, 1));
                     }
                     check = now.AddSeconds(plan.Idle?.State == ConnectionState.Paused ? 1 : 3);
                     await Route(plan).ConfigureAwait(false);
@@ -225,7 +254,17 @@ public sealed class OutputRouter : IAsyncDisposable
                     if (!targets.TryGetValue(kind, out var target))
                         targets[kind] = target = settings.Output == kind ? settings : settings with { Output = kind };
                     worker.Send(target, frame.Color, pendingRefresh, frame.Intent,
-                        kind is OutputKind.Aura or OutputKind.OpenRgb ? frame.Phase : HeaderPhase.None);
+                        kind is OutputKind.Aura or OutputKind.OpenRgb ? frame.Phase : HeaderPhase.None, frame.Animation);
+                    if (_active.Count == 1 && frame.Phase == HeaderPhase.None)
+                    {
+                        lock (_input)
+                        {
+                            // A queued newer intent must never be overtaken by a
+                            // cached frame, including during a slow device scan.
+                            if (!_closed && _pause == null && _latest?.Intent == frame.Intent)
+                                _stable = new(settings, worker, target, check);
+                        }
+                    }
                 }
                 pendingRefresh = false;
             }
@@ -241,6 +280,7 @@ public sealed class OutputRouter : IAsyncDisposable
         lock (_input)
         {
             _closed = true;
+            _stable = null;
             _pause?.Drained.TrySetCanceled();
             _frames.Writer.TryComplete();
         }

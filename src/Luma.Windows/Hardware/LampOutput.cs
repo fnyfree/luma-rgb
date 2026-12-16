@@ -64,7 +64,7 @@ internal sealed class LampOutput : ILightOutput
                 if (omitAura && IsAura(info.Id)) continue;
                 var item = new LightDevice(LightDevice.Key("lamp", info.Id),
                     string.IsNullOrWhiteSpace(info.Name) ? "Windows 动态照明设备" : info.Name,
-                    "Windows LampArray", 0, DeviceClass.Peripheral);
+                    "Windows LampArray", 0, DeviceClass.Peripheral) { SteelSeriesProduct = SteelSeriesUsb.Product(info.Id) };
                 LampNative.Lamp? lamp = null;
                 try
                 {
@@ -79,12 +79,12 @@ internal sealed class LampOutput : ILightOutput
                 }
                 catch (Exception e) when (e is IOException or COMException or UnauthorizedAccessException)
                 {
-                    result._skipped.Add(new(item, "未获 Windows 动态照明控制权。"));
+                    result._skipped.Add(SkippedLight.Known(item, SkipCause.LampUnavailable, e.HResult));
                 }
                 finally { lamp?.Dispose(); }
             }
-            if (result.Devices.Count == 0)
-                throw new IOException("没有可用的 LampArray。请检查动态照明、亮度及前台应用控制权限。");
+            if (result.Devices.Count == 0 && result.Skipped.Count == 0)
+                throw new OutputIOException(OutputProblem.NoDevices, "没有可用的 LampArray。请检查动态照明、亮度及前台应用控制权限。");
             return result;
         }
         catch { result.Dispose(); throw; }

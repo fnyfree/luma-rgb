@@ -57,6 +57,20 @@ internal static class Colors
             True(!new LightingState(fade with { Color = fade.Secondary }, 68, Reason.Manual, null).Animated);
             True(!new LightingState(fade with { Color = Rgb.Black, Effect = Effect.Breathe }, 68, Reason.Manual, null).Animated);
         });
+        test("Breathing samples small and large luminance ramps more frequently without changing their period", () =>
+        {
+            var breath = Scene.Default with { Effect = Effect.Breathe, Speed = 45 };
+            Equal(TimeSpan.FromMilliseconds(30), Effects.Interval(breath, 33));
+            Equal(TimeSpan.FromMilliseconds(20), Effects.Interval(breath with { Speed = 90 }, 100));
+            Equal(TimeSpan.FromMilliseconds(45), Effects.Interval(breath with { Speed = 1 }, 2));
+            foreach (int speed in new[] { 1, 25, 45, 75, 100 })
+            {
+                var scene = breath with { Speed = speed };
+                double period = 16 * Math.Pow(.1, (speed - 1) / 99d);
+                Equal(Effects.Sample(scene, 33, 0), Effects.Sample(scene, 33, period));
+                Equal(scene.Color.Scale(.33), Effects.Sample(scene, 33, period / 2));
+            }
+        });
         test("Animation brightness never exceeds configured cap", () =>
         {
             foreach (var effect in Enum.GetValues<Effect>())

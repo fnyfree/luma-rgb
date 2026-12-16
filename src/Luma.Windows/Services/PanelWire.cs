@@ -16,7 +16,7 @@ internal enum PanelOp
     Welcome, Ready, Show, Hide, Close, Exit, Notice, State, Devices, Screen, Color, Minute,
     Edit, Refresh, Save, WatchHome, WatchScreen, ReconnectScreen, ToggleClip, Seek, RestartClip, Theme,
     StartEngine, StopEngine, InstallEngine, InstallDriver, CancelEngine, EngineDone, HeaderTest, ConfigureHeaders,
-    Record, ReadLog
+    Record, ReadLog, RefreshReceiver
 }
 
 internal sealed record PanelPosition(int Page, double Left, double Top, double Width, double Height, bool Maximized);

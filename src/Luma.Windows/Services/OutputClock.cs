@@ -2,7 +2,7 @@ using Luma.Core.Hardware;
 
 namespace Luma.Windows.Services;
 
-/// <summary>Sample the current scene when the panel is hidden. A Windows message
+/// <summary>Sample the current scene independently of the panel. A Windows message
 /// backlog on the tray dispatcher must not pause an otherwise healthy output.</summary>
 internal sealed class OutputClock(OutputRouter output) : IDisposable
 {
@@ -64,21 +64,22 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
             if (!stale)
             {
                 var color = _state.ColorAt(Stopwatch.GetElapsedTime(_origin).TotalSeconds);
-                Send(_animated, color, false);
+                Send(_animated, color, false, true);
             }
             // Never queue catch-up ticks. Skip to the current point in the effect.
             _timer!.Change(_interval, Timeout.InfiniteTimeSpan);
         }
     }
 
-    private void Send(Preferences settings, Rgb color, bool refresh)
+    private void Send(Preferences settings, Rgb color, bool refresh, bool animation = false)
     {
-        // Quantization can repeat the same color near the end of a breath. Keep
-        // the heartbeat for connection retries and conflict detection.
+        // A quantized plateau can start before a slower device reaches the
+        // last color. Complete its pending mode on an existing timer tick.
+        // Otherwise keep only the heartbeat for retries and conflict checks.
         long now = Environment.TickCount64;
         if (!refresh && ReferenceEquals(settings, _lastSettings) && _lastColor == color &&
-            _lastPhase == _phase && now - _lastSend < 950) return;
-        output.Send(settings, color, refresh, _phase);
+            _lastPhase == _phase && now - _lastSend < 950 && !(animation && output.NeedsRepeat)) return;
+        output.Send(settings, color, refresh, _phase, animation);
         _lastSettings = settings;
         _lastColor = color;
         _lastPhase = _phase;

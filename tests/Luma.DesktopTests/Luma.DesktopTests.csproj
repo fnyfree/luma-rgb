@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Luma.Windows/Luma.Windows.csproj" />
+    <Compile Include="../Luma.Tests/SdkFixtures.cs" Link="SdkFixtures.cs" />
   </ItemGroup>
 </Project>

@@ -196,6 +196,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             Output = Changed(edited.Output, known.Output) ? edited.Output : current.Output,
             SdkPort = Changed(edited.SdkPort, known.SdkPort) ? edited.SdkPort : current.SdkPort,
             OpenRgbMemoryOnly = Changed(edited.OpenRgbMemoryOnly, known.OpenRgbMemoryOnly) ? edited.OpenRgbMemoryOnly : current.OpenRgbMemoryOnly,
+            PreserveMsiBoard = Changed(edited.PreserveMsiBoard, known.PreserveMsiBoard) ? edited.PreserveMsiBoard : current.PreserveMsiBoard,
             StartHardwareEngine = Changed(edited.StartHardwareEngine, known.StartHardwareEngine) ? edited.StartHardwareEngine : current.StartHardwareEngine,
             Screen = Changed(edited.Screen, known.Screen) ? edited.Screen : current.Screen,
             HeaderLeds = Changed(edited.HeaderLeds, known.HeaderLeds) ? edited.HeaderLeds : current.HeaderLeds,
@@ -348,6 +349,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
                 break;
             case PanelOp.Exit: exit(); break;
             case PanelOp.Refresh: model.Refresh(); break;
+            case PanelOp.RefreshReceiver: model.RefreshReceiver(); break;
             case PanelOp.HeaderTest: model.TestHeaders(packet.Number == 1); break;
             case PanelOp.ConfigureHeaders when packet.Text != null && packet.Lengths is { Length: >= 1 and <= 4 }:
                 model.ConfigureHeaders(packet.Text, packet.Lengths);

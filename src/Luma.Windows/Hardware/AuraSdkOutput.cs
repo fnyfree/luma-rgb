@@ -14,11 +14,13 @@ internal sealed class AuraSdkOutput : ILightOutput
 
     private static readonly SemaphoreSlim Access = new(1);
     private readonly List<Zone> _zones = [];
+    private readonly List<SkippedLight> _skipped = [];
     private readonly List<object> _references = [];
     private object? _sdk;
     private bool _ownsMode;
     private bool _disposed;
     public IReadOnlyList<LightDevice> Devices { get; private set; } = [];
+    public IReadOnlyList<SkippedLight> Skipped => _skipped;
     public string Description => $"ASUS Aura Sync  ·  {_zones.Count} 个灯区";
     public bool IsAvailable => !_disposed;
     internal static bool InUse => Access.CurrentCount == 0;
@@ -68,14 +70,14 @@ internal sealed class AuraSdkOutput : ILightOutput
         cancellation.ThrowIfCancellationRequested();
         var type = Type.GetTypeFromProgID("aura.sdk.1");
         if (type == null || type.GUID != new Guid("05921124-5057-483E-A037-E9497B523590"))
-            throw new IOException("未检测到 ASUS Aura SDK。可选择 USB 直连或 OpenRGB。");
+            throw new OutputIOException(OutputProblem.SdkMissing, "未检测到 ASUS Aura SDK。可选择 USB 直连或 OpenRGB。");
         var server = @"CLSID\{" + type.GUID + @"}\InprocServer32";
         using var machine = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Classes\" + server);
         using var active = Registry.ClassesRoot.OpenSubKey(server);
         var path = active?.GetValue("") as string;
         if (string.IsNullOrWhiteSpace(path) || !string.Equals(path, machine?.GetValue("") as string,
                 StringComparison.OrdinalIgnoreCase) || !Path.IsPathFullyQualified(path) || !File.Exists(path))
-            throw new IOException("Aura SDK 的系统注册信息不完整。");
+            throw new OutputIOException(OutputProblem.SdkRegistration, "Aura SDK 的系统注册信息不完整。");
         _sdk = Keep(Activator.CreateInstance(type)!);
         dynamic sdk = _sdk;
         sdk.SwitchMode();
@@ -84,12 +86,12 @@ internal sealed class AuraSdkOutput : ILightOutput
         dynamic devices = Keep((object)sdk.Enumerate(0u));
         int count = checked((int)devices.Count);
         if (count is < 1 or > 128)
-            throw new IOException("Aura SDK 没有提供可控灯区。请在 Aura Sync 中确认设备同步，或使用本机 OpenRGB。");
+            throw new OutputIOException(OutputProblem.NoDevices, "Aura SDK 没有提供可控灯区。请在 Aura Sync 中确认设备同步，或使用本机 OpenRGB。");
         var unique = new Dictionary<string, int>();
         foreach (dynamic item in devices)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (_zones.Count >= count) break;
+            if (_zones.Count + _skipped.Count >= count) break;
             object device = Keep((object)item);
             string name = ((string?)item.Name)?.Trim() ?? "";
             uint kind = (uint)item.Type;
@@ -98,14 +100,20 @@ internal sealed class AuraSdkOutput : ILightOutput
             if (name.Length > 120) name = name[..120];
             dynamic group = Keep((object)item.Lights);
             int size = checked((int)group.Count);
-            if (size is < 1 or > 4096 || _references.Count + size > 16_384) continue;
+            void Skip(SkipCause cause) => _skipped.Add(SkippedLight.Known(
+                new($"asus-skip-{_skipped.Count}", name, "ASUS Aura SDK", 0, category), cause));
+            if (size is < 1 or > 4096 || _references.Count + size > 16_384)
+            {
+                Skip(size == 0 ? SkipCause.NoLights : SkipCause.InvalidLayout);
+                continue;
+            }
             var lights = new List<object>(size);
             foreach (object light in group)
             {
                 if (lights.Count >= size) break;
                 lights.Add(Keep(light));
             }
-            if (lights.Count == 0) continue;
+            if (lights.Count == 0) { Skip(SkipCause.NoLights); continue; }
             var key = $"{kind:X8}|{name}";
             int index = unique.GetValueOrDefault(key) + 1;
             unique[key] = index;
@@ -113,7 +121,8 @@ internal sealed class AuraSdkOutput : ILightOutput
             var info = new LightDevice(LightDevice.Key("asus", $"{key}|{index}"), label, "ASUS Aura SDK", lights.Count, category);
             _zones.Add(new(device, lights.ToArray(), info));
         }
-        if (_zones.Count == 0) throw new IOException("Aura SDK 没有可写入的 LED。");
+        if (_zones.Count == 0 && _skipped.Count == 0)
+            throw new OutputIOException(OutputProblem.NoDevices, "Aura SDK 没有可写入的 LED。");
         Devices = _zones.Select(z => z.Info).ToArray();
     }
 

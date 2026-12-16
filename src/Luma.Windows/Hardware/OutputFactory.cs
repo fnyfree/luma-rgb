@@ -25,9 +25,12 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         public int SoleEnginePid { get; init; }
         public AuraPreset Aura { get; init; }
         public bool OpenRgbService { get; init; }
+        public bool MysticLight { get; init; }
+        public bool SteelSeries { get; init; }
     }
 
     internal void ReserveAuraFor(int pid) => _reservedEngine = pid;
+    internal bool RequestReceiverRefresh() => _sdk?.RequestReceiverRefresh() == true;
 
     internal static bool CanRetainAura(EnvironmentState state, int reserved, bool verified) =>
         reserved > 0 && state.SoleEnginePid == reserved && state.OpenRgb && !state.Signal &&
@@ -42,6 +45,8 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
     public static bool Compact => false;
 #endif
     private const string SignalConflict = "SignalRGB 正在运行。完全退出后会自动恢复当前灯效。";
+    private static readonly OutputPlan SignalPaused = OutputPlan.Paused(SignalConflict,
+        new(OutputStage.Routing, OutputProblem.SignalRgb, RetrySeconds: 1));
     private static bool SignalActive(RunningApps apps) =>
         apps.Signal || FindWindowW(null, "SignalRGB") != IntPtr.Zero;
 
@@ -62,11 +67,11 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
             if (apps.OpenRgb)
             {
                 _ramPlan = false;
-                return SignalActive(apps) ? OutputPlan.Paused(SignalConflict) : new([OutputKind.OpenRgb]);
+                return SignalActive(apps) ? SignalPaused : new([OutputKind.OpenRgb]);
             }
         }
         var state = ReadEnvironment(refresh);
-        if (state.Signal) return OutputPlan.Paused(SignalConflict);
+        if (state.Signal) return SignalPaused;
         if (settings.Output != OutputKind.Auto) return new([settings.Output]);
         _ramPlan = !refresh && settings.OpenRgbMemoryOnly && _sdk is { OnlyMemory: true, IsAvailable: true };
         var keepBoard = !refresh && CanRetainAura(state, _sdk);
@@ -93,7 +98,7 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
     internal static OutputPlan Automatic(EnvironmentState state, bool board, bool gpu, bool lamps,
         bool nvidia = false, bool ramOnly = false, bool keepBoard = false)
     {
-        if (state.Signal) return OutputPlan.Paused(SignalConflict);
+        if (state.Signal) return SignalPaused;
         // An external session can only share if it reports RAM and nothing else.
         // A pinned companion can explicitly omit USB motherboards. Never share its GPU,
         // the vendor COM service or Windows LampArray through this exception.
@@ -118,23 +123,29 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
             OutputPlan.None("系统暂未提供可用灯区。可以连接本机 OpenRGB SDK，或在下方查看硬件详情。");
     }
 
-    public string? Conflict(OutputKind kind)
+    public string? Conflict(OutputKind kind) => FindConflict(kind)?.Message;
+    public void CheckConflict(OutputKind kind)
+    {
+        if (FindConflict(kind) is { } conflict) throw conflict;
+    }
+
+    private DeviceBusyException? FindConflict(OutputKind kind)
     {
         if (kind == OutputKind.Preview) return null;
-        if (kind == OutputKind.OpenRgb) return SignalActive(Controllers(true)) ? SignalConflict : null;
+        if (kind == OutputKind.OpenRgb) return SignalActive(Controllers(true)) ? new(SignalConflict, OutputProblem.SignalRgb) : null;
         var state = ReadEnvironment(false);
-        if (state.Signal) return SignalConflict;
+        if (state.Signal) return new(SignalConflict, OutputProblem.SignalRgb);
         if (state.OpenRgb &&
             !(_sharingAura && kind == OutputKind.Aura && CanRetainAura(state, _sdk)) &&
             !(_sharingMemory && kind is (OutputKind.Aura or OutputKind.Colorful or OutputKind.Nvidia) &&
                 _sdk is { OnlyMemory: true, IsAvailable: true }))
-            return "OpenRGB 正在运行。请选择自动连接，或先退出它。";
+            return new("OpenRGB 正在运行。请选择自动连接，或先退出它。", OutputProblem.OpenRgb);
         if (kind == OutputKind.Colorful && state.IGame)
-            return "iGame Center 正在运行。退出后会自动恢复显卡灯光。";
+            return new("iGame Center 正在运行。退出后会自动恢复显卡灯光。", OutputProblem.IGame);
         if (kind == OutputKind.Aura && AuraSdkOutput.InUse)
-            return "正在等待 Aura SDK 释放主板灯光。";
+            return new("正在等待 Aura SDK 释放主板灯光。", OutputProblem.Aura);
         if (kind == OutputKind.Aura && state.Lighting && !state.IdleGroup)
-            return "华硕灯效服务运行中。请选择自动连接或 ASUS Aura SDK。";
+            return new("华硕灯效服务运行中。请选择自动连接或 ASUS Aura SDK。", OutputProblem.Aura);
         return null;
     }
 
@@ -168,12 +179,15 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         var profile = lighting ? AuraProfile.Read() : default;
         return new(signal, openRgb, lighting,
             apps.IGame || Running("iGameCenterService"), profile.GroupDisabled)
-            { SoleEnginePid = service ? 0 : apps.SoleEnginePid, Aura = profile.Preset, OpenRgbService = service };
+            { SoleEnginePid = service ? 0 : apps.SoleEnginePid, Aura = profile.Preset, OpenRgbService = service,
+                MysticLight = apps.MysticLight, SteelSeries = apps.SteelSeries };
     }
 
     internal readonly record struct RunningApps(bool Signal, bool OpenRgb, bool Lighting, bool IGame, bool Trcc)
     {
         internal int SoleEnginePid { get; init; }
+        internal bool MysticLight { get; init; }
+        internal bool SteelSeries { get; init; }
     }
     private static readonly Lock ProcessGate = new();
     private static RunningApps _controllers;
@@ -203,7 +217,7 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         using var snapshot = CreateToolhelp32Snapshot(2, 0);
         var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf<ProcessEntry>() };
         if (snapshot.IsInvalid || !Process32FirstW(snapshot, ref entry))
-            throw new DeviceBusyException("无法检查灯控软件是否有冲突，已暂停输出。");
+            throw new DeviceBusyException("无法检查灯控软件是否有冲突，已暂停输出。", OutputProblem.DetectFailed);
         var matches = new ControllerSnapshot.Matches();
         do
         {
@@ -212,7 +226,7 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
             matches.Add(end >= 0 ? file[..end] : file, (int)entry.Id);
         } while (Process32NextW(snapshot, ref entry));
         if (Marshal.GetLastWin32Error() != 18) // ERROR_NO_MORE_FILES
-            throw new DeviceBusyException("未能完成灯控冲突检查，已暂停输出。");
+            throw new DeviceBusyException("未能完成灯控冲突检查，已暂停输出。", OutputProblem.DetectFailed);
         return matches.Apps;
     }
 
@@ -275,18 +289,20 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool Process32NextW(SafeFileHandle handle, ref ProcessEntry entry);
 
-    private async Task<OpenRgbOutput> ConnectSdk(int port, CancellationToken token)
+    private async Task<OpenRgbOutput> ConnectSdk(Preferences settings, CancellationToken token)
     {
-        var session = await OpenRgbOutput.ConnectAsync(port, token, localBoard: Inventory.BoardProduct()).ConfigureAwait(false);
+        int port = settings.SdkPort;
+        var session = await OpenRgbOutput.ConnectAsync(port, token, localBoard: Inventory.BoardProduct(),
+            preserveMsiBoard: settings.PreserveMsiBoard == true).ConfigureAwait(false);
         try
         {
             int reserved = _reservedEngine;
             if (reserved != 0 && !OwnedEngine.OwnsListener(reserved, port))
-                throw new DeviceBusyException("正在等待本次扩展引擎提供本机接口。");
+                throw new DeviceBusyException("正在等待本次扩展引擎提供本机接口。", OutputProblem.SdkHandover);
             // A re-scan may have exposed the same GPU or motherboard. Wait for the
             // router to release the direct connections before the first mixed frame.
             if ((_sharingMemory && !session.OnlyMemory) || (_sharingAura && !CanRetainAura(ReadEnvironment(true), session)))
-                throw new DeviceBusyException("OpenRGB 新增了其他设备，正在切换为统一控制。");
+                throw new DeviceBusyException("OpenRGB 新增了其他设备，正在切换为统一控制。", OutputProblem.SdkHandover);
             _sdk = session;
             return session;
         }
@@ -299,7 +315,7 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         OutputKind.Colorful => ColorfulOutput.Connect(cancellation),
         OutputKind.Nvidia => NvidiaOutput.Connect(cancellation),
         OutputKind.AuraSdk => await AuraSdkOutput.ConnectAsync(cancellation).ConfigureAwait(false),
-        OutputKind.OpenRgb => await ConnectSdk(settings.SdkPort, cancellation).ConfigureAwait(false),
+        OutputKind.OpenRgb => await ConnectSdk(settings, cancellation).ConfigureAwait(false),
         OutputKind.Windows => LampOutput.Connect(cancellation, _omitAura),
         _ => throw new ArgumentOutOfRangeException(nameof(settings))
     };

@@ -51,9 +51,11 @@ internal static class MsiHeaders
     // OpenRGB 1.1 replaces the MSI DMI name with the USB product name after
     // detection. Several boards share a PID and even a model code. Require
     // the full local product name and the corresponding number of SDK zones.
-    private static bool IsMsi761(string localBoard, string location, int zones)
+    private static bool IsMsi761(string localBoard, string location, int zones) =>
+        ProductId(location, @"HID: \\?\HID#VID_0DB0&PID_") == "0076" && CommonModel(localBoard, zones);
+
+    internal static bool CommonModel(string localBoard, int zones)
     {
-        if (ProductId(location, @"HID: \\?\HID#VID_0DB0&PID_") != "0076") return false;
         var model = localBoard.StartsWith("MSI ", StringComparison.Ordinal) ? localBoard[4..] : localBoard;
         if (zones == 5) return model == "MPG X870E EDGE TI WIFI (MS-7E59)";
         if (zones != 4) return false;

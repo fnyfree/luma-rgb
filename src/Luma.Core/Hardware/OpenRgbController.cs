@@ -36,7 +36,7 @@ internal sealed record SdkWrite(int Code, byte[] Body, int ColorStart, bool Once
     }
 }
 
-internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, string? Reason)
+internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, SkipCause? Reason)
 {
     private const uint AutomaticSave = 1 << 9, PerLed = 1 << 5, Specific = 1 << 6;
     private sealed record Mode(int Index, int Start, int End, int ColorOffset, int NameRank, uint Flags,
@@ -268,21 +268,25 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
             location.AsSpan(0, location.Length - 1).EndsWith(", address 0x7", StringComparison.Ordinal) &&
             location[^1] is >= '0' and <= '7' ? (byte)(0x70 + location[^1] - '0') : null;
         var device = new LightDevice(key, string.IsNullOrWhiteSpace(label) ? "OpenRGB" : label,
-            Caption(vendor), colors, category) { UnconfiguredZones = emptyZones, MemoryAddress = memoryAddress };
+            Caption(vendor), colors, category)
+        {
+            UnconfiguredZones = emptyZones, MemoryAddress = memoryAddress,
+            SteelSeriesProduct = SteelSeriesUsb.Product(location)
+        };
         // A descriptor with incomplete or inconsistent ranges can still accept a
         // whole-device color. Never infer pixel offsets from a partial list.
         var sections = split && parts.Count > 1 && pixels == leds && pixels == colors
             ? parts.ToArray() : Array.Empty<LightSection>();
-        OpenRgbController SkipDevice(string why) => new(device, [], why);
-        if ((controllerFlags & 8) != 0) return SkipDevice("此设备已在 OpenRGB 隐藏。");
+        OpenRgbController SkipDevice(SkipCause why) => new(device, [], why);
+        if ((controllerFlags & 8) != 0) return SkipDevice(SkipCause.Hidden);
         // Reject partial matches, including a mismatch in the final zone.
         if (!aura && !(verified && (controllerFlags & 6) == 0 && pixels == leds && pixels == colors))
             headers.Clear();
         var connectors = split && pixels == leds && pixels == colors && headers.Count is > 0 and <= 4 &&
             headers.Select(h => h.Number).Distinct().Count() == headers.Count ? headers.ToArray() : [];
         if (verified && connectors.Length > 0 && colors == 0)
-            return new(device with { Headers = connectors }, [], "灯口均未启用。请在「设置灯口」选择已连接的接口。");
-        if (colors == 0 && emptyZones > 0) return SkipDevice("灯珠数为 0，请先在 OpenRGB 配置长度。");
+            return new(device with { Headers = connectors }, [], SkipCause.InactiveHeaders);
+        if (colors == 0 && emptyZones > 0) return SkipDevice(SkipCause.ZeroLength);
 
         // SetCustomMode picks the first named candidate even if it auto-saves. Only use
         // the shortcut when the winning mode is precisely the safe one we selected.
@@ -305,9 +309,9 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
         if (zones is > 0 and <= 64 && zoneModes.Count == zones)
             return new(device with { UniformColor = true, Sections = sections.Length == zones ? sections : [] },
                 zoneModes.Select(z => ModeWrite(z.Mode, z.Index)).ToArray(), null);
-        if (colors == 0) return SkipDevice("灯珠数为 0，请先在 OpenRGB 配置长度。");
+        if (colors == 0) return SkipDevice(SkipCause.ZeroLength);
         if (modes.Any(m => m.NameRank < 99 && (m.Flags & AutomaticSave) != 0))
-            return SkipDevice("此模式会自动保存，已避免连续写入。");
-        return SkipDevice("未提供可用的逐灯或整机调色模式。");
+            return SkipDevice(SkipCause.AutoSave);
+        return SkipDevice(SkipCause.NoMode);
     }
 }

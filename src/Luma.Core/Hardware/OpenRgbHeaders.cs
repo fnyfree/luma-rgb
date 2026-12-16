@@ -22,6 +22,11 @@ internal readonly record struct SdkZoneSpec(string Name, int Number, int Maximum
 
 public sealed partial class OpenRgbOutput
 {
+    // For presenting the conservative scan default even if PnP is unavailable.
+    // A model name alone never enables header editing or a device write.
+    public static bool HasCommonMsiLayout(string board) =>
+        MsiHeaders.CommonModel(board, 4) || MsiHeaders.CommonModel(board, 5);
+
     // A one-shot connection may receive a ConfigureZone notification before its ACK.
     // A normal lighting connection must always be invalidated by that notification.
     private volatile Endpoint? _resizeTarget;

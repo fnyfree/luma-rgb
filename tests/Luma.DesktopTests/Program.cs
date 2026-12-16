@@ -21,6 +21,26 @@ internal static class Program
     {
         try
         {
+            if (args.Contains("--inspect-sdk"))
+            {
+                // Explicit read-only check. No session, router, installer, mode or colour commands.
+                var log = new DiagnosticLog();
+                using var timeout = new CancellationTokenSource(6500);
+                try
+                {
+                    using var sdk = OpenRgbOutput.ConnectAsync(new Preferences().SdkPort, timeout.Token,
+                        allowEmpty: true, localBoard: Inventory.BoardProduct()).GetAwaiter().GetResult();
+                    foreach (var entry in LogEvent.Probe(sdk.Version, sdk.Devices, sdk.Skipped)) log.Add(entry);
+                    Console.WriteLine(DiagnosticSnapshot.WithEnvironment(log.Format(), null, HardwareSummary.Inspect(null)));
+                    return 0;
+                }
+                catch (Exception e)
+                {
+                    log.Add(LogEvent.Failure(LogArea.Sdk, e));
+                    Console.Error.WriteLine(log.Format());
+                    return 1;
+                }
+            }
             if (args.Contains("--media-test") || args.Contains("--screen-suite") || args.Contains("--verify-components"))
             {
                 using var process = System.Diagnostics.Process.GetCurrentProcess();
@@ -83,6 +103,8 @@ internal static class Program
             if (app.GetType() != typeof(Application) || app.Windows.Count != 0)
                 throw new InvalidOperationException("Desktop checks must start without the production application.");
             if (args.Contains("--profile")) Performance.Run();
+            if (args.Contains("--breath-profile")) BreathProfile.Run();
+            if (args.Contains("--breath-mixed-profile")) BreathProfile.Run(mixed: true);
             if (args.Contains("--tray-check")) Performance.TrayCheck();
             if (args.Contains("--draw-profile")) Performance.Draw();
             if (args.Contains("--icon")) GenerateIcon("src/Luma.Windows/Assets/Luma.ico");
@@ -205,9 +227,12 @@ internal static class Program
     private static void RenderPages()
     {
         var folder = Directory.CreateDirectory("artifacts/screens").FullName;
+        var sample = DiagnosticChecks.Sample();
+        File.WriteAllText("artifacts/diagnostic-sample.log", sample, new System.Text.UTF8Encoding(true));
         foreach (var appearance in new[] { Appearance.Dark, Appearance.Light })
         {
             Theme.Apply(appearance);
+            RenderLog(sample, Path.Combine(folder, $"log-{appearance}.png"));
             var preferences = new Preferences { Theme = appearance, Output = OutputKind.Preview };
             var session = new Session(preferences);
             var window = new MainWindow(session);
@@ -249,8 +274,57 @@ internal static class Program
                 Capture(window, Path.Combine(folder, $"sdk-compact-{appearance}.png"));
                 ShowEmptyMsi(window, view);
                 Capture(window, Path.Combine(folder, $"msi-setup-{appearance}.png"));
+                devices.ApplyInventory(new Inventory("MPG B850 EDGE TI WIFI (MS-7E62)", [], [], false)
+                    .WithUsb([@"\\?\HID#VID_0DB0&PID_0076#board", @"\\?\HID#VID_1038&PID_1838&MI_03#mouse"], []));
+                view.Receive(new(PanelOp.Devices)
+                {
+                    Devices = new(ConnectionState.Ready, "OpenRGB SDK v6",
+                        [new LightDevice("sdk-mouse", "Aerox 3 Wireless", "SteelSeries", 3, DeviceClass.Mouse)
+                            { SteelSeriesProduct = 0x1838 }])
+                    {
+                        Sources = [new(OutputKind.OpenRgb, ConnectionState.Ready, "", 1, 0, 6)]
+                    }
+                });
+                Capture(window, Path.Combine(folder, $"receiver-{appearance}.png"));
             });
         }
+    }
+
+    private static void RenderLog(string sample, string file)
+    {
+        var parent = new Window { ShowInTaskbar = false, FontFamily = (FontFamily)Application.Current.FindResource("InterfaceFont") };
+        try
+        {
+            // WPF requires a handle for the owner of a dialog. Neither window is shown.
+            new WindowInteropHelper(parent).EnsureHandle();
+            var dialog = DevicesPage.LogPrompt(parent, sample, () => Task.FromResult(sample), _ => { }, out var viewer);
+            try
+            {
+                var root = (FrameworkElement)dialog.Content;
+                var space = new Size(dialog.Width, Math.Min(672, SystemParameters.WorkArea.Height - 28));
+                viewer.MaxHeight = space.Height - 216;
+                root.Measure(space);
+                var size = new Size(space.Width, Math.Ceiling(root.DesiredSize.Height));
+                root.Arrange(new Rect(size));
+                root.UpdateLayout();
+                if (viewer.Text != sample || !viewer.IsReadOnly || viewer.ActualHeight < 100 || viewer.ActualWidth < 300 ||
+                    viewer.ExtentHeight <= viewer.ViewportHeight || dialog.Accept.ActualHeight < 25)
+                    throw new InvalidOperationException($"Invalid diagnostic viewer {viewer.RenderSize}, {viewer.ExtentHeight}/{viewer.ViewportHeight}");
+                var picture = new DrawingVisual();
+                using (var canvas = picture.RenderOpen())
+                {
+                    canvas.DrawRectangle(dialog.Background, null, new Rect(size));
+                    canvas.DrawRectangle(new VisualBrush(root) { AutoLayoutContent = false }, null, new Rect(size));
+                }
+                File.WriteAllBytes(file, Png(picture, (int)size.Width, (int)size.Height));
+                viewer.ScrollToEnd();
+                root.UpdateLayout();
+                if (viewer.VerticalOffset <= 0) throw new InvalidOperationException("Diagnostic events cannot scroll into view.");
+                Console.WriteLine($"{Path.GetFileName(file)}: {size}, selectable and scrollable");
+            }
+            finally { dialog.Close(); }
+        }
+        finally { parent.Close(); }
     }
 
     internal static void ShowEmptyMsi(MainWindow window, Session view)

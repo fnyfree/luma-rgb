@@ -66,6 +66,15 @@ internal static class PanelChecks
             throw new Exception("Cannot cancel ARGB identification.");
         view.Receive(new(PanelOp.Devices) { Devices = packet.Devices });
         if (view.HeaderTest != HeaderPhase.None) throw new Exception("ARGB identification stuck.");
+        view.Receive(new(PanelOp.Devices)
+        {
+            Devices = new(ConnectionState.Ready, "OpenRGB", [new LightDevice("sdk-test", "Mouse", "SteelSeries", 3,
+                DeviceClass.Mouse) { SteelSeriesProduct = 0x1838 }])
+        });
+        view.RefreshReceiver();
+        if (await host.Receive(ct) is not { Op: PanelOp.RefreshReceiver, Text: null, Settings: null })
+            throw new Exception("A receiver retry must not transfer a device path or cause a global refresh.");
+        view.Receive(new(PanelOp.Devices) { Devices = packet.Devices });
         var board = new LightDevice("sdk-board", "Aura", "ASUS", 3, DeviceClass.Motherboard)
         {
             Headers = [new(1, 1, "header1", 3, 0, 240)]
@@ -179,6 +188,22 @@ internal static class PanelChecks
                     while (!check())
                         view.Receive(await client.Receive(ct).WaitAsync(TimeSpan.FromSeconds(3)));
                 }
+
+                // The public export must survive an actual owner/view round trip. It must not
+                // expose the endpoint name, real settings folder or UI-provided reason text.
+                view.Record(new(LogArea.Skipped, LogState.Skipped, 3, Skipped: 1, Source: OutputKind.OpenRgb,
+                    Cause: SkipCause.Rejected, Category: DeviceClass.Graphics));
+                var reading = view.ReadLogAsync();
+                while (true)
+                {
+                    var reply = await client.Receive(ct);
+                    view.Receive(reply);
+                    if (reply.Op == PanelOp.ReadLog) break;
+                }
+                var content = await reading;
+                if (!content.Contains("当前状态") || !content.Contains("事件记录") || !content.Contains("跳过 显卡 × 1")
+                    || !content.Contains("代码 3") || content.Contains(area.FullName) || content.Contains(id.ToString("N")))
+                    throw new Exception("The owner did not return the sanitized diagnostic snapshot.");
 
                 // 1. The tray turns the lights off and the panel has seen it; asking for lights
                 //    on again is a real change against that base and must reach the owner.

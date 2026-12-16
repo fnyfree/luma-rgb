@@ -69,9 +69,12 @@ internal sealed partial class DevicesPage
             _window.PageTop();
             Refresh();
         }, "Quiet");
+        var log = Button("脱敏日志", "", () => ShowLog(_window), "Quiet");
+        log.IsEnabled = !Model.IsPreviewSession;
         if (Model.IsPackaged)
         {
-            _stack.Children.Add(Header("硬件扩展", back));
+            _stack.Children.Add(Header("硬件扩展", back, log));
+            AddMsiControl();
             _stack.Children.Add(Card(Row("Plug", "连接已有的本机 OpenRGB",
                 "在设备页选择「自动连接」或「OpenRGB SDK」。")));
             var probe = Button(_testing ? "检查中…" : "检查接口", "Refresh", CheckSdk);
@@ -82,9 +85,8 @@ internal sealed partial class DevicesPage
         }
         var detect = Button(_checking ? "检测中…" : "重新检测", "Refresh", InspectComponents);
         detect.IsEnabled = !preview && !Working;
-        var log = Button("脱敏日志", "", () => ShowLog(_window), "Quiet");
-        log.IsEnabled = !preview;
         _stack.Children.Add(Header("硬件扩展", back, log, detect));
+        AddMsiControl();
 
         var status = _components;
         bool haveEngine = status?.Engine is PackageState.Bundled or PackageState.Downloaded;
@@ -172,7 +174,9 @@ internal sealed partial class DevicesPage
     {
         if (Model.Engine is not { } engine || Working) return;
         if (start && !Prompt.Ask(_window, "启动扩展引擎？",
-            "先释放直连，再用已校验的 OpenRGB 1.1 扫描设备。自动连接会给已接入的华硕主板保留直连。" +
+            "先释放直连，再用已校验的 OpenRGB 1.1 扫描设备。" +
+            (MysticPresent ? KeepMystic ? "本次跳过微星主板。" : "扫描微星主板可能暂时熄灯，接入后请核对灯口长度。" :
+                "自动连接会给已接入的华硕主板保留直连。") +
             "引擎未签名，只以当前普通用户权限运行。" +
             $"其他本机程序也能连接 127.0.0.1:{Settings.SdkPort}。找不到可用设备或可配置的灯口时会退回原连接。", "启动引擎")) return;
         _transferStatus = null;
@@ -271,17 +275,53 @@ internal sealed partial class DevicesPage
         }
     }
 
+    private bool _readingLog;
+
+    private async Task<string> ReadDiagnostics()
+    {
+        // Refresh PnP and known services on request, off the UI and RGB threads.
+        // Never re-hash packages, open a device handle or send colors here.
+        HardwareSummary.Background? background = null;
+        var machine = _machine;
+        try
+        {
+            (background, machine) = await Task.Run(() => (HardwareSummary.Inspect(null),
+                (machine ?? new Inventory("", [], [], false)).RefreshUsb())).WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        catch (Exception e) when (e is TimeoutException or IOException or UnauthorizedAccessException
+            or System.ComponentModel.Win32Exception or System.Security.SecurityException) { }
+        return DiagnosticSnapshot.WithEnvironment(await Model.ReadLogAsync(), machine, background, Model.Report);
+    }
+
     private async void ShowLog(Window owner)
     {
-        string log;
-        try { log = await Model.ReadLogAsync(); }
-        catch (TimeoutException) { Model.Inform("托盘暂未响应，请稍后重试。"); return; }
-        if (!owner.IsVisible) return;
-        var prompt = new Prompt(owner, "脱敏日志", "复制日志", 560);
-        prompt.Body.Children.Add(Text("本次运行最近 80 条事件。只记录状态、数量和错误码，完全退出后清空。",
-            "Hint", new(0, 4, 0, 12)));
-        var content = Text(log);
-        content.FontSize = 13;
+        if (_readingLog) return;
+        _readingLog = true;
+        try
+        {
+            string log = await ReadDiagnostics();
+            if (!owner.IsVisible) return;
+            var prompt = LogPrompt(owner, log, ReadDiagnostics, Model.Inform, out var content);
+            if (prompt.ShowDialog() != true) return;
+            try { Clipboard.SetText(content.Text); Model.Inform("已复制脱敏日志。"); }
+            catch (System.Runtime.InteropServices.ExternalException) { Model.Inform("剪贴板正忙，请稍后重试。"); }
+        }
+        catch (TimeoutException) { Model.Inform("托盘暂未响应，请稍后重试。"); }
+        finally { _readingLog = false; }
+    }
+
+    internal static Prompt LogPrompt(Window owner, string log, Func<Task<string>> read, Action<string> inform,
+        out TextBox viewer)
+    {
+        var prompt = new Prompt(owner, "脱敏日志", "复制日志", Math.Min(694, SystemParameters.WorkArea.Width - 24));
+        var content = viewer = new TextBox
+        {
+            Text = log, IsReadOnly = true, IsUndoEnabled = false, TextWrapping = TextWrapping.Wrap, FontSize = 14,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = Math.Max(168, prompt.MaxHeight - 216),
+            Padding = new(12, 10, 12, 10)
+        };
+        System.Windows.Automation.AutomationProperties.SetName(content, "脱敏日志内容");
+        var actions = new DockPanel { Margin = new(0, 0, 0, 12) };
         var save = Button("另存为 .log", "", () =>
         {
             try
@@ -292,19 +332,39 @@ internal sealed partial class DevicesPage
                     DefaultExt = ".log", AddToRecent = false, OverwritePrompt = true
                 };
                 if (picker.ShowDialog(prompt) != true) return;
-                File.WriteAllText(picker.FileName, log, new System.Text.UTF8Encoding(true));
+                File.WriteAllText(picker.FileName, content.Text, new System.Text.UTF8Encoding(true));
                 prompt.DialogResult = false;
-                Model.Inform("已保存脱敏日志。");
+                inform("已保存脱敏日志。");
             }
-            catch (Exception) { Model.Inform("日志保存失败，请重试或复制日志。"); }
+            catch (Exception) { inform("日志保存失败，请重试或复制日志。"); }
         }, "Quiet");
-        save.HorizontalAlignment = HorizontalAlignment.Left;
-        save.Margin = new(0, 0, 0, 12);
-        prompt.Body.Children.Add(save);
+        DockPanel.SetDock(save, Dock.Right);
+        actions.Children.Add(save);
+        string description = $"当前设备与最近 {DiagnosticLog.Capacity} 条事件。完全退出后清空。";
+        var hint = Text(description, "Hint");
+        hint.VerticalAlignment = VerticalAlignment.Center;
+        var refresh = Button("刷新", "Refresh", RefreshLog, "Quiet");
+        async void RefreshLog()
+        {
+            hint.Text = "正在读取最新状态…";
+            prompt.Accept.IsEnabled = actions.IsEnabled = false;
+            try
+            {
+                var updated = await read();
+                if (!prompt.IsVisible) return;
+                content.Text = updated;
+                content.ScrollToHome();
+                hint.Text = description;
+            }
+            catch (TimeoutException) { hint.Text = "刷新超时，仍显示上次的日志。"; }
+            finally { prompt.Accept.IsEnabled = actions.IsEnabled = true; }
+        }
+        DockPanel.SetDock(refresh, Dock.Right);
+        actions.Children.Add(refresh);
+        actions.Children.Add(hint);
+        prompt.Body.Children.Add(actions);
         prompt.Body.Children.Add(content);
-        if (prompt.ShowDialog() != true) return;
-        try { Clipboard.SetText(log); Model.Inform("已复制脱敏日志。"); }
-        catch (System.Runtime.InteropServices.ExternalException) { Model.Inform("剪贴板正忙，请稍后重试。"); }
+        return prompt;
     }
 
     internal static string TransferError(Exception error, bool local, bool cancelled) => error switch

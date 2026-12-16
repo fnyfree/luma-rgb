@@ -96,9 +96,9 @@ internal static class ControllerSnapshot
     internal struct Matches
     {
         private int _openRgb;
-        private bool _signal, _lighting, _igame, _trcc;
+        private bool _signal, _lighting, _igame, _trcc, _mystic, _steel;
         internal readonly RunningApps Apps => new(_signal, _openRgb != 0, _lighting, _igame, _trcc)
-            { SoleEnginePid = Math.Max(0, _openRgb) };
+            { SoleEnginePid = Math.Max(0, _openRgb), MysticLight = _mystic, SteelSeries = _steel };
 
         internal void Add(ReadOnlySpan<char> name, int pid)
         {
@@ -110,6 +110,10 @@ internal static class ControllerSnapshot
                 _igame = true;
             else if (name.Equals("TRCC.exe", rule) || name.Equals("USBLCD.exe", rule) || name.Equals("USBLCDNEW.exe", rule))
                 _trcc = true;
+            else if (name.Equals("LEDKeeper2.exe", rule) || name.Equals("Mystic_Light_Service.exe", rule))
+                _mystic = true;
+            else if (name.Equals("SteelSeriesGG.exe", rule) || name.Equals("SteelSeriesEngine3.exe", rule) ||
+                name.Equals("SteelSeriesGGClient.exe", rule)) _steel = true;
         }
     }
 }

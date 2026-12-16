@@ -59,10 +59,21 @@ internal sealed class OwnedEngine : IDisposable
     private OwnedEngine(SafeFileHandle job, Process child, IDisposable files, DirectoryInfo session) =>
         (_job, _child, _files, _session) = (job, child, files, session);
 
+    // OpenRGB release_1.1 MSIMotherboardControllerDetect.cpp. Names are exact
+    // detector keys, not a ban on MSI GPUs, keyboards or other vendor products.
+    private const string MysticModels =
+        "1720 7B12 7B16 7B17 7B18 7B50 7B85 7B92 7B93 7C02 7C34 7C35 7C36 7C37 7C56 7C59 " +
+        "7C60 7C67 7C71 7C73 7C75 7C76 7C77 7C79 7C80 7C81 7C82 7C83 7C84 7C86 7C87 7C90 " +
+        "7C91 7C92 7C94 7C95 7C98 7D03 7D04 7D06 7D07 7D08 7D09 7D13 7D14 7D15 7D17 7D18 " +
+        "7D19 7D20 7D25 7D27 7D28 7D29 7D30 7D31 7D32 7D33 7D36 7D37 7D38 7D40 7D41 7D42 " +
+        "7D43 7D46 7D50 7D51 7D52 7D53 7D54 7D59 7D67 7D69 7D70 7D73 7D74 7D75 7D76 7D77 " +
+        "7D78 7D86 7D88 7D89 7D90 7D91 7D93 7D96 7D97 7D98 7D99 7E01 7E03 7E06 7E07 7E09 " +
+        "7E10 7E20 7E30 7E32 7E34 7E59 7E66 7E70 7E76 7E80 7E81 7E86 B926";
+
     // The bundled engine is for locally attached lights. Do not inherit a user's
     // bridge list or probe household lights when scanning the PC. The keys match
     // the detector registrations in the pinned 1.1 release.
-    internal static void PrepareProfile(string session, bool reserveAura = false)
+    internal static void PrepareProfile(string session, bool reserveAura = false, bool? preserveMsi = null)
     {
         var config = Directory.CreateDirectory(Path.Combine(session, "OpenRGB"));
         var disabled = new[]
@@ -75,6 +86,17 @@ internal sealed class OwnedEngine : IDisposable
         // For Auto only, leave the matching motherboard detector off in this private
         // profile so the existing, individually addressable USB outputs are retained.
         if (reserveAura) disabled.Add("ASUS Aura Motherboard", false);
+        // 0DB0:0076 uses two detector names. SetupZones can push a zero-length
+        // configuration during discovery, before any SDK client gets a chance
+        // to skip this board. Only scan these ports on an explicit opt-in.
+        if (preserveMsi != false)
+        {
+            disabled.Add("MSI Mystic Light Common", false);
+            disabled.Add("MSI Mystic Light X870", false);
+            if (preserveMsi == true)
+                foreach (string model in MysticModels.Split(' '))
+                    disabled.Add("MSI Mystic Light MS_" + model, false);
+        }
         var settings = new
         {
             Server = new { all_controllers = false },
@@ -108,7 +130,7 @@ internal sealed class OwnedEngine : IDisposable
     }
 
     internal static OwnedEngine Start(string directory, int port, CancellationToken token, bool noDetection = false,
-        bool reserveAura = false)
+        bool reserveAura = false, bool? preserveMsi = null)
     {
         using var identity = WindowsIdentity.GetCurrent();
         if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
@@ -120,7 +142,7 @@ internal sealed class OwnedEngine : IDisposable
         Process? child = null;
         try
         {
-            PrepareProfile(session.FullName, reserveAura);
+            PrepareProfile(session.FullName, reserveAura, preserveMsi);
             var command = Command(directory, session.FullName, port, noDetection);
             files = ComponentStore.LockRuntime(directory, token);
             job = CreateJobObjectW(0, null);

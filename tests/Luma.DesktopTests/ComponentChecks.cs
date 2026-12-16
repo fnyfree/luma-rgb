@@ -123,6 +123,22 @@ internal static class ComponentChecks
             verify(!filters.TryGetProperty("ASUS Aura Motherboard", out _) &&
                 !isolated.RootElement.GetProperty("Detectors").GetProperty("detectors").GetProperty("ASUS Aura Motherboard").GetBoolean(),
                 "only a companion reserving direct USB omits the ASUS Aura Motherboard detector");
+            verify(!filters.GetProperty("MSI Mystic Light Common").GetBoolean() &&
+                !filters.GetProperty("MSI Mystic Light X870").GetBoolean() &&
+                !filters.TryGetProperty("MSI Mystic Light MS_7D75", out _),
+                "a fresh companion avoids both zeroing 0076 detectors before the first scan");
+            foreach (bool preserve in new[] { true, false })
+            {
+                var custom = Path.Combine(root.FullName, preserve ? "Mystic" : "Takeover");
+                OwnedEngine.PrepareProfile(custom, preserveMsi: preserve);
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(custom, "OpenRGB", "OpenRGB.json")));
+                var choices = doc.RootElement.GetProperty("Detectors").GetProperty("detectors");
+                verify(new[] { "Common", "X870", "MS_7D75", "MS_7E86" }.All(name =>
+                        choices.TryGetProperty("MSI Mystic Light " + name, out var enabled) == preserve &&
+                        (!preserve || !enabled.GetBoolean())) &&
+                    !choices.EnumerateObject().Any(p => p.Name.Contains("SteelSeries") || p.Name.Contains("GPU")),
+                    $"explicit MSI preserve={preserve} affects only the pinned motherboard detectors");
+            }
 
             var command = OwnedEngine.Command(bundle.FullName, data, 6742, false);
             verify(!command.UseShellExecute && command.CreateNoWindow && command.Environment["APPDATA"] == data &&
@@ -165,6 +181,14 @@ internal static class ComponentChecks
         verify(text.Contains("502") && text.Contains("0x80070005") && text.Contains("灯区 1") &&
             !new[] { "private", "SerialABC", "email", "https", "abcdef", "Users", "C:\\" }.Any(text.Contains),
             "diagnostics never serialize usernames, paths, serials, URLs, controller names or exception messages");
+        var partial = new DeviceReport(ConnectionState.Ready, secret,
+            Enumerable.Repeat(new LightDevice(secret, secret, secret, 8, DeviceClass.Memory), 5).ToArray())
+        {
+            Skipped = [new(new(secret, secret, secret, 0, DeviceClass.Graphics), secret)]
+        };
+        log.Add(LogEvent.Connection(partial));
+        verify(log.Format().Contains("部分连接  灯区 5  跳过 1"),
+            "five connected zones and a skip must not be reported as a clean success");
         for (int i = 0; i < 200; i++)
         {
             log.Add(new(LogArea.Sdk, LogState.Ok, Devices: i));

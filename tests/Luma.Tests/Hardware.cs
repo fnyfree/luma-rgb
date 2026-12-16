@@ -367,6 +367,7 @@ internal static class Hardware
             using var all = await join;
             Equal(21, all.Devices.Select(d => d.Category).Distinct().Count());
             Equal(3, all.Skipped.Count);
+            True(all.Skipped.All(s => s.Cause == SkipCause.NoMode));
             True(!all.OnlyMemory);
             foreach (var color in new[] { Rgb.White, Rgb.Black })
             {
@@ -394,6 +395,7 @@ internal static class Hardware
         {
             Equal(1, output.Devices.Count);
             True(output.Skipped.Single().Reason.Contains(lastType == 0 ? "灯珠数" : "自动保存"));
+            Equal(lastType == 0 ? SkipCause.ZeroLength : SkipCause.AutoSave, output.Skipped.Single().Cause);
             await output.ApplyAsync(Rgb.White, [], token);
             Equal(0, (await Read(0, 1100)).Length);
             Equal(0x00FFFFFF, BitConverter.ToInt32(await Read(0, 1050), 6));

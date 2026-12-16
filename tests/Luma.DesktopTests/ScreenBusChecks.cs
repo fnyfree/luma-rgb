@@ -71,6 +71,8 @@ internal static class ScreenBusChecks
         request = request with { AllowOutput = true, Observe = false };
         worker.Update(request);
         await Until("live", () => Read().Connected && Read().Preview == null && usb.Writes >= 2);
+        if (Read().Diagnostic is not { Area: LogArea.Display, State: LogState.Written })
+            throw new Exception("Missing display transfer status");
         if (usb.Black || worker.Renders > 2) throw new Exception("Clock was redrawn unnecessarily");
         worker.Update(request with { LightsOn = false });
         await Until("follow black", () => usb.Black);
@@ -78,6 +80,7 @@ internal static class ScreenBusChecks
         await Until("independent", () => !usb.Black);
         usb.Competing = true;
         await Until("yield", () => usb.Active == 0 && Read().Message.Contains("TRCC"));
+        if (Read().Diagnostic?.State != LogState.Trcc) throw new Exception("TRCC handover not recorded");
         int writes = usb.Writes;
         worker.Update(request);
         await Task.Delay(100).ConfigureAwait(false);
@@ -86,6 +89,8 @@ internal static class ScreenBusChecks
         await Until("automatic resume", () => Read().Connected && usb.Active == 1, 4000);
         usb.Attached = false;
         await Until("unplug", () => !Read().Connected && usb.Active == 0);
+        if (Read().Diagnostic is not { Area: LogArea.ScreenWrite, State: LogState.Error })
+            throw new Exception("A failed transfer was mistaken for a discovery failure");
         usb.Attached = true;
         await Until("automatic reconnect", () => Read().Connected && usb.Active == 1, 6500);
 
@@ -119,6 +124,8 @@ internal static class ScreenBusChecks
             worker.Update(request with { Folder = folder.FullName,
                 Options = options with { Face = ScreenFace.Motion, ClipHash = hash } });
             await Until("invalid motion frame", () => !Read().Connected && Read().Message.Contains("过大"));
+            if (Read().Diagnostic is not { Area: LogArea.ScreenMedia, State: LogState.CheckFailed })
+                throw new Exception("Bad media was mistaken for a USB failure");
             worker.Update(request);
             await Until("redraw after failed motion", () => Read().Connected && !usb.Black && worker.Renders > before);
         }

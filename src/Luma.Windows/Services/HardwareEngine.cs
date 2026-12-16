@@ -32,13 +32,13 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
     public ComponentStore Store => new(AppContext.BaseDirectory, session.DataFolder!);
     public event Action? Changed;
 
-    internal static string? Blocked(OutputFactory.EnvironmentState other, bool auraInUse = false)
+    internal static DeviceBusyException? Blocked(OutputFactory.EnvironmentState other, bool auraInUse = false)
     {
-        if (other.Signal) return "请先退出 SignalRGB。";
-        if (other.OpenRgb) return "OpenRGB 已运行，请检查接口。";
-        if (other.IGame) return "请先退出 iGame Center。";
-        if (other.Lighting && !other.IdleGroup) return "华硕灯效服务运行中，已暂停扫描。";
-        if (auraInUse) return "华硕 SDK 尚未释放设备，请稍后重试。";
+        if (other.Signal) return new("请先退出 SignalRGB。", OutputProblem.SignalRgb);
+        if (other.OpenRgb) return new("OpenRGB 已运行，请检查接口。", OutputProblem.OpenRgb);
+        if (other.IGame) return new("请先退出 iGame Center。", OutputProblem.IGame);
+        if (other.Lighting && !other.IdleGroup) return new("华硕灯效服务运行中，已暂停扫描。", OutputProblem.Aura);
+        if (auraInUse) return new("华硕 SDK 尚未释放设备，请稍后重试。", OutputProblem.Aura);
         return null;
     }
 
@@ -58,8 +58,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
 
     private static void CheckCurrent(int port, bool afterPause)
     {
-        string? reason = Blocked(OutputFactory.Inspect(), afterPause && AuraSdkOutput.InUse);
-        if (reason != null) throw new DeviceBusyException(reason);
+        if (Blocked(OutputFactory.Inspect(), afterPause && AuraSdkOutput.InUse) is { } conflict) throw conflict;
         CheckPort(port);
     }
 
@@ -87,8 +86,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
             var store = Store;
             await Task.Run(async () =>
             {
-                var reason = Blocked(OutputFactory.Inspect(), AuraSdkOutput.InUse);
-                if (reason != null) throw new DeviceBusyException(reason);
+                if (Blocked(OutputFactory.Inspect(), AuraSdkOutput.InUse) is { } conflict) throw conflict;
                 await store.OpenInstallerAsync(package, token).ConfigureAwait(false);
             }, token);
             session.Record(new(area, LogState.Closed));
@@ -136,6 +134,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
             {
                 session.Record(new(LogArea.Engine, LogState.Start));
                 int port = session.Settings.SdkPort;
+                bool? preserveMsi = session.Settings.PreserveMsiBoard;
                 if (session.Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb))
                     throw new DeviceBusyException("先把输出方式切换为「自动连接」或「OpenRGB SDK」。");
                 Show("正在校验本机扩展组件…");
@@ -154,13 +153,25 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                         await Task.Run(() => AuraHid.Enumerate().Any(d => d.Compatible && d.Product == 0x19AF), token)));
                 using var gate = await router.PauseAsync("正在移交灯光控制权…", token);
                 token.ThrowIfCancellationRequested();
-                if (session.Settings.SdkPort != port ||
+                if (session.Settings.SdkPort != port || session.Settings.PreserveMsiBoard != preserveMsi ||
                     session.Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb))
                     throw new DeviceBusyException("输出方式已改变，取消本次启动。");
                 Show("正在查找更多设备，可随时取消…");
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(45));
-                _owned = await Task.Run(() => StartAndInspectAsync(path, port, reserveAura, timeout.Token), token);
+                // A timeout can discard a complete list of skipped devices before
+                // the router gets to see it. Keep the last completed probe only.
+                LogEvent[]? lastProbe = null;
+                try
+                {
+                    _owned = await Task.Run(() => StartAndInspectAsync(path, port, reserveAura, preserveMsi, timeout.Token,
+                        events => lastProbe = events), token);
+                }
+                finally
+                {
+                    if (_owned == null && lastProbe != null)
+                        foreach (var entry in lastProbe) session.Record(entry);
+                }
                 outputs.ReserveAuraFor(reserveAura ? _owned.Id : 0);
                 session.Record(new(LogArea.Engine, LogState.Ok));
                 Show($"已在本机端口 {port} 启动。" + (reserveAura ? "已为华硕主板保留 USB 直连。" : "") +
@@ -200,10 +211,11 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
         }
     }
 
-    private static async Task<OwnedEngine> StartAndInspectAsync(string path, int port, bool reserveAura, CancellationToken token)
+    private static async Task<OwnedEngine> StartAndInspectAsync(string path, int port, bool reserveAura, bool? preserveMsi,
+        CancellationToken token, Action<LogEvent[]> observe)
     {
         CheckCurrent(port, true);
-        var engine = OwnedEngine.Start(path, port, token, reserveAura: reserveAura);
+        var engine = OwnedEngine.Start(path, port, token, reserveAura: reserveAura, preserveMsi: preserveMsi);
         try
         {
             var board = Inventory.BoardProduct();
@@ -214,6 +226,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                 try
                 {
                     using var sdk = await OpenRgbOutput.ConnectAsync(port, token, allowEmpty: true, localBoard: board).ConfigureAwait(false);
+                    observe(LogEvent.Probe(sdk.Version, sdk.Devices, sdk.Skipped).ToArray());
                     // Keep a confirmed, configurable but inactive board available for explicit setup.
                     if (sdk.Devices.Count != 0 || sdk.Skipped.Any(s => Session.IsInactiveBoard(s.Device)))
                     {
@@ -242,9 +255,9 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
     {
         if (_closing || Busy || _owned is not { Exited: true }) return;
         outputs.ReserveAuraFor(0);
+        session.Record(new(LogArea.Engine, LogState.Unavailable, _owned.ExitCode));
         _owned.Dispose();
         _owned = null;
-        session.Record(new(LogArea.Engine, LogState.Unavailable));
         Show("扩展引擎已退出，将重新检查设备。");
         session.Inform(Status!);
     }

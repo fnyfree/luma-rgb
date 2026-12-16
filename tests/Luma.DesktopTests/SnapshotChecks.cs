@@ -48,6 +48,11 @@ internal static class SnapshotChecks
         Expect(Buffer("Luma.exe", "OpenRGB.exe", "OpenRGB.exe", "OpenRGB.exe", "iGameCenterService.exe", "TRCC.exe"),
             new RunningApps(false, true, false, true, true));
         Expect(Buffer("Luma.exe", "USBLCD.exe"), new RunningApps(false, false, false, false, true));
+        Expect(Buffer("Luma.exe", "LedKeeper2.exe", "SteelSeriesGG.exe"),
+            new RunningApps() { MysticLight = true, SteelSeries = true });
+        Expect(Buffer("Luma.exe", "Mystic_Light_Service.exe", "SteelSeriesEngine3.exe"),
+            new RunningApps() { MysticLight = true, SteelSeries = true });
+        Expect(Buffer("Luma.exe", "LedKeeper2.exe.disabled", "notSteelSeriesGG.exe"), default);
 
         static void Invalid(ReadOnlySpan<byte> data, int pid = Self)
         {

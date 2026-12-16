@@ -101,6 +101,9 @@ public sealed record Preferences
     [JsonRequired] public OutputKind Output { get; init; } = OutputKind.Auto;
     public int SdkPort { get; init; } = 6742;
     public bool OpenRgbMemoryOnly { get; init; }
+    // Auto protects a fresh companion's zero-length Mystic Light 761 layout.
+    // An existing SDK can already have a working layout, so keep its previous policy.
+    public bool? PreserveMsiBoard { get; init; }
     public bool StartHardwareEngine { get; init; }
     public ScreenSettings Screen { get; init; } = new();
     public int HeaderLeds { get; init; } = 120;

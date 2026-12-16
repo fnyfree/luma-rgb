@@ -5,6 +5,7 @@ namespace Luma.Windows.Services;
 internal sealed partial class Session
 {
     private readonly ScreenRuntime? _screen;
+    internal int ScreenFrames => _screen?.Frames ?? 0;
     private ScreenReport? _screenDelivery;
     private bool _watchScreen;
     private int _seek;
@@ -23,8 +24,7 @@ internal sealed partial class Session
         _dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
         {
             if (_disposed || Interlocked.Exchange(ref _screenDelivery, null) is not { } latest) return;
-            if (Screen.Connected != latest.Connected || Screen.Found != latest.Found)
-                Record(new(LogArea.Display, latest.Connected ? LogState.Ok : latest.Found ? LogState.Paused : LogState.Missing));
+            if (latest.Diagnostic is { } status && Screen.Diagnostic != status) Record(status);
             Screen = latest;
             ScreenChanged?.Invoke();
         });
@@ -48,6 +48,7 @@ internal sealed partial class Session
     public void ReconnectScreen()
     {
         if (_client != null) { _client.Send(new(PanelOp.ReconnectScreen)); return; }
+        Record(new(LogArea.ScreenReconnect, LogState.Start));
         _screenGeneration++;
         SendScreen();
     }
@@ -84,6 +85,7 @@ internal sealed partial class Session
         Flush();
         var folder = DataFolder!;
         using var cancel = _import = new CancellationTokenSource();
+        Record(new(LogArea.ScreenImport, LogState.Start));
         ImportProgress = 0;
         ImportIssue = null;
         ScreenChanged?.Invoke();
@@ -115,10 +117,12 @@ internal sealed partial class Session
             }
             else Set(next);
             Flush();
+            Record(new(LogArea.ScreenImport, LogState.Ok));
             Inform("画面已导入。");
         }
         catch (Exception e)
         {
+            Record(LogEvent.Failure(LogArea.ScreenImport, e, cancel.IsCancellationRequested));
             ImportIssue = e switch
             {
                 OperationCanceledException => "导入已取消。",

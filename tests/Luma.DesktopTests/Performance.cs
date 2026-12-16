@@ -77,6 +77,13 @@ internal sealed class Performance : IOutputFactory, ILightOutput
             // survive UI stalls, but a manual blackout must cancel future ticks.
             check(session.Report.State == ConnectionState.Ready && WaitForColors(5, true),
                 "hidden animation continues during a blocked tray dispatcher");
+            session.SetPreviewVisible(true);
+            check(WaitForColors(6, true), "visible preview cannot stall the hardware clock on a blocked dispatcher");
+            var log = session.LocalLog();
+            check(session.Report.Sources.Single().Activity is { Writes: >= 9 } && log.Contains("间隔 P95") &&
+                log.Contains("写入耗时 P95") && log.Split("已写入").Length <= 3,
+                "live timing summaries update without adding a journal event for every color");
+            session.SetPreviewVisible(false);
             session.TogglePower();
             check(WaitForColors(1, false) && !signal.WaitOne(300) && Interlocked.Read(ref sink._lastColor) == 0,
                 "a manual blackout supersedes all pending animation ticks");

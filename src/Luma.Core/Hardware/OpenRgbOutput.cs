@@ -31,6 +31,22 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     private volatile bool _disconnected;
     private NetworkStream _stream = null!;
     private long _nextModeWrite;
+    internal Func<long> ModeClock { get; set; } = static () => Environment.TickCount64;
+    private Endpoint[]? _mixedOrder;
+    public const int ModeIntervalMs = 100;
+    internal bool ModePending { get; private set; }
+    internal long PendingAt => ModePending ? _nextModeWrite : 0;
+    private int _resendReceiver;
+    internal bool NeedsWrite => ModePending || Volatile.Read(ref _resendReceiver) != 0;
+
+    // A sleeping receiver can miss its first frame even though the server
+    // acknowledged it. Invalidate its cache only on the normal writer thread.
+    public bool RequestReceiverRefresh()
+    {
+        if (!IsAvailable || !Devices.Any(SteelSeriesUsb.CanResend)) return false;
+        Interlocked.Exchange(ref _resendReceiver, 1);
+        return true;
+    }
 
     private sealed record Endpoint(int Index, LightDevice Info, SdkWrite[] Writes)
     {
@@ -76,16 +92,16 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     }
 
     public static async Task<OpenRgbOutput> ConnectAsync(int port, CancellationToken cancellation, bool allowEmpty = false,
-        string? localBoard = null)
+        string? localBoard = null, bool preserveMsiBoard = false)
     {
         var client = new OpenRgbOutput();
         try
         {
             await client._socket.ConnectAsync(IPAddress.Loopback, port, cancellation).ConfigureAwait(false);
             client._stream = client._socket.GetStream();
-            await client.DiscoverAsync(cancellation, localBoard).ConfigureAwait(false);
+            await client.DiscoverAsync(cancellation, localBoard, preserveMsiBoard).ConfigureAwait(false);
             if (!allowEmpty && client.Devices.Count + client.Skipped.Count == 0)
-                throw new IOException("引擎已连接，尚未发现设备。请检查硬件权限或驱动。");
+                throw new OutputIOException(OutputProblem.NoDevices, "引擎已连接，尚未发现设备。请检查硬件权限或驱动。");
             if (client.Version >= 6) client.StartReader();
             return client;
         }
@@ -97,7 +113,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         catch { client.Dispose(); throw; }
     }
 
-    private async Task DiscoverAsync(CancellationToken ct, string? localBoard)
+    private async Task DiscoverAsync(CancellationToken ct, string? localBoard, bool preserveMsiBoard)
     {
         await SendAsync(0, 40, BitConverter.GetBytes(6), ct).ConfigureAwait(false);
         Version = Math.Min(6, Number(await ReceiveAsync(0, 40, ct).ConfigureAwait(false)));
@@ -144,7 +160,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 // Packet boundaries and ACK have already been verified. This descriptor alone is unusable.
                 OnlyMemory = false;
                 ExcludesMotherboards = false;
-                _skipped.Add(new(new($"invalid-{i}", $"OpenRGB 设备 {i + 1}", "", 0), "设备描述格式不兼容。"));
+                _skipped.Add(SkippedLight.Known(new($"invalid-{i}", $"OpenRGB 设备 {i + 1}", "", 0), SkipCause.InvalidDescriptor));
                 continue;
             }
             var device = controller.Device;
@@ -161,26 +177,40 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 Sections = device.Sections.Select(s => s with { Id = $"{s.Id}-{copies}" }).ToArray(),
                 Headers = []
             };
-            if (controller.Reason != null)
+            if (preserveMsiBoard && device.Category == DeviceClass.Motherboard &&
+                string.Equals(device.Detail, "MSI", StringComparison.OrdinalIgnoreCase))
             {
-                _skipped.Add(new(device, controller.Reason));
+                // An exclusion in the normal device UI means black. Reservation
+                // must never select a mode, send black or expose a resize target.
+                _skipped.Add(SkippedLight.Known(device with { Headers = [], Sections = [] }, SkipCause.ReservedMsi));
+            }
+            else if (controller.Reason is { } cause)
+            {
+                if (cause == SkipCause.InactiveHeaders && device.Headers.Length == 0) cause = SkipCause.ZeroLength;
+                _skipped.Add(SkippedLight.Known(device, cause));
                 if (device.Headers.Length > 0) _inactiveBoards.Add(new(id, device, []));
             }
             else _endpoints.Add(new(id, device, controller.Writes));
         }
-        // An identity collision cannot be resolved safely on a later, fresh SDK connection.
+        // A mixed SDK connection has more than one cadence. Track only
+        // successful, individual commands there. Single-rate connections
+        // already have a worker counter and need no extra measurements.
+        bool mixed = _endpoints.Any(e => e.Info.UniformColor) && _endpoints.Any(e => !e.Info.UniformColor);
         for (int i = 0; i < _endpoints.Count; i++)
         {
             var endpoint = _endpoints[i];
-            if (endpoint.Info.Headers.Length != 0 && keyCounts[endpoint.Info.Id] > 1)
-                _endpoints[i] = endpoint with { Info = endpoint.Info with { Headers = [] } };
+            var info = endpoint.Info;
+            // An identity collision cannot be resolved safely on a later, fresh SDK connection.
+            if (info.Headers.Length != 0 && keyCounts[info.Id] > 1) info = info with { Headers = [] };
+            if (mixed) info = info with { Delivery = new() };
+            if (!ReferenceEquals(info, endpoint.Info)) _endpoints[i] = endpoint with { Info = info };
         }
         _inactiveBoards.RemoveAll(board => keyCounts[board.Info.Id] > 1);
         for (int i = 0; i < _skipped.Count; i++)
         {
             var skipped = _skipped[i];
             if (skipped.Device.Headers.Length > 0 && keyCounts[skipped.Device.Id] > 1)
-                _skipped[i] = skipped with { Device = skipped.Device with { Headers = [] } };
+                _skipped[i] = SkippedLight.Known(skipped.Device with { Headers = [] }, SkipCause.ZeroLength);
         }
         Snapshot();
     }
@@ -189,6 +219,10 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     {
         Devices = _endpoints.Where(e => !e.Failed).Select(e => e.Info).ToArray();
         Skipped = _skipped.ToArray();
+        // Only change command order for automatic ticks. Keep UI topology,
+        // setup, explicit colors and shutdown in their original SDK order.
+        _mixedOrder = Devices.Any(device => !device.UniformColor) && Devices.Any(device => device.UniformColor)
+            ? _endpoints.OrderBy(endpoint => endpoint.Info.UniformColor).ToArray() : null;
         _directBytes = DirectSize();
     }
 
@@ -197,6 +231,11 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
 
     public ValueTask ApplyAsync(Rgb color, string[] excluded, HeaderPhase phase, CancellationToken cancellation) =>
         ApplyFrameAsync(color, excluded, phase, null, cancellation);
+
+    // Only automatic intermediate ticks may be coalesced. Explicit colors,
+    // changes to excluded zones and shutdown still drain through the normal path.
+    internal ValueTask ApplyAnimationAsync(Rgb color, string[] excluded, HeaderPhase phase,
+        CancellationToken cancellation) => ApplyFrameAsync(color, excluded, phase, null, cancellation, true);
 
     /// <summary>Address one known controller without sending a mode, color or blackout to its peers.</summary>
     public ValueTask ApplyDeviceAsync(string deviceId, Rgb color, CancellationToken cancellation)
@@ -207,7 +246,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ApplyFrameAsync(Rgb color, string[] excluded, HeaderPhase phase, string? deviceId,
-        CancellationToken cancellation)
+        CancellationToken cancellation, bool animation = false)
     {
         if (!IsAvailable) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
         // One writer per whole frame, taken before any shared buffer is assembled: a
@@ -218,6 +257,12 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             throw new InvalidOperationException("OpenRGB 输出必须依次发送。");
         try
         {
+            if (deviceId == null) ModePending = false;
+            if (deviceId == null && Volatile.Read(ref _resendReceiver) != 0 &&
+                Interlocked.Exchange(ref _resendReceiver, 0) != 0)
+                foreach (var endpoint in _endpoints)
+                    if (!endpoint.Failed && SteelSeriesUsb.CanResend(endpoint.Info) && !excluded.Contains(endpoint.Info.Id))
+                        endpoint.Last = null;
             if (_directBytes > 0 && excluded.Length == 0 && phase == HeaderPhase.None && deviceId == null)
             {
                 BeginRequest(_endpoints.Count);
@@ -229,8 +274,10 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 Interlocked.Exchange(ref _expecting, 0);
             }
             bool changed = false, wroteMode = false;
-            foreach (var endpoint in _endpoints)
+            var order = animation ? _mixedOrder : null;
+            for (int i = 0; i < _endpoints.Count; i++)
             {
+                var endpoint = order?[i] ?? _endpoints[i];
                 if (endpoint.Failed || deviceId != null && endpoint.Info.Id != deviceId) continue;
                 var disabled = excluded.Contains(endpoint.Info.Id);
                 var current = disabled ? Rgb.Black : color;
@@ -243,15 +290,26 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 }
                 if (endpoint.Info.UniformColor)
                 {
-                    // Hardware effects use a slower control path. Backpressure coalesces intermediate
-                    // animation frames while preserving the final intent. Blackout never waits here.
-                    long wait = _nextModeWrite - Environment.TickCount64;
+                    // Pixels have already gone out on a mixed animation. If the
+                    // 100 ms mode limit expires within one Windows timer tick,
+                    // use this gap rather than waiting for another whole frame.
+                    // Otherwise coalesce intermediate changes. Never delay black.
+                    long wait = _nextModeWrite - ModeClock();
                     if (!wroteMode && current != Rgb.Black && wait > 0)
-                        await Task.Delay((int)Math.Min(100, wait), cancellation).ConfigureAwait(false);
+                    {
+                        if (order != null && wait > 16 && endpoint.Last.HasValue && endpoint.Mask == mask &&
+                            ReferenceEquals(endpoint.LastExclusions, excluded))
+                        {
+                            ModePending = true;
+                            continue;
+                        }
+                        await Task.Delay((int)Math.Min(ModeIntervalMs, wait), cancellation).ConfigureAwait(false);
+                    }
                     wroteMode = true;
                 }
                 try
                 {
+                    long started = endpoint.Info.Delivery == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
                     foreach (var write in endpoint.Writes)
                     {
                         if (write.Once && endpoint.Last.HasValue) continue;
@@ -263,6 +321,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                         await SendAsync(endpoint.Index, write.Code, write.Body, cancellation).ConfigureAwait(false);
                         await AckAsync(endpoint.Index, write.Code, cancellation).ConfigureAwait(false);
                     }
+                    endpoint.Info.Delivery?.Written(started, animation);
                     endpoint.Last = current;
                     endpoint.Phase = test;
                     endpoint.LastExclusions = excluded;
@@ -272,7 +331,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 {
                     endpoint.Failed = true;
                     changed = true;
-                    _skipped.Add(new(endpoint.Info, e.Message));
+                    _skipped.Add(SkippedLight.Known(endpoint.Info, SkipCause.Rejected, e.Status));
                     if (deviceId != null) { Snapshot(); throw; }
                 }
                 catch
@@ -283,9 +342,9 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                     throw;
                 }
             }
-            if (wroteMode) _nextModeWrite = Environment.TickCount64 + 100;
+            if (wroteMode) _nextModeWrite = ModeClock() + ModeIntervalMs;
             if (changed) Snapshot();
-            if (Devices.Count == 0) throw new IOException("没有设备接受本次调色，请检查设备报告。");
+            if (Devices.Count == 0) throw new OutputIOException(OutputProblem.Rejected, "没有设备接受本次调色，请检查设备报告。");
         }
         finally
         {
@@ -371,7 +430,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 if (reply.Status != 0)
                 {
                     e.Failed = changed = true;
-                    _skipped.Add(new(e.Info, RejectionMessage(reply.Status)));
+                    _skipped.Add(SkippedLight.Known(e.Info, SkipCause.Rejected, reply.Status));
                 }
                 else
                 {
@@ -380,7 +439,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 }
             }
             if (changed) Snapshot();
-            if (Devices.Count == 0) throw new IOException("没有设备接受本次调色，请检查设备报告。");
+            if (Devices.Count == 0) throw new OutputIOException(OutputProblem.Rejected, "没有设备接受本次调色，请检查设备报告。");
         }
         catch (OperationCanceledException e) when (cancellation.IsCancellationRequested)
         {
@@ -402,8 +461,10 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             throw new InvalidOperationException("OpenRGB 输出必须依次发送。");
     }
 
-    private static string RejectionMessage(int status) => $"OpenRGB 拒绝了调色请求（代码 {status}）。";
-    private sealed class RejectedCommand(int status) : IOException(RejectionMessage(status));
+    private sealed class RejectedCommand(int status) : IOException(SkippedLight.Explain(SkipCause.Rejected, status))
+    {
+        internal int Status { get; } = status;
+    }
 
     private async ValueTask AckAsync(int index, int code, CancellationToken ct)
     {
@@ -548,7 +609,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             // that partial inventory, but leave the engine running for a fresh scan.
             if (id == 0 && (code is 100 or 101 or 103 && size == 0 ||
                 code == 102 && size is >= 11 and <= 65545))
-                throw new DeviceBusyException("OpenRGB 正在更新设备列表，稍后将自动重新连接。");
+                throw new DeviceBusyException("OpenRGB 正在更新设备列表，稍后将自动重新连接。", OutputProblem.SdkScanning);
             if (Version < 6 || code != 1150) return (id, code, size);
 
             // 1150 SignalUpdate may arrive before an ACK, after one, or while the
@@ -595,7 +656,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     public static LightDevice ParseController(byte[] bytes, out string? reason, int version = 1)
     {
         var parsed = OpenRgbController.Parse(bytes, version);
-        reason = parsed.Reason;
+        reason = parsed.Reason is { } cause ? SkippedLight.Explain(cause) : null;
         return parsed.Device;
     }
 

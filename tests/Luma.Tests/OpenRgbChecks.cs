@@ -12,6 +12,130 @@ internal static partial class OpenRgbChecks
         RegisterHeaders(test, asyncTest);
         RegisterAsusHeaders(test, asyncTest);
         RegisterGigabyteHeaders(test, asyncTest);
+        asyncTest("The final plateau reaches the slower mode once without replaying unchanged direct pixels", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var settings = new Preferences { Output = OutputKind.OpenRgb, SdkPort = peer.Port };
+            long tick = Environment.TickCount64 - 2000;
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var factory = new SdkFixture { ModeClock = () => Volatile.Read(ref tick) };
+            await using (var router = new OutputRouter(factory, report =>
+                { if (report.State == ConnectionState.Ready) ready.TrySetResult(); }))
+            {
+                router.Send(settings, Rgb.White);
+                await peer.Accept(Description(6, "Static"), Description(6, "Direct", type: 2));
+                await peer.Expect(1, 1101);
+                await peer.Expect(2, 1100);
+                await peer.Expect(2, 1050);
+                await ready.Task.WaitAsync(peer.Token);
+                True(!router.NeedsRepeat);
+                Interlocked.Add(ref tick, 25);
+                var held = new Rgb(10, 20, 30);
+                router.Send(settings, held, animation: true);
+                Equal(held.R, (await peer.Expect(2, 1050))[6]);
+                while (!router.NeedsRepeat) await Task.Delay(5, peer.Token);
+                Interlocked.Add(ref tick, 100);
+                router.Send(settings, held, animation: true);
+                Equal(held.R, (await peer.Expect(1, 1101))[^4]);
+                while (router.NeedsRepeat) await Task.Delay(5, peer.Token);
+                router.Send(settings, held, animation: true);
+            }
+            await peer.ExpectClosed();
+        });
+        asyncTest("A rate-limited uniform controller never stalls direct animation or swallows a final color", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var connect = OpenRgbOutput.ConnectAsync(peer.Port, peer.Token);
+            await peer.Accept(Description(6, "Static"), Description(6, "Direct", type: 2));
+            using var sdk = await connect;
+            long now = 1000;
+            sdk.ModeClock = () => now;
+            string[] exclude = [];
+            var first = sdk.ApplyAsync(Rgb.White, exclude, peer.Token);
+            await peer.Expect(1, 1101);
+            await peer.Expect(2, 1100);
+            await peer.Expect(2, 1050);
+            await first;
+            for (int i = 1; i <= 5; i++)
+            {
+                now += 25;
+                var color = new Rgb((byte)i, 34, 66);
+                var step = sdk.ApplyAnimationAsync(color, exclude, HeaderPhase.None, peer.Token);
+                Equal((byte)i, (await peer.Expect(2, 1050))[6]);
+                if (i == 4) Equal((byte)i, (await peer.Expect(1, 1101))[^4]);
+                await step;
+                Equal(i != 4, sdk.ModePending);
+            }
+            Equal(2L, sdk.Devices[0].Delivery!.Writes);
+            Equal(6L, sdk.Devices[1].Delivery!.Writes);
+            now += 100;
+            var settle = sdk.ApplyAsync(new Rgb(5, 34, 66), exclude, peer.Token);
+            Equal((byte)5, (await peer.Expect(1, 1101))[^4]);
+            await settle;
+            True(!sdk.ModePending);
+            now += 93;
+            var tail = sdk.ApplyAnimationAsync(new Rgb(6, 34, 66), exclude, HeaderPhase.None, peer.Token);
+            Equal((byte)6, (await peer.Expect(2, 1050))[6]);
+            Equal((byte)6, (await peer.Expect(1, 1101))[^4]);
+            await tail;
+            True(!sdk.ModePending);
+            Equal(4L, sdk.Devices[0].Delivery!.Writes);
+            Equal(7L, sdk.Devices[1].Delivery!.Writes);
+            True(sdk.Devices[1].Delivery!.Timing() is { Count: 5 } && sdk.Devices[0].Delivery!.Timing() == null);
+            var off = sdk.ApplyAsync(Rgb.Black, exclude, peer.Token);
+            Equal((byte)0, (await peer.Expect(1, 1101))[^4]);
+            Equal((byte)0, (await peer.Expect(2, 1050))[6]);
+            await off;
+        });
+        asyncTest("SteelSeries wireless SDK descriptor accepts transient colors, per-zone blackout and restore", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var connect = OpenRgbOutput.ConnectAsync(peer.Port, peer.Token);
+            await peer.Accept(Description(6, "Direct", type: 6, zones: 3, leds: 3,
+                location: @"HID: \\?\HID#VID_1038&PID_1838&MI_03#secret", vendor: "SteelSeries"));
+            using var sdk = await connect;
+            var mouse = sdk.Devices.Single();
+            Equal((ushort?)0x1838, mouse.SteelSeriesProduct);
+            Equal(DeviceClass.Mouse, mouse.Category);
+            Equal(3, mouse.Sections.Length);
+            foreach (int step in new[] { 0, 1, 2, 3 })
+            {
+                var color = step == 2 ? Rgb.Black : new Rgb(11, 32, 45);
+                var update = sdk.ApplyAsync(color, step == 1 ? [mouse.Sections[1].Id] : [], peer.Token);
+                if (step == 0) await peer.Expect(1, 1100);
+                var frame = await peer.Expect(1, 1050);
+                Equal(color.R, frame[6]);
+                Equal(step == 1 ? (byte)0 : color.R, frame[10]);
+                Equal(color.R, frame[14]);
+                await update;
+            }
+        });
+        asyncTest("Waking a receiver repeats only its mode and filtered pixels, never its MSI or RAM peers", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var join = OpenRgbOutput.ConnectAsync(peer.Port, peer.Token, localBoard: MsiModel);
+            await peer.Accept(MsiBoard([0, 20, 0, 0]), BoardOrRam(address: "0x71"),
+                Description(6, "Direct", type: 6, zones: 3, leds: 3, vendor: "SteelSeries",
+                    location: @"HID: \\?\HID#VID_1038&PID_1852&MI_03#private"));
+            using var sdk = await join;
+            string[] excluded = [sdk.Devices[2].Sections[1].Id];
+            var initial = sdk.ApplyAsync(Rgb.White, excluded, peer.Token);
+            for (int i = 1; i <= 3; i++)
+            {
+                await peer.Expect(i, 1100);
+                await peer.Expect(i, 1050);
+            }
+            await initial;
+            True(sdk.RequestReceiverRefresh() && sdk.RequestReceiverRefresh() && sdk.NeedsWrite);
+            var retry = sdk.ApplyAsync(Rgb.White, excluded, peer.Token);
+            await peer.Expect(3, 1100);
+            var frame = await peer.Expect(3, 1050);
+            await retry;
+            True(frame[6] == 255 && frame[10] == 0 && frame[14] == 255 && !sdk.NeedsWrite);
+            await sdk.ApplyAsync(Rgb.White, excluded, peer.Token);
+            sdk.Dispose();
+            await peer.ExpectClosed();
+        });
         test("LED fill preserves unaligned RGBX boundaries and clears every padding byte", () =>
         {
             foreach (int length in new[] { 0, 1, 7, 8, 9, 257, 4096 })
@@ -58,7 +182,7 @@ internal static partial class OpenRgbChecks
                 categories.Add(info.Device.Category);
             }
             Equal(21, categories.Count);
-            True(OpenRgbController.Parse(Description(6, "Direct", hidden: true), 6).Reason != null);
+            True(OpenRgbController.Parse(Description(6, "Direct", hidden: true), 6).Reason == SkipCause.Hidden);
         });
         test("Only safe fixed modes and fully supported zones emit temporary color commands", () =>
         {
@@ -136,70 +260,6 @@ internal static partial class OpenRgbChecks
             await ThrowsAsync<InvalidDataException>(() => EndToEnd(6, duplicate: true));
             await ThrowsAsync<InvalidDataException>(() => EndToEnd(6, badAck: true));
         });
-    }
-
-    private static void Text(BinaryWriter w, string text)
-    {
-        var bytes = Encoding.UTF8.GetBytes(text + '\0');
-        w.Write((ushort)bytes.Length);
-        w.Write(bytes);
-    }
-
-    private static byte[] ModeBytes(int v, string name, bool save = false)
-    {
-        using var buffer = new MemoryStream();
-        using var w = new BinaryWriter(buffer);
-        bool direct = name == "Direct";
-        Text(w, name);
-        if (v < 6) w.Write(19); // opaque value
-        w.Write((save ? 512 : 0) | (direct ? 32 : 64) | (v >= 3 ? 16 : 0));
-        w.Write(5); w.Write(8);
-        if (v >= 3) { w.Write(0); w.Write(100); }
-        w.Write(direct ? 0 : 2); w.Write(direct ? 0 : 3);
-        w.Write(6);
-        if (v >= 3) w.Write(84);
-        w.Write(0); w.Write(direct ? 1 : 2);
-        w.Write((ushort)0);
-        return buffer.ToArray();
-    }
-
-    private static byte[] Description(int v, string mode, int type = 1, bool hidden = false,
-        int zones = 0, bool autoSave = false, bool effectsOnly = false, int leds = 2)
-    {
-        using var buffer = new MemoryStream();
-        using var w = new BinaryWriter(buffer);
-        w.Write(0); w.Write(type);
-        foreach (var s in new[] { "Desk", "Fixture", "", "0.9", "identifier", "slot" }) Text(w, s);
-        w.Write((ushort)1); w.Write(0); w.Write(ModeBytes(v, mode, autoSave));
-        w.Write((ushort)Math.Max(zones, 1));
-        for (int i = 0; i < Math.Max(zones, 1); i++)
-        {
-            Text(w, $"Zone {i}"); w.Write(1); w.Write(1); w.Write(Math.Max(32, leds));
-            w.Write(effectsOnly ? 30 : zones == 0 ? leds : 1);
-            w.Write((ushort)0);
-            if (v >= 4)
-            {
-                w.Write((ushort)1); Text(w, "segment"); w.Write(0); w.Write(0); w.Write(1);
-                if (v >= 6) { w.Write((ushort)12); w.Write(1); w.Write(1); w.Write(0); w.Write(0); }
-            }
-            if (v >= 5) w.Write(effectsOnly ? 1 : 0);
-            if (v >= 6)
-            {
-                w.Write(-1);
-                w.Write((ushort)(zones == 0 ? 0 : 1));
-                if (zones > 0) w.Write(ModeBytes(v, "Fixed", autoSave && i == 0));
-                Text(w, "灯带");
-            }
-        }
-        w.Write((ushort)leds);
-        for (int i = 0; i < leds; i++) { Text(w, "RGB"); if (v < 6) w.Write(i); }
-        w.Write((ushort)leds);
-        for (int i = 0; i < leds; i++) w.Write(0);
-        if (v >= 5) { w.Write((ushort)1); Text(w, "Label"); w.Write(hidden ? 8 : 1); }
-        if (v >= 6) { Text(w, "书桌"); w.Write(3); w.Write("{}\0"u8); }
-        var bytes = buffer.ToArray();
-        BitConverter.GetBytes(bytes.Length).CopyTo(bytes, 0);
-        return bytes;
     }
 
     private enum GroupTest
@@ -427,6 +487,7 @@ internal static partial class OpenRgbChecks
                     await update;
                     Equal(rejected ? 1 : 2, sdk.Devices.Count);
                     Equal(rejected ? 1 : 0, sdk.Skipped.Count);
+                    if (rejected) True(sdk.Skipped.Single() is { Cause: SkipCause.Rejected, Code: 3 });
                     True(sdk.IsAvailable);
                     await sdk.ApplyAsync(Rgb.Black, [], ct);
                     var next = sdk.ApplyAsync(start, [], ct);
@@ -542,7 +603,9 @@ internal static partial class OpenRgbChecks
             while (sdk.IsAvailable) await Task.Delay(5, ct);
             await ThrowsAsync<IOException>(async () => await sdk.ApplyAsync(Rgb.Black, [], ct));
         }
-        if (reject) True(sdk.Skipped[0].Reason.Contains("代码 3"));
-        if (malformed) True(sdk.Skipped[0].Reason.Contains("不兼容"));
+        if (reject) True(sdk.Skipped[0] is { Cause: SkipCause.Rejected, Code: 3 } &&
+            sdk.Skipped[0].Reason.Contains("代码 3"));
+        if (malformed) True(sdk.Skipped[0].Cause == SkipCause.InvalidDescriptor &&
+            sdk.Skipped[0].Reason.Contains("不兼容"));
     }
 }

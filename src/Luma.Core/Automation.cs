@@ -19,17 +19,25 @@ public static class Effects
 {
     private static double Period(Scene scene) => 16 * Math.Pow(.1, (scene.Speed - 1) / 99d);
 
-    // A slow fade doesn't need 20 USB and GPU updates every second. Use its peak RGB
-    // channel slope to keep the sampling step near two levels, bounded to 8–20 Hz.
+    // Whole-light luminance changes expose steps much more than hue shifts.
+    // Windows can round a 50 ms one-shot up to ~62 ms. Sample fast ramps
+    // more often without asking Windows to change the global timer resolution.
     public static TimeSpan Interval(Scene scene, int level)
     {
         var first = scene.Color;
         var last = scene.Secondary;
+        if (scene.Effect == Effect.Breathe)
+        {
+            double slope = Math.Max(first.R, Math.Max(first.G, first.B)) * .92 * Math.PI * level / 100 / Period(scene);
+            return TimeSpan.FromMilliseconds(slope switch
+            {
+                < 18 => 45, < 95 => 30, _ => 20
+            });
+        }
         var delta = scene.Effect switch
         {
             Effect.Fade => Math.Max(Math.Abs(first.R - last.R),
                 Math.Max(Math.Abs(first.G - last.G), Math.Abs(first.B - last.B))) * Math.PI,
-            Effect.Breathe => Math.Max(first.R, Math.Max(first.G, first.B)) * .92 * Math.PI,
             Effect.Spectrum => 6 * 255 * .8,
             _ => 0
         };

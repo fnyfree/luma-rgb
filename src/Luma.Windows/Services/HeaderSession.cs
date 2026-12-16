@@ -59,7 +59,8 @@ internal sealed partial class Session
     internal void ConfigureHeaders(string deviceId, HeaderLength[] lengths)
     {
         var board = ConfigurableBoards(Report).FirstOrDefault(d => d.Id == deviceId);
-        if (!CanConfigureHeaders || board == null || !OpenRgbOutput.MatchesHeaders(board, lengths))
+        if (!CanConfigureHeaders || board == null || Settings.PreserveMsiBoard == true && board.Detail == "MSI" ||
+            !OpenRgbOutput.MatchesHeaders(board, lengths))
         {
             Inform("接口可能已改变或正忙，请稍后重新打开灯口设置。");
             return;
@@ -128,6 +129,7 @@ internal sealed partial class Session
             _headerStart = Stopwatch.GetTimestamp();
         }
         HeaderTest = start ? HeaderPhase.Colors : HeaderPhase.None;
+        Record(new(LogArea.HeaderTest, start ? LogState.Colors : LogState.Closed));
         // Refresh the schedule first so the diagnostic phase carries its own deadline
         // from this very moment, then publish the phase to the outputs.
         UpdateTimers();
@@ -151,6 +153,7 @@ internal sealed partial class Session
             TestPhase(Stopwatch.GetElapsedTime(_headerStart));
         if (HeaderTest == next) return false;
         HeaderTest = next;
+        Record(new(LogArea.HeaderTest, next == HeaderPhase.Dark ? LogState.Dark : LogState.Closed));
         DevicesChanged?.Invoke();
         return true;
     }

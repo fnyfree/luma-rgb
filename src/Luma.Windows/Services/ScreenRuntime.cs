@@ -30,6 +30,8 @@ internal sealed record ScreenReport(bool Found, bool Connected, string Message, 
     ClipInfo? Clip = null, int Position = 0, bool Ended = false)
 {
     internal static ScreenReport Initial => new(false, false, "正在检查水冷屏…", default);
+    // Only the tray records transitions. Never serialize a separate event with each preview.
+    internal LogEvent? Diagnostic { get; init; }
 }
 
 internal sealed record ScreenRequest(ScreenSettings Options, string Folder, bool AllowOutput,
@@ -74,6 +76,8 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     private long _minute = -1, _nextSensor, _nextFind, _nextTry, _nextConflict, _generation = -1, _seek = -1;
     private bool _found, _other, _wanted;
     private string? _error;
+    private LogEvent _failure;
+    private LogArea _stage;
     private string _panelLabel = "";
     internal int Frames { get; private set; }
     internal int Renders { get; private set; }
@@ -111,11 +115,13 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                 long now = Environment.TickCount64;
                 try
                 {
+                    _stage = LogArea.Display;
                     int interval = Process(request, now);
                     delay = Math.Max(1, interval - (int)Math.Min(60000, Environment.TickCount64 - now));
                 }
                 catch (Exception e) when (!_closing && e is not (StackOverflowException or AccessViolationException))
                 {
+                    _failure = LogEvent.Failure(_stage, e);
                     ReleasePanel();
                     CloseClip();
                     _background.Clear();
@@ -240,6 +246,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
 
         int index = -1, position = 0;
         bool ended = false;
+        _stage = LogArea.ScreenMedia;
         if (opt.Face == ScreenFace.Motion && opt.ClipHash != null)
         {
             if (_clip?.Info.Hash != opt.ClipHash)
@@ -315,7 +322,12 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         if (_reported.Found == _found && _reported.Connected == connected && _reported.Message == message &&
             _reported.Sensors == sample && _reported.Preview == preview && _reported.Clip == clip &&
             _reported.Position == position && _reported.Ended == ended) return;
-        _reported = new(_found, connected, message, sample, preview, clip, position, ended);
+        var diagnostic = _error != null && message == _error ? _failure :
+            new LogEvent(LogArea.Display, !_found ? LogState.Missing :
+                _pending?.AllowOutput == false ? LogState.Preview : !_wanted ? LogState.Disabled :
+                _other ? LogState.Trcc : !connected ? LogState.Searching :
+                _brightness == 0 ? LogState.Dark : LogState.Written);
+        _reported = new(_found, connected, message, sample, preview, clip, position, ended) { Diagnostic = diagnostic };
         _notify(_reported);
     }
 
@@ -333,6 +345,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
 
     private void Transfer(IScreenPanel panel, byte[] packet, long tick)
     {
+        _stage = LogArea.ScreenWrite;
         var start = Stopwatch.GetTimestamp();
         panel.Display(packet, _stop.Token);
         _refresh.Sent(tick);

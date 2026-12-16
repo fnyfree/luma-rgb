@@ -19,7 +19,7 @@ internal static class Worker
     private sealed class Backend : IOutputFactory
     {
         internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError, BatchTimeout, AbortAsInvalidData,
-            FailDisposal, FailDisposalAsCom, FailDisposalAsTimeout;
+            FailDisposal, FailDisposalAsCom, FailDisposalAsTimeout, ReservedBoard;
         internal int Opens, Disposals, Conflicts;
         internal readonly ConcurrentQueue<Rgb> Colors = [];
         internal readonly ConcurrentQueue<HeaderPhase> Phases = [];
@@ -46,7 +46,9 @@ internal static class Worker
 
         private sealed class Output(Backend parent) : IHeaderOutput
         {
-            public IReadOnlyList<LightDevice> Devices { get; } = [new("a", "Test", "Mock", 2)];
+            public IReadOnlyList<LightDevice> Devices { get; } = parent.ReservedBoard ? [] : [new("a", "Test", "Mock", 2)];
+            public IReadOnlyList<SkippedLight> Skipped { get; } = parent.ReservedBoard ?
+                [SkippedLight.Known(new("b", "Board", "MSI", 0, DeviceClass.Motherboard), SkipCause.ReservedMsi)] : [];
             public string Description => "Mock";
             public bool IsAvailable => true;
             public ValueTask ApplyAsync(Rgb color, string[] excluded, HeaderPhase phase, CancellationToken cancellation)
@@ -115,6 +117,73 @@ internal static class Worker
     public static void Register(Action<string, Func<Task>> test)
     {
         var settings = new Preferences();
+        test("An intentionally reserved MSI-only connection stays idle without polling the board, flashing or retrying", async () =>
+        {
+            var b = new Backend { ReservedBoard = true };
+            var reserved = settings with { Output = OutputKind.OpenRgb, PreserveMsiBoard = true };
+            await using (var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time))
+            {
+                worker.Send(reserved, Rgb.Black);
+                await Until(() => b.Reports.Any(r => r is { State: ConnectionState.Paused, Fault: null } &&
+                    r.Skipped.Single().Cause == SkipCause.ReservedMsi));
+                b.Time.Advance(30);
+                worker.Send(reserved, new(1, 3, 5), animation: true);
+                await Until(() => b.Conflicts == 2);
+                worker.Send(reserved, Rgb.Black);
+            }
+            Equal(1, b.Opens);
+            Equal(1, b.Disposals);
+            True(b.Colors.IsEmpty && b.Reports.All(r => r.Fault == null));
+        });
+        test("A stable animated route observes timed conflict checks, refresh, pause, preview and the last blackout", async () =>
+        {
+            var routes = new Routes { SkipBoard = true };
+            var time = new FakeTime();
+            var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            try
+            {
+                router.Send(settings, Rgb.White);
+                await Until(() => routes.Gpu.Colors.Count == 1);
+                for (byte i = 1; i <= 12; i++)
+                {
+                    router.Send(settings, new Rgb(i, 0, 12), animation: true);
+                    await Until(() => routes.Gpu.Colors.Count == i + 1);
+                }
+                Equal(1, routes.Scans);
+                Equal(1, routes.Gpu.Opens);
+                var previous = routes.Gpu.Colors.Count;
+                routes.Signal = true;
+                time.Advance(3);
+                router.Send(settings, Rgb.White, animation: true);
+                await Until(() => routes.Gpu.Disposals == 1);
+                Equal(previous, routes.Gpu.Colors.Count);
+                routes.Signal = false;
+                time.Advance(1);
+                router.Send(settings, Rgb.White, animation: true);
+                await Until(() => routes.Gpu.Colors.Count == previous + 1);
+                using (await router.PauseAsync("pause", default))
+                {
+                    router.Send(settings, new Rgb(15, 22, 33), animation: true);
+                    Equal(previous + 1, routes.Gpu.Colors.Count);
+                }
+                await Until(() => routes.Gpu.Colors.Count == previous + 2);
+                Equal(new Rgb(15, 22, 33), routes.Gpu.Colors.Last());
+                router.Send(settings, Rgb.White, refresh: true);
+                await Until(() => routes.Gpu.Opens == 4 && routes.Gpu.Colors.Count == previous + 3);
+                var preview = settings with { Output = OutputKind.Preview };
+                router.Send(preview, Rgb.Black);
+                router.Send(preview, Rgb.White, animation: true);
+                await Until(() => routes.Gpu.Disposals == 4);
+                Equal(previous + 3, routes.Gpu.Colors.Count);
+                router.Send(settings, Rgb.White);
+                await Until(() => routes.Gpu.Colors.Count == previous + 4);
+                for (int i = 0; i < 5000; i++) router.Send(settings, new Rgb((byte)i, 123, 76), animation: true);
+                router.Send(settings, Rgb.Black);
+            }
+            finally { await router.DisposeAsync(); }
+            Equal(0, routes.Board.Opens);
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+        });
         test("Direct ARGB receives diagnostic phases while the independent GPU keeps its color", async () =>
         {
             var routes = new Routes();
@@ -256,6 +325,11 @@ internal static class Worker
             router.Send(settings, Rgb.White);
             await Until(() => routes.Reports.Any(r => r.State == ConnectionState.Ready && r.Devices.Count == 1 &&
                 r.Sources.Any(s => s.Kind == OutputKind.Colorful && s.State == ConnectionState.Unavailable)));
+            var partial = routes.Reports.Last();
+            True(partial.Sources.Single(s => s.Kind == OutputKind.Colorful) is
+                { Devices: 0, Activity: { Writes: 0, Failures: 1 },
+                    Fault: { Stage: OutputStage.Write, Problem: OutputProblem.Io, RetrySeconds: 8 } });
+            True(partial.Sources.Single(s => s.Kind == OutputKind.Aura) is { Devices: 1, Fault: null });
             router.Send(settings, Rgb.Black);
             await Until(() => routes.Board.Colors.Count == 2);
             Equal(Rgb.Black, routes.Board.Colors.Last());
@@ -263,6 +337,8 @@ internal static class Worker
             time.Advance(9);
             router.Send(settings, Rgb.Black);
             await Until(() => routes.Reports.Any(r => r.Devices.Count == 2));
+            True(routes.Reports.Last().Sources.All(s => s is { Fault: null, Devices: 1 }));
+            True(routes.Reports.Last().Sources.Single(s => s.Kind == OutputKind.Colorful).Activity is { Writes: 1, Failures: 1 });
             Equal(1, routes.Board.Opens);
             Equal(Rgb.Black, routes.Gpu.Colors.Single());
         });
@@ -481,6 +557,7 @@ internal static class Worker
             await using var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
             worker.Send(settings, Rgb.White);
             await Until(() => b.Reports.Any(s => s.State == ConnectionState.Paused));
+            True(b.Reports.Last().Fault is { Stage: OutputStage.Conflict, Problem: OutputProblem.Busy, RetrySeconds: 2 });
             Equal(0, b.Opens);
             b.Busy = false;
             b.Time.Advance(9);
@@ -504,6 +581,7 @@ internal static class Worker
                 b.BatchTimeout = true;
                 worker.Send(scene, new Rgb(25, 50, 75));
                 await Until(() => b.Reports.Any(r => r.State == ConnectionState.Unavailable));
+                True(b.Reports.Last().Fault is { Stage: OutputStage.Write, Problem: OutputProblem.BatchTimeout, RetrySeconds: 1 });
                 b.Time.Advance(1);
                 b.BatchTimeout = false;
                 worker.Send(scene, Rgb.Black);

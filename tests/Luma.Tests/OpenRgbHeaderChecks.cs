@@ -6,8 +6,70 @@ namespace Luma.Tests;
 
 internal static partial class OpenRgbChecks
 {
+    private sealed class SdkFixture : IOutputFactory
+    {
+        public Func<long>? ModeClock { get; init; }
+        public string? Conflict(OutputKind kind) => null;
+        public async Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken token)
+        {
+            var sdk = await OpenRgbOutput.ConnectAsync(settings.SdkPort, token, localBoard: MsiModel);
+            if (ModeClock != null) sdk.ModeClock = ModeClock;
+            return sdk;
+        }
+    }
+
     private static void RegisterHeaders(Action<string, Action> test, Action<string, Func<Task>> asyncTest)
     {
+        asyncTest("Mystic Light reservation never selects, resizes, colors or blacks out the board alongside RAM", async () =>
+        {
+            foreach (var board in new[] { MsiBoard(), MsiBoard([0, 20, 0, 15]) })
+            {
+                using var peer = new HeaderPeer();
+                var join = OpenRgbOutput.ConnectAsync(peer.Port, peer.Token, localBoard: MsiModel, preserveMsiBoard: true);
+                await peer.Accept(board, BoardOrRam(address: "0x71"));
+                using var sdk = await join;
+                True(!sdk.OnlyMemory && !sdk.ExcludesMotherboards && sdk.Devices.Single().Category == DeviceClass.Memory);
+                True(sdk.Skipped.Single() is { Cause: SkipCause.ReservedMsi, Device.Headers.Length: 0 });
+                await ThrowsAsync<IOException>(() => sdk.ApplyDeviceAsync(sdk.Skipped[0].Device.Id, Rgb.White, peer.Token).AsTask());
+                var lit = sdk.ApplyAsync(Rgb.White, [], HeaderPhase.Colors, peer.Token);
+                await peer.Expect(2, 1100);
+                await peer.Expect(2, 1050);
+                await lit;
+                var off = sdk.ApplyAsync(Rgb.Black, [], peer.Token);
+                Equal((byte)0, (await peer.Expect(2, 1050))[6]);
+                await off;
+            }
+        });
+        asyncTest("Routed SDK 6 diagnostics keep the firmware layout when five peers accept a frame or all are skipped", async () =>
+        {
+            foreach (int count in new[] { 5, 0 })
+            {
+                using var peer = new HeaderPeer();
+                var observed = new TaskCompletionSource<DeviceReport>(TaskCreationOptions.RunContinuationsAsynchronously);
+                await using var router = new OutputRouter(new SdkFixture(), r =>
+                {
+                    if (r.State != ConnectionState.Searching) observed.TrySetResult(r);
+                });
+                router.Send(new Preferences { Output = OutputKind.OpenRgb, SdkPort = peer.Port }, Rgb.White);
+                await peer.Accept([MsiBoard(), .. Enumerable.Range(0, count).Select(i => BoardOrRam(address: $"0x7{i}"))]);
+                for (int i = 2; i <= count + 1; i++)
+                {
+                    await peer.Expect(i, 1100);
+                    await peer.Expect(i, 1050);
+                }
+                var report = await observed.Task.WaitAsync(peer.Token);
+                var source = report.Sources.Single();
+                Equal(OutputKind.OpenRgb, source.Kind);
+                Equal(6, source.SdkVersion);
+                Equal(count, source.Devices);
+                Equal(1, source.Skipped);
+                True(report.Skipped.Single() is { Cause: SkipCause.InactiveHeaders, Device.Headers.Length: 4 });
+                True(count == 5 ? source is { State: ConnectionState.Ready, Fault: null } :
+                    source is { State: ConnectionState.Unavailable, Fault: { Stage: OutputStage.Enumerate,
+                        Problem: OutputProblem.AllSkipped, RetrySeconds: 8 } });
+                if (count == 0) await peer.ExpectClosed();
+            }
+        });
         test("ENE DIMM identity distinguishes the two controllers without exposing the bus path", () =>
         {
             var a = OpenRgbOutput.ParseController(BoardOrRam(address: "0x71"), out _, 6);
@@ -153,6 +215,7 @@ internal static partial class OpenRgbChecks
             using var sdk = await connect;
             True(!sdk.OnlyMemory && !sdk.ExcludesMotherboards && sdk.Devices.Single().Category == DeviceClass.Memory);
             Equal(4, sdk.Skipped.Single().Device.Headers.Length);
+            Equal(SkipCause.InactiveHeaders, sdk.Skipped.Single().Cause);
             var frame = sdk.ApplyAsync(Rgb.White, [], HeaderPhase.Colors, peer.Token);
             await peer.Expect(2, 1100);
             await peer.Expect(2, 1050);

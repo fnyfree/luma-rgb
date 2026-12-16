@@ -117,6 +117,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
                 .Select(s => HardwareSummary.Mode(s.Kind)))
             : report.Message;
         _stack.Children.Add(Card(Row(report.State == ConnectionState.Ready ? "Check" : "Info", title, subtitle, combo)));
+        AddMsiControl();
 
         if (_machine is { Aura: true, SavedAura: AuraPreset.Dark })
         {
@@ -154,6 +155,16 @@ internal sealed partial class DevicesPage : UserControl, IPage
 
         if (!Model.IsPreviewSession) AddHeaderControls(report);
 
+        if (!Model.IsPreviewSession && report.Devices.Any(SteelSeriesUsb.CanResend))
+        {
+            var resend = Button("重发灯效", "Refresh", Model.RefreshReceiver);
+            resend.IsEnabled = Model.State.IsLit && !Model.ChangingHeaders && Model.HeaderTest == HeaderPhase.None &&
+                Model.Engine?.Busy != true && report.Devices.Any(d => SteelSeriesUsb.CanResend(d) &&
+                    !Settings.Excluded.Contains(d.Id));
+            _stack.Children.Add(Card(Row("Plug", "赛睿  ·  2.4 GHz 接收器",
+                "唤醒外设后仍未变色，可单独重发当前灯效。", resend), new(17, 12, 17, 12)));
+        }
+
         if (report.State == ConnectionState.Ready)
         {
             foreach (var item in report.Sources.Where(s => s.State is ConnectionState.Paused or ConnectionState.Unavailable))
@@ -178,6 +189,37 @@ internal sealed partial class DevicesPage : UserControl, IPage
         DeviceClass.Storage => "Drive", DeviceClass.Accessory => "Plug", DeviceClass.Virtual => "Virtual",
         _ => "Light"
     };
+
+    private bool SdkHasMsiBoard => Model.Report.Devices.Concat(Model.Report.Skipped.Select(s => s.Device))
+        .Any(d => d is { Detail: "MSI", Category: DeviceClass.Motherboard });
+
+    private bool MysticPresent => _machine?.IsMsi == true || SdkHasMsiBoard;
+
+    private bool UsesExternalSdk => SdkHasMsiBoard ||
+        Model.Report.Sources.Any(s => s.Kind == OutputKind.OpenRgb && s.SdkVersion > 0) ||
+        _components is { OtherEngine: true } or { Service: OutputFactory.ServiceState.Running };
+
+    private bool KeepMystic => Settings.PreserveMsiBoard ?? (_machine is { } machine &&
+        (machine.CommonMystic || OpenRgbOutput.HasCommonMsiLayout(machine.Board)) &&
+        (Model.Engine?.Running == true || !Model.IsPackaged && !UsesExternalSdk));
+
+    private void AddMsiControl()
+    {
+        if (!MysticPresent || Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb)) return;
+        bool owned = Model.Engine?.Running == true;
+        bool keep = KeepMystic;
+        const string label = "由微星控制主板灯光";
+        var toggle = Switch(label, keep, on =>
+        {
+            _probe = null;
+            Model.Set(Settings with { PreserveMsiBoard = on });
+        });
+        toggle.IsEnabled = !Model.IsPreviewSession && !owned && !Model.ChangingHeaders && !Working;
+        string detail = owned ? "要切换控制方式，请先停止本次扩展引擎。" :
+            keep ? "Luma 跳过微星主板，其他灯区照常同步。已熄灭时在 Mystic Light 重选灯效。" :
+            "OpenRGB 可接管主板。若灯口为 0 颗，扫描时灯光可能熄灭。";
+        _stack.Children.Add(Card(Row("Chip", label, detail, toggle), new(17, 12, 17, 12)));
+    }
 
     private Border Zone(LightDevice device)
     {
@@ -283,7 +325,13 @@ internal sealed partial class DevicesPage : UserControl, IPage
             var device = skipped.Device;
             if (Session.IsInactiveBoard(device)) continue;
             Add(DeviceIcon(device.Category), HardwareSummary.Category(device.Category) + "  ·  " + device.Name,
-                "OpenRGB  ·  " + skipped.Reason);
+                skipped.Reason);
+        }
+        foreach (var port in machine.SteelSeries)
+        {
+            if (report.Devices.Any(d => d.SteelSeriesProduct == port.Product) ||
+                report.Skipped.Any(s => s.Device.SteelSeriesProduct == port.Product)) continue;
+            Add("Plug", port.Label, HardwareSummary.SteelStatus(port, report));
         }
         if (machine.Memory.Length != 0 && !report.Devices.Any(d => d.Category == DeviceClass.Memory))
         {
@@ -299,6 +347,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
         if ((machine.Aura || machine.Board.Length > 0) &&
             !report.Devices.Concat(report.Skipped.Select(s => s.Device)).Any(d => d.Category == DeviceClass.Motherboard))
             Add("Chip", "主板  ·  " + machine.Board, machine.Aura ? "ASUS Aura USB" :
+                machine.IsMsi && KeepMystic ? "由微星控制主板灯光" :
                 "尚未取得主板灯控。可在「硬件扩展」检查 OpenRGB。");
         int indirect = report.Devices.Count(d => d.Category == DeviceClass.Graphics && d.PciDevice == null);
         foreach (var gpu in machine.Adapters.Where(g => !g.IsIntegrated).OrderByDescending(a => a.IsColorful))
@@ -351,8 +400,8 @@ internal sealed partial class DevicesPage : UserControl, IPage
         {
             using var timeout = new CancellationTokenSource(6500);
             using var sdk = await OpenRgbOutput.ConnectAsync(port, timeout.Token, allowEmpty: true,
-                localBoard: _machine?.Board ?? Inventory.BoardProduct());
-            Model.Record(new(LogArea.Sdk, LogState.Ok, Devices: sdk.Devices.Count, Skipped: sdk.Skipped.Count));
+                localBoard: _machine?.Board ?? Inventory.BoardProduct(), preserveMsiBoard: Settings.PreserveMsiBoard == true);
+            foreach (var entry in LogEvent.Probe(sdk.Version, sdk.Devices, sdk.Skipped)) Model.Record(entry);
             var labels = string.Join("、", sdk.Devices.Take(5).Select(d =>
                 HardwareSummary.DisplayName(d, null, null)).Select(n => n.Length > 64 ? n[..64] : n));
             if (port == Settings.SdkPort)

@@ -17,11 +17,60 @@ internal sealed record DisplayAdapter(string Name, uint Device, uint Subsystem)
 internal sealed record Inventory(string Board, MemoryModule[] Memory, DisplayAdapter[] Adapters, bool Aura)
 {
     internal AuraPreset SavedAura { get; init; }
+    internal bool CommonMystic { get; init; }
+    internal bool IsMsi => CommonMystic || Board.Contains("(MS-", StringComparison.OrdinalIgnoreCase);
+    internal SteelSeriesPort[] SteelSeries { get; init; } = [];
+
+    // Used only on the devices page or an explicit log refresh. Reading the
+    // PnP collection names requires no device handles or reports to a receiver.
+    internal Inventory WithUsb(string[] paths, ushort[]? lampProducts)
+    {
+        var products = new Dictionary<ushort, bool>();
+        bool common = false;
+        const string prefix = @"\\?\hid#vid_0db0&pid_0076";
+        foreach (var path in paths)
+        {
+            if (path.Length > prefix.Length && path[prefix.Length] is '#' or '&' &&
+                path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) common = true;
+            if (SteelSeriesUsb.Product(path) is not ushort pid) continue;
+            var hardware = path.AsSpan(8);
+            int end = hardware.IndexOf('#');
+            if (end > 0) hardware = hardware[..end];
+            products[pid] = products.GetValueOrDefault(pid) ||
+                hardware.Contains("&mi_03", StringComparison.OrdinalIgnoreCase);
+        }
+        return this with
+        {
+            CommonMystic = common,
+            SteelSeries = products.OrderBy(p => p.Key).Take(24)
+                .Select(p => new SteelSeriesPort(p.Key, p.Value, lampProducts?.Contains(p.Key))).ToArray()
+        };
+    }
+
+    internal Inventory RefreshUsb()
+    {
+        string[] paths;
+        try { paths = AuraHid.PresentPaths(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        { return this; }
+        ushort[]? lamps = null;
+        if (paths.Any(p => SteelSeriesUsb.Product(p).HasValue))
+        {
+            try
+            {
+                using var timeout = new CancellationTokenSource(800);
+                lamps = LampNative.Find(timeout.Token).Select(d => SteelSeriesUsb.Product(d.Id))
+                    .OfType<ushort>().ToArray();
+            }
+            catch (Exception e) when (e is COMException or IOException or OperationCanceledException or UnauthorizedAccessException) { }
+        }
+        return WithUsb(paths, lamps);
+    }
 
     // Only the device page needs the optional vendor hint. No watcher or extra tray polling.
     internal static Inventory ForDevices()
     {
-        var inventory = Read();
+        var inventory = Read().RefreshUsb();
         return inventory.Aura && OutputFactory.Service("LightingService") == OutputFactory.ServiceState.Running
             ? inventory with { SavedAura = AuraProfile.Read().Preset } : inventory;
     }
@@ -104,4 +153,10 @@ internal sealed record Inventory(string Board, MemoryModule[] Memory, DisplayAda
     private static extern bool EnumDisplayDevicesW(string? device, uint index, ref Display display, uint flags);
     [DllImport("kernel32.dll")]
     private static extern uint GetSystemFirmwareTable(uint provider, uint table, [Out] byte[]? buffer, uint length);
+}
+
+internal sealed record SteelSeriesPort(ushort Product, bool Interface3, bool? LampArray)
+{
+    internal string? Receiver => SteelSeriesUsb.Receiver(Product);
+    internal string Label => "赛睿  ·  " + (Receiver ?? "USB 外设") + $"  ·  1038:{Product:X4}";
 }
