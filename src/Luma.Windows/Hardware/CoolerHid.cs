@@ -137,7 +137,11 @@ internal sealed class CoolerHid : IScreenPanel
         if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2 || frame[12] != 2)
             throw new InvalidDataException("屏幕画面长度或类型不匹配。");
         if (_window is { Usable: false }) _window = null;
-        if (!_sequential && SupportsWindow(Model, Variant) && FrameWindow.CanOpen())
+        // Reclaim before the serial short-circuit: retired windows must be released as
+        // soon as their stuck operations complete, even after the process has been pinned
+        // to single reports by a real refusal.
+        FrameWindow.Reclaim();
+        if (!_sequential && SupportsWindow(Model, Variant) && FrameWindow.HasRoom())
         {
             try
             {
@@ -210,30 +214,33 @@ internal sealed class CoolerHid : IScreenPanel
             catch { Dispose(); throw; }
         }
 
-        // A queued window may open when the retire limit has room. This is local
-        // throttling, never a device verdict: while it fails, Display simply uses the
-        // serial path and retries grouping on a later frame.
-        internal static bool CanOpen()
+        // Frees every retired window whose stuck operations have all completed. Runs on
+        // each frame, serial ones included, so completed windows never linger.
+        internal static void Reclaim() => ReclaimCore();
+
+        // A queued window may open when the retire limit has room. While it does not,
+        // Display simply uses the serial path and retries grouping on a later frame:
+        // local throttling, never a device verdict.
+        internal static bool HasRoom()
         {
-            lock (_retired)
-            {
-                ReclaimCore();
-                return _retired.Count < PendingLimit;
-            }
+            lock (_retired) return _retired.Count < PendingLimit;
         }
 
         // Each stuck operation signals its event as the driver finally completes it.
         // Once every event of a retired window has fired, its resources are released.
         private static void ReclaimCore()
         {
-            for (int i = _retired.Count - 1; i >= 0; i--)
+            lock (_retired)
             {
-                var window = _retired[i];
-                bool done = true;
-                for (int j = 0; done && j < window._issued; j++) done = window._events[j].WaitOne(0);
-                if (!done) continue;
-                _retired.RemoveAt(i);
-                window.Release();
+                for (int i = _retired.Count - 1; i >= 0; i--)
+                {
+                    var window = _retired[i];
+                    bool done = true;
+                    for (int j = 0; done && j < window._issued; j++) done = window._events[j].WaitOne(0);
+                    if (!done) continue;
+                    _retired.RemoveAt(i);
+                    window.Release();
+                }
             }
         }
 

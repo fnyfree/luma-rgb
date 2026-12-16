@@ -216,7 +216,6 @@ public sealed class OutputWorker : IAsyncDisposable
             {
                 if (Volatile.Read(ref _discard) != 0) break;
                 var settings = request.Settings;
-                var now = _time.GetUtcNow();
                 if (prior is not Request old || !ConnectedTo(old, request))
                 {
                     Reset();
@@ -232,6 +231,9 @@ public sealed class OutputWorker : IAsyncDisposable
                 // once despite the retry cooldown — bounded by the pump's own stop deadline —
                 // because silently skipping it would leave the hardware lit after exit.
                 bool lastFrame = _frames.Reader.Completion.IsCompleted && !_frames.Reader.TryPeek(out _);
+                // Read the clock only after the frame is classified: checks key off this
+                // counter to know a frame has passed the last-frame decision point.
+                var now = _time.GetUtcNow();
                 if (settings.Output == OutputKind.Preview) { stashed = null; continue; }
                 if (now < retryAt && !lastFrame)
                 {

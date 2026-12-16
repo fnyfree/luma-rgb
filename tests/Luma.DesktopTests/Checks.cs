@@ -397,6 +397,7 @@ internal static class Checks
         OutputClockChecks.SessionDeadlines(Require);
         OutputClockChecks.HeaderTestFrames(Require);
         OutputClockChecks.IdleOverride(Require);
+        OutputClockChecks.LapsedOverride(Require);
         CheckActivity();
         SnapshotChecks.Run();
         Require(true, "lighting conflict detection validates Windows process records and rejects partial snapshots");

@@ -25,6 +25,8 @@ internal sealed partial class Session : IAsyncDisposable
     private bool _started;
     private bool _disposed;
     private DateTime _lastMinute;
+    // The override deadline of the current state snapshot, captured at evaluation time.
+    private DateTime? _stateOverrideEnds;
 
     public Preferences Settings { get; private set; }
     public LightingState State { get; private set; }
@@ -64,6 +66,7 @@ internal sealed partial class Session : IAsyncDisposable
         Settings = Automation.Expire(preferences.Validate(), DateTimeOffset.Now);
         _dirty = Settings != preferences || store is { HasData: false };
         State = Automation.Evaluate(Settings, DateTime.Now, TimeSpan.Zero, false);
+        _stateOverrideEnds = HeldOverride(DateTime.Now);
         NextChange = Automation.NextChange(Settings, DateTime.Now);
         PreviewColor = State.ColorAt(0);
         Report = store == null ? new(ConnectionState.Preview, "预览会话，设备输出与设置保存已暂停。", [])
@@ -140,12 +143,13 @@ internal sealed partial class Session : IAsyncDisposable
         // header test, so the clock itself must stop replaying them once the earliest
         // window closes. The schedule is refreshed on every call, including phase changes.
         long? deadline = null;
-        // An override holds while a rule is actually held back — even when the state
-        // reports Idle, whose non-zero brightness keeps animating the overridden scene.
-        var localNow = DateTime.Now;
-        if (Settings.OverrideUntil is { } until && until > localNow &&
-            Automation.ActiveRule(Settings, localNow) != null)
-            deadline = DeadlineStamp(until - localNow);
+        // The override deadline is the one captured when this state snapshot was
+        // evaluated. Reusing it keeps the bound alive after the override has lapsed
+        // but before the next tick re-evaluates: a Ready report or a preview toggle
+        // alone must not unbound a still-overridden snapshot. It applies even when the
+        // state reports Idle, whose non-zero brightness keeps animating the scene.
+        if (_stateOverrideEnds is { } ends)
+            deadline = DeadlineStamp(ends - DateTime.Now);
         if (Settings.Power && Settings.SleepAt is { } sleep)
         {
             var stamp = DeadlineStamp(sleep - DateTimeOffset.Now);
@@ -257,12 +261,21 @@ internal sealed partial class Session : IAsyncDisposable
         Update(false, refresh);
     }
 
+    // An override holds while a rule is actually held back, matching Evaluate's own
+    // decision at the same instant.
+    private DateTime? HeldOverride(DateTime localNow) =>
+        Settings.OverrideUntil is { } ends && ends > localNow &&
+        Automation.ActiveRule(Settings, localNow) != null ? ends : null;
+
     private void Update(bool changed, bool refresh = false)
     {
         var idle = _started && Settings.IdleEnabled ? _idle() : TimeSpan.Zero;
         // UI Automation and some accessibility devices do not advance LASTINPUTINFO.
         if (_lastIntent.IsRunning && _lastIntent.Elapsed < idle) idle = _lastIntent.Elapsed;
-        var state = Automation.Evaluate(Settings, DateTime.Now, idle, _locked);
+        var localNow = DateTime.Now;
+        var state = Automation.Evaluate(Settings, localNow, idle, _locked);
+        // Snapshot the override deadline together with the state it belongs to.
+        _stateOverrideEnds = HeldOverride(localNow);
         if (state.Scene.Effect != State.Scene.Effect) _phaseStart = Stopwatch.GetTimestamp();
         var notify = changed || State != state;
         State = state;

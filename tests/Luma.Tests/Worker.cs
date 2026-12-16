@@ -562,13 +562,17 @@ internal static class Worker
             worker.Send(settings, Rgb.White);
             await Until(() => b.Reports.Any(r => r.State == ConnectionState.Paused));
             // The parked blackout must be refused by the conflict check on exit, not
-            // delivered through a side door that skips it.
+            // delivered through a side door that skips it. The clock counter only moves
+            // once a frame has passed the last-frame decision, so the blackout is parked
+            // before disposal; the second conflict probe proves the revive ran the
+            // normal delivery path.
             int consumed = b.Time.Reads;
             worker.Send(settings, Rgb.Black);
             await Until(() => b.Time.Reads > consumed);
             await worker.DisposeAsync();
             Equal(0, b.Opens);
             Equal(0, b.Colors.Count);
+            Equal(2, b.Conflicts);
             True(b.Reports.Any(r => r.State == ConnectionState.Paused));
         });
     }
