@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.IO;
+using System.Windows.Threading;
 using Luma.Core;
 using Luma.Core.Hardware;
 using Luma.Windows.Services;
@@ -31,30 +33,22 @@ internal static class OutputClockChecks
 
         try
         {
-            // A valid window forwards an explicit publish; an expired one stays quiet.
+            // The deadline only bounds the background timer. An explicit publish from a
+            // user action always goes through, even when the window has just closed —
+            // a manual blackout must never be swallowed by the gate.
             using (var clock = new OutputClock(router))
             {
                 clock.Schedule(settings, state, Stopwatch.GetTimestamp(), HeaderPhase.None, TimeSpan.Zero,
-                    Deadline(TimeSpan.FromSeconds(5)));
+                    Deadline(TimeSpan.FromSeconds(-1)));
                 clock.Publish(settings, early, false, HeaderPhase.None);
-                verify(AwaitWrites(1, 3000) == 1, "a frame inside its validity window reaches the output");
-
-                clock.Schedule(settings, state, Stopwatch.GetTimestamp(), HeaderPhase.None, TimeSpan.Zero,
-                    Deadline(TimeSpan.FromMilliseconds(250)));
-                Thread.Sleep(600);
+                verify(AwaitWrites(1, 3000) == 1, "an explicit publish is never swallowed by an expired window");
                 clock.Publish(settings, late, false, HeaderPhase.None);
-                Thread.Sleep(400);
-                verify(sink.Writes == 1, "an expired snapshot no longer speaks for the user");
-
-                // A fresh schedule from the dispatcher restores delivery.
-                clock.Schedule(settings, state, Stopwatch.GetTimestamp(), HeaderPhase.None, TimeSpan.Zero,
-                    Deadline(TimeSpan.FromSeconds(5)));
-                clock.Publish(settings, late, false, HeaderPhase.None);
-                verify(AwaitWrites(2, 3000) == 2, "a rescheduled window delivers again");
+                verify(AwaitWrites(2, 3000) == 2, "consecutive explicit publishes keep flowing");
             }
 
-            // The animation timer obeys the same bound: it keeps pulsing inside the
-            // window and goes silent once the snapshot is stale.
+            // The animation timer obeys the bound instead: it keeps pulsing inside the
+            // window, goes silent once the snapshot is stale, and still forwards an
+            // explicit user frame while stale.
             var animated = settings with { Current = Scene.Default with { Effect = Effect.Breathe, Brightness = 80 } };
             var motion = Automation.Evaluate(animated, DateTime.Now, TimeSpan.Zero, false);
             using (var timer = new OutputClock(router))
@@ -67,11 +61,134 @@ internal static class OutputClockChecks
                 int middle = sink.Writes;
                 Thread.Sleep(600);
                 verify(sink.Writes == middle, "the timer stops replaying an expired animation snapshot");
+                timer.Publish(animated, late, true, HeaderPhase.None);
+                verify(AwaitWrites(middle + 1, 2000) == middle + 1,
+                    "an explicit user frame still passes an expired timer snapshot");
             }
         }
         finally
         {
             router.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+    }
+
+    // A real session whose tray dispatcher stops being pumped after connecting: the
+    // heartbeat can no longer expire the sleep timer, so the clock itself must stop
+    // replaying the scene once the sleep window closes.
+    internal static void SessionDeadlines(Action<bool, string> verify)
+    {
+        var folder = Directory.CreateTempSubdirectory("luma-clock-");
+        Session? session = null;
+        try
+        {
+            var sink = new Performance();
+            var settings = new Preferences
+            {
+                Current = Scene.Default with { Effect = Effect.Spectrum, Brightness = 50, Speed = 16 },
+                SleepAt = DateTimeOffset.Now.AddMilliseconds(2000), IdleEnabled = false
+            };
+            session = new Session(settings, new SettingsStore(folder.FullName), sink);
+            var loop = new DispatcherFrame();
+            var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            timeout.Tick += (_, _) => loop.Continue = false;
+            session.DevicesChanged += () =>
+            {
+                if (session.Report.State == ConnectionState.Ready) loop.Continue = false;
+            };
+            var watch = Stopwatch.StartNew();
+            session.Start();
+            timeout.Start();
+            Dispatcher.PushFrame(loop);
+            timeout.Stop();
+            verify(session.Report.State == ConnectionState.Ready && sink.Writes >= 1,
+                "the session connects and animates through the simulated output");
+
+            // From here the dispatcher is deliberately never pumped again.
+            while (watch.ElapsedMilliseconds < 2600) Thread.Sleep(25);
+            int middle = sink.Writes;
+            Thread.Sleep(600);
+            verify(sink.Writes == middle,
+                "a blocked tray stops replaying the scene once the sleep timer closes");
+        }
+        finally
+        {
+            session?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            foreach (var file in folder.GetFiles("settings.json*")) file.Delete();
+            folder.Delete();
+        }
+    }
+
+    // Starting and stopping the fan header test must publish the diagnostic phase and
+    // return to the normal phase through the real serving session, without hardware.
+    internal static void HeaderTestFrames(Action<bool, string> verify)
+    {
+        var folder = Directory.CreateTempSubdirectory("luma-fans-");
+        Session? session = null;
+        try
+        {
+            var sink = new HeaderSink();
+            var settings = new Preferences
+            {
+                Output = OutputKind.Aura, IdleEnabled = false, Current = Scene.Default with { Brightness = 60 }
+            };
+            session = new Session(settings, new SettingsStore(folder.FullName), sink);
+            var loop = new DispatcherFrame();
+            var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            timeout.Tick += (_, _) => loop.Continue = false;
+            session.DevicesChanged += () =>
+            {
+                if (session.Report.State == ConnectionState.Ready) loop.Continue = false;
+            };
+            session.Start();
+            timeout.Start();
+            Dispatcher.PushFrame(loop);
+            timeout.Stop();
+            verify(session.Report.State == ConnectionState.Ready, "the fan test session connected");
+
+            session.TestHeaders(true);
+            verify(sink.AwaitPhase(HeaderPhase.Colors, 3000), "starting the fan test publishes the diagnostic phase");
+            session.TestHeaders(false);
+            verify(sink.AwaitPhase(HeaderPhase.None, 3000), "stopping the fan test restores the normal phase");
+        }
+        finally
+        {
+            session?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            foreach (var file in folder.GetFiles("settings.json*")) file.Delete();
+            folder.Delete();
+        }
+    }
+
+    private sealed class HeaderSink : IOutputFactory, IHeaderOutput
+    {
+        private readonly Lock _gate = new();
+        private readonly List<HeaderPhase> _phases = [];
+        public IReadOnlyList<LightDevice> Devices { get; } = [new("aura-1", "灯带", "", 12, DeviceClass.Strip)];
+        public string Description => "Header sink";
+        public bool IsAvailable => true;
+        public string? Conflict(OutputKind kind) => null;
+        public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken cancellation) =>
+            Task.FromResult<ILightOutput>(this);
+
+        public ValueTask ApplyAsync(Rgb color, string[] excluded, HeaderPhase phase, CancellationToken cancellation)
+        {
+            lock (_gate) _phases.Add(phase);
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation) =>
+            ApplyAsync(color, excluded, HeaderPhase.None, cancellation);
+
+        internal bool AwaitPhase(HeaderPhase phase, int milliseconds)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < milliseconds)
+            {
+                lock (_gate) if (_phases.Contains(phase)) return true;
+                Thread.Sleep(10);
+            }
+            return false;
+        }
+
+        public void Dispose() { }
     }
 }

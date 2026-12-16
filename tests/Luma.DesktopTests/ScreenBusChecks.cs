@@ -137,21 +137,29 @@ internal static class ScreenBusChecks
         using var gate = new ManualResetEventSlim(false);
         int entered = 0;
         var wedged = new WedgedBus(() => Interlocked.Increment(ref entered), gate);
-        var closing = default(ScreenReport);
-        await using var worker = new ScreenRuntime(r => Volatile.Write(ref closing, r), wedged);
-        var options = new ScreenSettings { Enabled = true, Face = ScreenFace.Clock };
-        worker.Update(new ScreenRequest(options, "", true, true, false, false, 0, 0, 1));
-        var watch = Stopwatch.StartNew();
-        while (Volatile.Read(ref entered) == 0)
+        try
         {
-            if (watch.ElapsedMilliseconds > 3000) throw new Exception("The wedged panel never received a frame.");
-            await Task.Delay(15).ConfigureAwait(false);
+            var closing = default(ScreenReport);
+            await using var worker = new ScreenRuntime(r => Volatile.Write(ref closing, r), wedged);
+            var options = new ScreenSettings { Enabled = true, Face = ScreenFace.Clock };
+            worker.Update(new ScreenRequest(options, "", true, true, false, false, 0, 0, 1));
+            var watch = Stopwatch.StartNew();
+            while (Volatile.Read(ref entered) == 0)
+            {
+                if (watch.ElapsedMilliseconds > 3000) throw new Exception("The wedged panel never received a frame.");
+                await Task.Delay(15).ConfigureAwait(false);
+            }
+            watch.Restart();
+            // The outer bound turns a regression into a failure instead of a hung suite.
+            await worker.CloseAsync(true).AsTask().WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+            if (watch.ElapsedMilliseconds > 8000)
+                throw new Exception($"Closing waited {watch.ElapsedMilliseconds} ms on a wedged LCD transfer.");
         }
-        watch.Restart();
-        await worker.CloseAsync(true).ConfigureAwait(false);
-        if (watch.ElapsedMilliseconds > 8000)
-            throw new Exception($"Closing waited {watch.ElapsedMilliseconds} ms on a wedged LCD transfer.");
-        gate.Set();
+        finally
+        {
+            // Always let the deliberately wedged worker unwind so the pool thread returns.
+            gate.Set();
+        }
     }
 
     private sealed class WedgedBus(Action enter, ManualResetEventSlim gate) : IScreenBus

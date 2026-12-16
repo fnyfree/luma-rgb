@@ -128,6 +128,9 @@ internal sealed partial class Session
             _headerStart = Stopwatch.GetTimestamp();
         }
         HeaderTest = start ? HeaderPhase.Colors : HeaderPhase.None;
+        // Refresh the schedule first so the diagnostic phase carries its own deadline
+        // from this very moment, then publish the phase to the outputs.
+        UpdateTimers();
         Publish();
         DevicesChanged?.Invoke();
     }

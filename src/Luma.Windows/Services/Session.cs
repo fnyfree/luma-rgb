@@ -124,6 +124,11 @@ internal sealed partial class Session : IAsyncDisposable
         if (visible || animating) Publish(forcePreview: visible);
     }
 
+    // A snapshot's deadline as a Stopwatch timestamp from a wall-clock remaining time.
+    private static long DeadlineStamp(TimeSpan remaining) => remaining <= TimeSpan.Zero ?
+        Stopwatch.GetTimestamp() :
+        Stopwatch.GetTimestamp() + (long)Math.Ceiling(remaining.TotalSeconds * Stopwatch.Frequency);
+
     private bool UpdateTimers()
     {
         bool show = _renderPreview && !Settings.ReduceMotion;
@@ -131,21 +136,23 @@ internal sealed partial class Session : IAsyncDisposable
             (Report.State == ConnectionState.Ready || show);
         var interval = active ? Effects.Interval(State.Scene, State.Level) : TimeSpan.Zero;
         // Bound how long this snapshot may speak for the user: while the dispatcher is
-        // blocked nobody re-evaluates the countdown or the header test, so the clock
-        // must stop replaying them once their window has passed.
+        // blocked nobody re-evaluates the override countdown, the sleep timer or the
+        // header test, so the clock itself must stop replaying them once the earliest
+        // window closes. The schedule is refreshed on every call, including phase changes.
         long? deadline = null;
-        if (Settings.OverrideUntil is { } until)
+        if (State.Reason == Reason.ManualOverride && Settings.OverrideUntil is { } until)
+            deadline = DeadlineStamp(until - DateTime.Now);
+        if (Settings.Power && Settings.SleepAt is { } sleep)
         {
-            var left = until - DateTime.Now;
-            if (left < TimeSpan.Zero) left = TimeSpan.Zero;
-            deadline = Stopwatch.GetTimestamp() + (long)Math.Ceiling(left.TotalSeconds * Stopwatch.Frequency);
+            var stamp = DeadlineStamp(sleep - DateTimeOffset.Now);
+            deadline = deadline is { } first ? Math.Min(first, stamp) : stamp;
         }
         if (HeaderTest != HeaderPhase.None)
         {
-            var left = TimeSpan.FromSeconds(40) - Stopwatch.GetElapsedTime(_headerStart);
-            if (left < TimeSpan.Zero) left = TimeSpan.Zero;
-            var limit = Stopwatch.GetTimestamp() + (long)Math.Ceiling(left.TotalSeconds * Stopwatch.Frequency);
-            deadline = deadline is { } first ? Math.Min(first, limit) : limit;
+            var left = TimeSpan.FromSeconds(HeaderTest == HeaderPhase.Colors ? 30 : 40) -
+                Stopwatch.GetElapsedTime(_headerStart);
+            var stamp = DeadlineStamp(left);
+            deadline = deadline is { } first ? Math.Min(first, stamp) : stamp;
         }
         // One animation timer at a time. The visible preview needs the dispatcher.
         _clock?.Schedule(Settings, State, _phaseStart, HeaderTest, show ? TimeSpan.Zero : interval, deadline);

@@ -11,7 +11,7 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
     private TimeSpan _interval;
     private Preferences? _animated, _lastSettings;
     private LightingState _state;
-    private long _origin, _lastSend, _deadline;
+    private long _origin, _lastSend, _deadline = Never;
     private HeaderPhase _phase, _lastPhase;
     private Rgb _lastColor;
     private bool _closed;
@@ -56,8 +56,16 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
         lock (_gate)
         {
             if (_closed || _animated == null) return;
-            var color = _state.ColorAt(Stopwatch.GetElapsedTime(_origin).TotalSeconds);
-            Send(_animated, color, false);
+            // Only the background pulse is bounded by the deadline. An explicit publish
+            // from a user action must always go through, even in the instant its window
+            // has just closed. A stale snapshot stays quiet but keeps the timer armed,
+            // so a later schedule with an unchanged interval resumes without a gap.
+            bool stale = Stopwatch.GetTimestamp() >= _deadline;
+            if (!stale)
+            {
+                var color = _state.ColorAt(Stopwatch.GetElapsedTime(_origin).TotalSeconds);
+                Send(_animated, color, false);
+            }
             // Never queue catch-up ticks. Skip to the current point in the effect.
             _timer!.Change(_interval, Timeout.InfiniteTimeSpan);
         }
@@ -65,9 +73,6 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
 
     private void Send(Preferences settings, Rgb color, bool refresh)
     {
-        // An expired snapshot keeps quiet: an unresponsive tray must not keep
-        // replaying a countdown scene or a header-test diagnostic forever.
-        if (Stopwatch.GetTimestamp() >= _deadline) return;
         // Quantization can repeat the same color near the end of a breath. Keep
         // the heartbeat for connection retries and conflict detection.
         long now = Environment.TickCount64;

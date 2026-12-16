@@ -145,10 +145,10 @@ public sealed class OutputRouter : IAsyncDisposable
             await Task.WhenAll(retiring.Select(async leaving =>
             {
                 try { await leaving.worker.DisconnectAsync().AsTask().ConfigureAwait(false); }
-                catch (Exception e) when (e is OperationCanceledException or IOException or InvalidDataException
-                    or InvalidOperationException or ObjectDisposedException or UnauthorizedAccessException
-                    or System.Net.Sockets.SocketException or System.Runtime.InteropServices.COMException
-                    or DeviceBusyException) { }
+                // A backend may fail its teardown in any way — timeouts, native Win32
+                // errors, protocol faults. One failing transport must never abort the
+                // route change or the other lights; only truly fatal errors propagate.
+                catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
                 finally { lock (_sync) _active.Remove(leaving.key); }
             })).ConfigureAwait(false);
         }
@@ -159,15 +159,13 @@ public sealed class OutputRouter : IAsyncDisposable
     }
 
     // A worker's pump can surface teardown errors the worker itself cannot predict: a native
-    // driver disposing in a cancelled state may throw well beyond IOException. Shutting one
-    // transport down must never fail the route change or the router's own disposal.
+    // driver disposing in a cancelled state may throw well beyond IOException — timeouts and
+    // Win32 errors included. Shutting one transport down must never fail the route change or
+    // the router's own disposal; only truly fatal errors propagate.
     private static async Task Detach(OutputWorker worker)
     {
         try { await worker.DisposeAsync().AsTask().ConfigureAwait(false); }
-        catch (Exception e) when (e is OperationCanceledException or IOException or InvalidDataException
-            or InvalidOperationException or ObjectDisposedException or UnauthorizedAccessException
-            or System.Net.Sockets.SocketException or System.Runtime.InteropServices.COMException
-            or DeviceBusyException) { }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
     }
 
     private async Task Pump()

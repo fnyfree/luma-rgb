@@ -14,7 +14,7 @@ internal static class Worker
     private sealed class Backend : IOutputFactory
     {
         internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError, BatchTimeout, AbortAsInvalidData,
-            FailDisposal, FailDisposalAsCom;
+            FailDisposal, FailDisposalAsCom, FailDisposalAsTimeout;
         internal int Opens, Disposals, Conflicts;
         internal readonly ConcurrentQueue<Rgb> Colors = [];
         internal readonly ConcurrentQueue<HeaderPhase> Phases = [];
@@ -76,6 +76,7 @@ internal static class Worker
                 // these surface through DisconnectAsync on the router's teardown path.
                 if (parent.FailDisposal) throw new InvalidDataException("teardown lost the layout");
                 if (parent.FailDisposalAsCom) throw new System.Runtime.InteropServices.COMException("native teardown failed");
+                if (parent.FailDisposalAsTimeout) throw new TimeoutException("native teardown timed out");
             }
         }
     }
@@ -298,6 +299,29 @@ internal static class Worker
             Equal(fresh, routes.Board.Colors.Last());
             Equal(fresh, routes.Gpu.Colors.Last());
         });
+        test("A teardown timeout on one route never stops the remaining lights", async () =>
+        {
+            var routes = new Routes();
+            routes.Board.FailDisposalAsTimeout = true;
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Board.Colors.Count == 1 && routes.Gpu.Colors.Count == 1);
+            routes.SkipBoard = true;
+            time.Advance(3);
+            router.Send(settings, Rgb.Black);
+            await Until(() => routes.Gpu.Colors.Count == 2);
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+            True(routes.Board.Disposals >= 1);
+            routes.SkipBoard = false;
+            routes.Board.FailDisposalAsTimeout = false;
+            time.Advance(5);
+            var fresh = new Rgb(30, 90, 200);
+            router.Send(settings, fresh);
+            await Until(() => routes.Board.Colors.Count == 2 && routes.Gpu.Colors.Count == 3);
+            Equal(fresh, routes.Board.Colors.Last());
+            Equal(fresh, routes.Gpu.Colors.Last());
+        });
         test("Preview releases all active outputs and shutdown drains the last blackout", async () =>
         {
             var routes = new Routes();
@@ -506,6 +530,21 @@ internal static class Worker
             await worker.DisposeAsync();
             True(b.Colors.SequenceEqual(new[] { Rgb.Black }));
             Equal(2, b.Opens);
+        });
+        test("Leaving for preview never revives a cooldown-parked frame at exit", async () =>
+        {
+            var b = new Backend { Fail = true };
+            var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Reports.Any(r => r.State == ConnectionState.Unavailable));
+            b.Fail = false;
+            // This frame is parked by the cooldown; the preview switch must drop it.
+            worker.Send(settings, new Rgb(60, 120, 180));
+            worker.Send(settings with { Output = OutputKind.Preview }, Rgb.Black);
+            await Until(() => b.Reports.Any(r => r.State == ConnectionState.Preview));
+            await worker.DisposeAsync();
+            Equal(0, b.Colors.Count);
+            Equal(1, b.Opens);
         });
     }
 }

@@ -371,6 +371,16 @@ internal static partial class OpenRgbChecks
                 await Ack(b, 1050);
                 await held;
                 True(sdk.IsAvailable);
+                // The same gate protects targeted writes mid-frame: a refused caller must
+                // never dispose the connection out from under the legitimate sender.
+                var target = new Rgb(120, 160, 20);
+                var writing = sdk.ApplyDeviceAsync(sdk.Devices[0].Id, target, ct).AsTask();
+                await Pixels(a, target);
+                await ThrowsAsync<InvalidOperationException>(() =>
+                    sdk.ApplyDeviceAsync(sdk.Devices[1].Id, Rgb.White, ct).AsTask());
+                True(sdk.IsAvailable);
+                await Ack(a, 1050);
+                await writing;
                 var next = sdk.ApplyAsync(Rgb.White, [], ct).AsTask();
                 await Pixels(a, Rgb.White);
                 await Pixels(b, Rgb.White);

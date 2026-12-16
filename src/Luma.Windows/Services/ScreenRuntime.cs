@@ -370,12 +370,21 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         catch (TimeoutException) { }
         finally
         {
-            // A timed-out worker may still be inside a native transfer: its cancellation
-            // source and wake event must stay usable, so only a finished pump releases them.
             if (_pump.IsCompleted)
             {
                 _stop.Dispose();
                 _wake.Dispose();
+            }
+            else
+            {
+                // The worker is still wedged inside its transfer. Release its
+                // synchronization primitives whenever it finally unwinds, instead
+                // of leaking them outright.
+                _ = _pump.ContinueWith(_ =>
+                {
+                    _stop.Dispose();
+                    _wake.Dispose();
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
         }
     }

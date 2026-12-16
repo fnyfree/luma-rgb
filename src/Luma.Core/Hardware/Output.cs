@@ -88,10 +88,6 @@ public sealed class OutputWorker : IAsyncDisposable
     private readonly Func<long, bool>? _isCurrent;
     private long _generation;
     private int _discard;
-    // Boxed Request dropped by the retry cooldown. Shutdown gives it one bounded
-    // final attempt: on exit it is usually the blackout, and skipping it would
-    // leave the hardware lit after the process has gone.
-    private object? _stashed;
 
     public OutputWorker(IOutputFactory factory, Action<DeviceReport> report, TimeProvider? timeProvider = null,
         Func<long, bool>? isCurrent = null)
@@ -121,6 +117,10 @@ public sealed class OutputWorker : IAsyncDisposable
         Rgb? last = null;
         var lastPhase = HeaderPhase.None;
         string[]? exclusions = null;
+        // The newest frame parked by the retry cooldown, owned by this single reader.
+        // Shutdown gives it one bounded final attempt: on exit it is usually the
+        // blackout, and silently dropping it would leave the hardware lit.
+        Request? stashed = null;
         bool ConnectedTo(Request old, Request next) => old.Generation == next.Generation
             && old.Settings.Output == next.Settings.Output && old.Settings.SdkPort == next.Settings.SdkPort
             && old.Settings.HeaderLeds == next.Settings.HeaderLeds && old.Settings.Order == next.Settings.Order;
@@ -155,13 +155,13 @@ public sealed class OutputWorker : IAsyncDisposable
                 // once despite the retry cooldown — bounded by the pump's own stop deadline —
                 // because silently skipping it would leave the hardware lit after exit.
                 bool lastFrame = _frames.Reader.Completion.IsCompleted && !_frames.Reader.TryPeek(out _);
-                if (settings.Output == OutputKind.Preview) continue;
+                if (settings.Output == OutputKind.Preview) { stashed = null; continue; }
                 if (now < retryAt && !lastFrame)
                 {
-                    Volatile.Write(ref _stashed, (object)request);
+                    stashed = request;
                     continue;
                 }
-                Volatile.Write(ref _stashed, null);
+                stashed = null;
                 try
                 {
                     if (now >= checkAt || output == null || lastPhase != request.Phase)
@@ -231,6 +231,41 @@ public sealed class OutputWorker : IAsyncDisposable
                         reason, []) { Skipped = skipped });
                 }
             }
+            // The queue drained on its own (a shutdown completed the writer). One frame may
+            // still be parked by the retry cooldown — normally the final blackout. Give
+            // exactly that one a bounded attempt, ignoring the cooldown: skipping it would
+            // leave the hardware lit after the process has gone. A discarded worker, an
+            // already cancelled pump or a matching on-device state skips the attempt.
+            if (stashed is { } pending && Volatile.Read(ref _discard) == 0 && !token.IsCancellationRequested &&
+                (last != pending.Color || lastPhase != pending.Phase ||
+                    !ReferenceEquals(exclusions, pending.Settings.Excluded)))
+            {
+                try
+                {
+                    var settings = pending.Settings;
+                    if (output is { IsAvailable: false }) Reset();
+                    if (output == null)
+                    {
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        timeout.CancelAfter(TimeSpan.FromSeconds(settings.Output == OutputKind.AuraSdk ? 85 : 6));
+                        output = await _factory.ConnectAsync(settings, timeout.Token).ConfigureAwait(false);
+                        if (output is OpenRgbOutput sdk && serialPort == settings.SdkPort) sdk.UseSerialWrites();
+                        if (output.Devices.Count == 0)
+                            throw new IOException("没有找到可用的灯光设备。");
+                    }
+                    using var write = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    write.CancelAfter(TimeSpan.FromSeconds(2));
+                    if (output is IHeaderOutput headers)
+                        await headers.ApplyAsync(pending.Color, settings.Excluded, pending.Phase, write.Token).ConfigureAwait(false);
+                    else
+                        await output.ApplyAsync(pending.Color, settings.Excluded, write.Token).ConfigureAwait(false);
+                }
+                catch (Exception) when (!token.IsCancellationRequested)
+                {
+                    // Best effort on shutdown: the device simply keeps its last frame.
+                    Reset();
+                }
+            }
         }
         // Native drivers and network providers can map aborted IO to an IOException instead of
         // OperationCanceledException. InvalidDataException and InvalidOperationException come
@@ -252,11 +287,6 @@ public sealed class OutputWorker : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        // Revive a cooldown-dropped frame when nothing newer is queued: it then arrives
-        // after the writer completes, where the pump treats it as the last frame and
-        // delivers it once, ignoring the cooldown.
-        if (!_frames.Reader.TryPeek(out _) && Interlocked.Exchange(ref _stashed, null) is Request revive)
-            _frames.Writer.TryWrite(revive);
         _frames.Writer.TryComplete();
         _stopping.CancelAfter(TimeSpan.FromMilliseconds(1600));
         try { await _pump.ConfigureAwait(false); }

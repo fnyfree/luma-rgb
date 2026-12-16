@@ -187,11 +187,16 @@ internal static class PanelChecks
                 if (remote.Version != 2) throw new Exception("The blackout never reached the view.");
                 view.TogglePower();
                 await Until(() => model.Settings.Power, ct);
-                await SyncUntil(() => view.Settings.Power);
-                if (!model.Settings.Power) throw new Exception("The panel's deliberate relight was swallowed.");
+                // The view applies its own edit locally at once, so wait for the owner's
+                // confirmation instead: only the relight state makes version 3 arrive.
+                await SyncUntil(() => remote.Version == 3);
+                if (!view.Settings.Power || !model.Settings.Power)
+                    throw new Exception("The panel's deliberate relight was swallowed.");
 
                 // 2. The tray blacks out again while that state is still in flight; a panel edit
-                //    built on the older view must not turn the lights back on.
+                //    built on the older view must not turn the lights back on. Confirm the
+                //    relight version first so the next edit rides on an exact base.
+                if (remote.Version != 3) throw new Exception("The relight was not confirmed before the next change.");
                 model.Set(model.Settings with { Power = false });
                 view.Edit(view.Settings.Current with { Brightness = 33 });
                 await Until(() => !model.Settings.Power && model.Settings.Current.Brightness == 33, ct);

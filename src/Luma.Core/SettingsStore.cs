@@ -121,18 +121,36 @@ public sealed class SettingsStore
 
     private readonly record struct Candidate(string Folder, string Path, bool Backup, DateTime Written);
 
-    private IEnumerable<Candidate> Candidates()
+    // Reads one file. An absent file returns no candidate and stays silent; a damaged
+    // or unreadable one marks its directory and lets the caller try the next copy.
+    // Only a provably absent file counts as missing: a directory we cannot see may
+    // still hold a real configuration, so an access failure is never a first launch.
+    private (Candidate? Found, Preferences? Settings) Resolve(string folder, string path, bool backup)
     {
-        foreach (var folder in _folders)
+        DateTime written;
+        try { written = File.GetLastWriteTimeUtc(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { written = DateTime.MinValue; }
+        byte[] bytes;
+        try { bytes = JsonFormat.ReadLimited(path); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return (null, null); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException
+            or InvalidDataException)
         {
-            var main = Path.Combine(folder, "settings.json");
-            foreach (var (path, backup) in new[] { (main, false), (main + ".bak", true) })
-            {
-                DateTime written;
-                try { written = File.GetLastWriteTimeUtc(path); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { written = DateTime.MinValue; }
-                yield return new(folder, path, backup, written);
-            }
+            HasData = true;
+            _invalid.Add(folder);
+            return (null, null);
+        }
+        HasData = true;
+        try
+        {
+            var saved = JsonSerializer.Deserialize<Preferences>(bytes, JsonFormat.Options)
+                ?? throw new InvalidDataException();
+            return (new(folder, path, backup, written), saved.Validate());
+        }
+        catch (Exception e) when (e is JsonException or InvalidDataException)
+        {
+            _invalid.Add(folder);
+            return (null, null);
         }
     }
 
@@ -140,37 +158,28 @@ public sealed class SettingsStore
     {
         HasData = false;
         _invalid.Clear();
-        // A previous save may have switched locations. Every copy competes by its own write
-        // time, so a healthy newer file always beats an older backup, whatever directory it
-        // lives in. Only a provably absent file counts as missing: a directory we cannot see
-        // may still hold a real configuration, so an access failure is never a first launch.
-        foreach (var candidate in Candidates().OrderByDescending(file => file.Written))
+        // A directory speaks through its main file first: only when the main cannot be
+        // read or parsed does the same directory's backup step in. A 1.2.5 upgrade can
+        // leave a freshly stamped backup of an older state beside a healthy main file,
+        // so ranking the whole field by write time alone would resurrect that state.
+        // Between directories the surviving candidates still compete by their own times.
+        Candidate? best = null;
+        Preferences? loaded = null;
+        foreach (var folder in _folders)
         {
-            byte[] bytes;
-            try { bytes = JsonFormat.ReadLimited(candidate.Path); }
-            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { continue; }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException
-                or InvalidDataException)
-            {
-                HasData = true;
-                _invalid.Add(candidate.Folder);
-                continue;
-            }
-            HasData = true;
-            try
-            {
-                var saved = JsonSerializer.Deserialize<Preferences>(bytes, JsonFormat.Options)
-                    ?? throw new InvalidDataException();
-                var valid = saved.Validate();
-                Folder = candidate.Folder;
-                if (candidate.Backup) _invalid.Add(candidate.Folder);
-                return new(valid, candidate.Backup ? "设置文件不可用，已从上一次备份恢复。" :
-                    _invalid.Count != 0 ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
-            }
-            catch (Exception ex) when (ex is JsonException or InvalidDataException)
-            {
-                _invalid.Add(candidate.Folder);
-            }
+            var main = Path.Combine(folder, "settings.json");
+            var (found, settings) = Resolve(folder, main, false);
+            if (found == null) (found, settings) = Resolve(folder, main + ".bak", true);
+            if (found is not { } candidate || best is { } prior && candidate.Written <= prior.Written) continue;
+            best = candidate;
+            loaded = settings;
+        }
+        if (best is { } winner && loaded is { } restored)
+        {
+            Folder = winner.Folder;
+            if (winner.Backup) _invalid.Add(winner.Folder);
+            return new(restored, winner.Backup ? "设置文件不可用，已从上一次备份恢复。" :
+                _invalid.Count != 0 ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
         }
         return new(HasData ? new Preferences { Output = OutputKind.Preview } : new Preferences(),
             HasData ? "未能读取设置，已安全切换到仅预览。原文件会保留。" : null);

@@ -19,6 +19,16 @@ internal static class HidWindowChecks
         verify(CoolerHid.SupportsWindow(51, 0) && !CoolerHid.SupportsWindow(51, 1) &&
                !CoolerHid.SupportsWindow(53, 0) && !CoolerHid.SupportsWindow(58, 0),
             "only PM51 variant 0 uses the measured USB submission window");
+        // Only definitive refusals may pin the process to single-report writes. Pending
+        // waits, cancellations and gone devices recover on their own after sleep, resume
+        // or a replug, so none of them may latch the fallback.
+        verify(CoolerHid.RejectsQueuedWrites(1) && CoolerHid.RejectsQueuedWrites(50) &&
+               CoolerHid.RejectsQueuedWrites(87) && CoolerHid.RejectsQueuedWrites(1784) &&
+               !CoolerHid.RejectsQueuedWrites(258) && !CoolerHid.RejectsQueuedWrites(996) &&
+               !CoolerHid.RejectsQueuedWrites(995) && !CoolerHid.RejectsQueuedWrites(1167) &&
+               !CoolerHid.RejectsQueuedWrites(31) && !CoolerHid.RejectsQueuedWrites(55) &&
+               !CoolerHid.RejectsQueuedWrites(109) && !CoolerHid.RejectsQueuedWrites(0),
+            "only unsupported-queue and invalid-buffer codes latch the serial LCD fallback");
         using var writer = new CoolerHid.FrameWindow();
         var frame = new byte[TrccProtocol.FrameBytes];
         new Random(96).NextBytes(frame);
@@ -60,14 +70,14 @@ internal static class HidWindowChecks
                 verify(match && Count % CoolerHid.FrameWindow.Depth != 0,
                     $"LCD frame {pass} preserves every report ID, payload, order and partial final group");
             }
-            // Closing the peer turns the next submission into an immediate refusal. Only
-            // a definitive code like this may pin the process to single-report writes;
-            // a pending timeout (258/996) or a cancellation (998) must never latch it.
+            // Closing the peer turns the next submission into an immediate failure. A gone
+            // device (broken pipe) is transient, exactly like a pending timeout: neither
+            // may latch the serial fallback, so a reconnect can retry the queued window.
             receiver.Dispose();
-            bool refused = false;
+            bool transient = false;
             try { writer.Send(sender, frame, default); }
-            catch (IOException e) { refused = e.HResult is not (258 or 996 or 998); }
-            verify(refused, "a refused LCD write carries a definitive error code, not a timeout");
+            catch (IOException e) { transient = !CoolerHid.RejectsQueuedWrites(e.HResult); }
+            verify(transient, "a broken LCD pipe reports a transient error that never latches the fallback");
         }
     }
 

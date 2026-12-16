@@ -144,13 +144,13 @@ internal sealed class CoolerHid : IScreenPanel
                 (_window ??= new FrameWindow()).Send(_file, frame, cancellation);
                 return;
             }
-            catch (IOException e) when (e.HResult is not (258 or 996 or 998))
+            catch (IOException e) when (RejectsQueuedWrites(e.HResult))
             {
-                // 258/996 mark a report still pending after its wait and 998 a cancelled
-                // one: sleep, resume and replug produce those and must not pin the whole
-                // process to single reports. Anything else is the panel actively
-                // refusing queued writes — fall back for the rest of this process and
-                // let the normal re-open path re-establish framing.
+                // Only a definitive refusal — the function is unsupported, a parameter is
+                // invalid or the driver rejects the queued buffer — pins the process to
+                // single reports. Transient outcomes (a still-pending wait, an aborted
+                // transfer, a gone device) recover on their own after sleep, resume or
+                // a replug and must never latch.
                 _sequential = true;
                 throw;
             }
@@ -167,6 +167,10 @@ internal sealed class CoolerHid : IScreenPanel
 
     internal static bool SupportsWindow(byte model, byte variant) => model == 51 && variant == 0;
 
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER and
+    // ERROR_INVALID_USER_BUFFER are the controller plainly refusing queued reports.
+    internal static bool RejectsQueuedWrites(int hresult) => hresult is 1 or 50 or 87 or 1784;
+
     // A single owner submits reports in wire order. A fresh manual-reset event and
     // separate pinned storage for each outstanding I/O keep the USB endpoint busy
     // while the worker sleeps. Never queue across a frame boundary.
@@ -175,19 +179,28 @@ internal sealed class CoolerHid : IScreenPanel
         internal const int Depth = 16;
         private const int Size = TrccProtocol.Block + 1;
         // A driver that ignores CancelIoEx would hang an unbounded drain and with it the
-        // whole shutdown. Retired windows are never reused or freed: their events and
-        // pinned buffers stay valid for the kernel until the process exits.
-        private const int DrainMilliseconds = 2000;
+        // whole shutdown. Retired windows are never reused: their pinned buffers stay
+        // valid for the kernel, and Reclaim frees them once every stuck operation has
+        // completed. Windows still stuck also count against a reopen limit, so one
+        // wedged controller cannot accumulate unbounded pinned memory.
+        private const int DrainMilliseconds = 2000, PendingLimit = 3;
         private static readonly List<FrameWindow> _retired = [];
         private readonly byte[] _data = GC.AllocateArray<byte>(Size * Depth, pinned: true);
         private readonly NativeOverlapped[] _ops = GC.AllocateArray<NativeOverlapped>(Depth, pinned: true);
         private readonly EventWaitHandle[] _events = new EventWaitHandle[Depth];
         private readonly nint[] _handles = new nint[Depth];
         private readonly nint _start;
+        private int _issued;
         internal bool Usable { get; private set; } = true;
 
         internal FrameWindow()
         {
+            Reclaim();
+            lock (_retired)
+            {
+                if (_retired.Count >= PendingLimit)
+                    throw new IOException("水冷屏驱动多次未完成取消，已改用逐份发送。", 50);
+            }
             _start = Marshal.UnsafeAddrOfPinnedArrayElement(_data, 0);
             try
             {
@@ -198,6 +211,24 @@ internal sealed class CoolerHid : IScreenPanel
                 }
             }
             catch { Dispose(); throw; }
+        }
+
+        // Each stuck operation signals its event as the driver finally completes it.
+        // Once every event of a retired window has fired, its resources are released.
+        private static void Reclaim()
+        {
+            lock (_retired)
+            {
+                for (int i = _retired.Count - 1; i >= 0; i--)
+                {
+                    var window = _retired[i];
+                    bool done = true;
+                    for (int j = 0; done && j < window._issued; j++) done = window._events[j].WaitOne(0);
+                    if (!done) continue;
+                    _retired.RemoveAt(i);
+                    window.Release();
+                }
+            }
         }
 
         internal void Send(SafeFileHandle file, ReadOnlySpan<byte> frame, CancellationToken cancellation)
@@ -216,6 +247,9 @@ internal sealed class CoolerHid : IScreenPanel
                         int pos = posted * Size;
                         frame.Slice(offset, TrccProtocol.Block).CopyTo(_data.AsSpan(pos + 1));
                         _ops[posted] = new NativeOverlapped { EventHandle = _handles[posted] };
+                        // Manual-reset events stay signaled after use; clear each slot
+                        // before its operation is queued so a wait never sees a stale one.
+                        _events[posted].Reset();
                         if (!WriteFile(file, _start + pos, Size, 0, ref _ops[posted]) &&
                             Marshal.GetLastWin32Error() is int code and not 997)
                             throw new IOException("水冷屏传输中断。", code);
@@ -249,6 +283,7 @@ internal sealed class CoolerHid : IScreenPanel
                             Marshal.GetLastWin32Error() is 258 or 996)
                         {
                             Usable = false;
+                            _issued = posted;
                             lock (_retired) _retired.Add(this);
                         }
                     }
@@ -257,11 +292,16 @@ internal sealed class CoolerHid : IScreenPanel
             }
         }
 
+        private void Release()
+        {
+            foreach (var signal in _events) signal?.Dispose();
+        }
+
         public void Dispose()
         {
-            // A retired window keeps its events: the kernel may still signal them.
+            // A retired window keeps its events until Reclaim sees every operation done.
             if (!Usable) return;
-            foreach (var signal in _events) signal?.Dispose();
+            Release();
         }
     }
 

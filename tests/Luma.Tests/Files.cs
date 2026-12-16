@@ -332,6 +332,24 @@ internal static class Files
                 other.Delete();
             }
         }));
+        test("A 1.2.5 upgrade never prefers a fresher backup over the healthy main file", () => WithTemp(folder =>
+        {
+            // 1.2.5 published the fresh main file first and copied the previous state to
+            // .bak afterwards, so an upgrading disk can hold a newer-stamped backup of an
+            // older lights-on state beside the healthy blackout main file.
+            var store = new SettingsStore(folder);
+            store.Save(new Preferences { Power = true, Output = OutputKind.Preview });
+            File.Copy(store.FilePath, store.FilePath + ".bak");
+            store.Save(new Preferences { Power = false, Output = OutputKind.Preview });
+            File.SetLastWriteTimeUtc(store.FilePath, DateTime.UtcNow.AddHours(-2));
+            File.SetLastWriteTimeUtc(store.FilePath + ".bak", DateTime.UtcNow.AddHours(-1));
+            var reopened = new SettingsStore(folder);
+            var loaded = reopened.Load();
+            True(!loaded.Settings.Power);
+            Equal(null, loaded.Notice);
+            // The newer-stamped backup still holds the older lights-on state untouched.
+            True(File.ReadAllText(store.FilePath + ".bak").Contains("\"power\": true"));
+        }));
         test("All paths blocked surfaces a real error and allows retry", () => WithTemp(folder =>
         {
             var file = Path.Combine(folder, "blocked");

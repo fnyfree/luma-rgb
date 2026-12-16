@@ -27,6 +27,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     private int _directBytes;
     private bool _serial;
     private int _expecting;
+    private int _writing;
     private volatile bool _disconnected;
     private NetworkStream _stream = null!;
     private long _nextModeWrite;
@@ -209,78 +210,87 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         CancellationToken cancellation)
     {
         if (!IsAvailable) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
-        if (_directBytes > 0 && excluded.Length == 0 && phase == HeaderPhase.None && deviceId == null)
+        // One writer per whole frame, taken before any shared buffer is assembled: a
+        // concurrent public call — global or targeted — fails here instead of
+        // interleaving its fragments between another sender's per-command ACK slots
+        // or disposing the connection out from under the legitimate sender.
+        if (Interlocked.CompareExchange(ref _writing, 1, 0) != 0)
+            throw new InvalidOperationException("OpenRGB 输出必须依次发送。");
+        try
         {
-            // Claim the single-writer slot before assembling the shared packet: a concurrent
-            // public call must fail the gate here instead of overwriting a buffer that
-            // another sender is about to submit. A declined combination releases the slot
-            // and falls through to the serial request path.
-            BeginRequest(_endpoints.Count);
-            if (PrepareDirect(color))
+            if (_directBytes > 0 && excluded.Length == 0 && phase == HeaderPhase.None && deviceId == null)
             {
-                await SendDirectAsync(color, excluded, cancellation).ConfigureAwait(false);
-                return;
-            }
-            Interlocked.Exchange(ref _expecting, 0);
-        }
-        bool changed = false, wroteMode = false;
-        foreach (var endpoint in _endpoints)
-        {
-            if (endpoint.Failed || deviceId != null && endpoint.Info.Id != deviceId) continue;
-            var disabled = excluded.Contains(endpoint.Info.Id);
-            var current = disabled ? Rgb.Black : color;
-            var test = disabled || endpoint.Info.Headers.Length == 0 ? HeaderPhase.None : phase;
-            var mask = endpoint.Disabled(excluded);
-            if (endpoint.Last == current && endpoint.Mask == mask && endpoint.Phase == test)
-            {
-                endpoint.LastExclusions = excluded;
-                continue;
-            }
-            if (endpoint.Info.UniformColor)
-            {
-                // Hardware effects use a slower control path. Backpressure coalesces intermediate
-                // animation frames while preserving the final intent. Blackout never waits here.
-                long wait = _nextModeWrite - Environment.TickCount64;
-                if (!wroteMode && current != Rgb.Black && wait > 0)
-                    await Task.Delay((int)Math.Min(100, wait), cancellation).ConfigureAwait(false);
-                wroteMode = true;
-            }
-            try
-            {
-                foreach (var write in endpoint.Writes)
+                BeginRequest(_endpoints.Count);
+                if (PrepareDirect(color))
                 {
-                    if (write.Once && endpoint.Last.HasValue) continue;
-                    write.Paint(current, endpoint.Info.Sections, mask);
-                    if (test != HeaderPhase.None && write.Code == 1050)
-                        PaintHeaders(write, endpoint.Info.Headers, test, excluded);
-                    if (_disconnected) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
-                    if (_replies != null) BeginRequest(1);
-                    await SendAsync(endpoint.Index, write.Code, write.Body, cancellation).ConfigureAwait(false);
-                    await AckAsync(endpoint.Index, write.Code, cancellation).ConfigureAwait(false);
+                    await SendDirectAsync(color, excluded, cancellation).ConfigureAwait(false);
+                    return;
                 }
-                endpoint.Last = current;
-                endpoint.Phase = test;
-                endpoint.LastExclusions = excluded;
-                endpoint.Mask = mask;
+                Interlocked.Exchange(ref _expecting, 0);
             }
-            catch (RejectedCommand e)
+            bool changed = false, wroteMode = false;
+            foreach (var endpoint in _endpoints)
             {
-                endpoint.Failed = true;
-                changed = true;
-                _skipped.Add(new(endpoint.Info, e.Message));
-                if (deviceId != null) { Snapshot(); throw; }
+                if (endpoint.Failed || deviceId != null && endpoint.Info.Id != deviceId) continue;
+                var disabled = excluded.Contains(endpoint.Info.Id);
+                var current = disabled ? Rgb.Black : color;
+                var test = disabled || endpoint.Info.Headers.Length == 0 ? HeaderPhase.None : phase;
+                var mask = endpoint.Disabled(excluded);
+                if (endpoint.Last == current && endpoint.Mask == mask && endpoint.Phase == test)
+                {
+                    endpoint.LastExclusions = excluded;
+                    continue;
+                }
+                if (endpoint.Info.UniformColor)
+                {
+                    // Hardware effects use a slower control path. Backpressure coalesces intermediate
+                    // animation frames while preserving the final intent. Blackout never waits here.
+                    long wait = _nextModeWrite - Environment.TickCount64;
+                    if (!wroteMode && current != Rgb.Black && wait > 0)
+                        await Task.Delay((int)Math.Min(100, wait), cancellation).ConfigureAwait(false);
+                    wroteMode = true;
+                }
+                try
+                {
+                    foreach (var write in endpoint.Writes)
+                    {
+                        if (write.Once && endpoint.Last.HasValue) continue;
+                        write.Paint(current, endpoint.Info.Sections, mask);
+                        if (test != HeaderPhase.None && write.Code == 1050)
+                            PaintHeaders(write, endpoint.Info.Headers, test, excluded);
+                        if (_disconnected) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
+                        if (_replies != null) BeginRequest(1);
+                        await SendAsync(endpoint.Index, write.Code, write.Body, cancellation).ConfigureAwait(false);
+                        await AckAsync(endpoint.Index, write.Code, cancellation).ConfigureAwait(false);
+                    }
+                    endpoint.Last = current;
+                    endpoint.Phase = test;
+                    endpoint.LastExclusions = excluded;
+                    endpoint.Mask = mask;
+                }
+                catch (RejectedCommand e)
+                {
+                    endpoint.Failed = true;
+                    changed = true;
+                    _skipped.Add(new(endpoint.Info, e.Message));
+                    if (deviceId != null) { Snapshot(); throw; }
+                }
+                catch
+                {
+                    // An interrupted serial command can leave a partial ACK in the
+                    // stream. Never let it satisfy a later command on this connection.
+                    Dispose();
+                    throw;
+                }
             }
-            catch
-            {
-                // An interrupted serial command can leave a partial ACK in the
-                // stream. Never let it satisfy a later command on this connection.
-                Dispose();
-                throw;
-            }
+            if (wroteMode) _nextModeWrite = Environment.TickCount64 + 100;
+            if (changed) Snapshot();
+            if (Devices.Count == 0) throw new IOException("没有设备接受本次调色，请检查设备报告。");
         }
-        if (wroteMode) _nextModeWrite = Environment.TickCount64 + 100;
-        if (changed) Snapshot();
-        if (Devices.Count == 0) throw new IOException("没有设备接受本次调色，请检查设备报告。");
+        finally
+        {
+            Volatile.Write(ref _writing, 0);
+        }
     }
 
     private static void PaintHeaders(SdkWrite frame, SdkHeader[] headers, HeaderPhase phase, string[] excluded)

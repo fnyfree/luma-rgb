@@ -33,7 +33,9 @@ internal sealed class SettingsPage : UserControl, IPage
             open.IsEnabled = !Model.IsPreviewSession;
             return Row("Start", "登录 Windows 时启动", "静默启动到系统托盘", open);
         }
-        var login = Switch("登录 Windows 时启动", Startup.Enabled, on =>
+        // A preview session never reads the user's startup configuration: the switch is
+        // disabled anyway, and reading it would touch the registry from a pure preview.
+        var login = Switch("登录 Windows 时启动", !Model.IsPreviewSession && Startup.Enabled, on =>
         {
             try
             {
