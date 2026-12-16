@@ -11,21 +11,45 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
+    outputs:
+      release: ${{ steps.plan.outputs.ready }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.x'
+      - name: Test release safeguards offline
+        shell: pwsh
+        run: ./tests/ReleaseChecks.ps1
+      - name: Check version and release notes
+        id: plan
+        if: >-
+          github.repository == 'fnyfree/luma-rgb' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/release.ps1 -Mode Plan
+      - name: Verify offline components and corresponding sources
+        if: steps.plan.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          ./scripts/components.ps1 -Fetch
+          ./scripts/components.ps1 -Sources -Fetch
       - name: Build, test, render and verify archives
         shell: pwsh
-        run: ./scripts/build.ps1 -Package -Render
+        env:
+          RELEASE_BUILD: ${{ steps.plan.outputs.ready }}
+        run: |
+          $offline = $env:RELEASE_BUILD -eq 'true'
+          ./scripts/build.ps1 -Package -Render -Offline:$offline -ThirdPartySources:$offline
       - name: Validate Store package without signing or installing
         shell: pwsh
         run: ./scripts/store.ps1 -Check
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Luma-Windows
           path: |
@@ -35,3 +59,29 @@ jobs:
             artifacts/screens/*.png
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    needs: build
+    if: >-
+      needs.build.outputs.release == 'true' && github.repository == 'fnyfree/luma-rgb' &&
+      github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+    concurrency:
+      group: luma-stable-release
+      cancel-in-progress: false
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Luma-Windows
+          path: ${{ runner.temp }}/luma-verified
+      - name: Verify the draft and publish the complete release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/release.ps1 -Mode Publish -Dist "$env:RUNNER_TEMP/luma-verified/dist"

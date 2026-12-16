@@ -1,0 +1,142 @@
+#Requires -Version 7.2
+using namespace System.IO
+using namespace System.IO.Compression
+using namespace System.Security.Cryptography
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$root = Join-Path $PSScriptRoot ("../artifacts/release-checks/" + [Guid]::NewGuid().ToString('N'))
+$dist = [Directory]::CreateDirectory((Join-Path $root 'dist')).FullName
+$scripts = [Directory]::CreateDirectory((Join-Path $root 'scripts')).FullName
+$notes = [Directory]::CreateDirectory((Join-Path $root 'docs/releases')).FullName
+$release = Join-Path $scripts 'release.ps1'
+[File]::Copy((Join-Path $PSScriptRoot '../scripts/release.ps1'), $release)
+[File]::WriteAllText((Join-Path $root 'Directory.Build.props'),
+    '<Project><PropertyGroup><Version>1.3.0</Version></PropertyGroup></Project>')
+$sha = 'a' * 40
+$mock = @{ latest = 'v1.2.9'; head = $sha; refs = @(); releases = @(); uploads = 0; published = 0; fail = 0 }
+
+# Tests run in a standalone PowerShell process. Hide native applications while
+# exercising Publish so an incorrect mock cannot call the real GitHub CLI.
+function gh {
+    $global:LASTEXITCODE = 0
+    if ($args[0] -eq 'release' -and $args[1] -eq 'upload') {
+        $mock.uploads++
+        if ($mock.uploads -eq $mock.fail) { $global:LASTEXITCODE = 1; return }
+        $mock.releases[0].assets += @{
+            name = [Path]::GetFileName($args[3]); state = 'uploaded'
+            digest = 'sha256:' + (Get-FileHash -LiteralPath $args[3]).Hash.ToLowerInvariant()
+        }
+        return
+    }
+    if ($args[0] -ne 'api') { throw 'Unexpected GitHub CLI call.' }
+    switch -Exact ($args[1]) {
+        'repos/fnyfree/luma-rgb/releases/latest' { return "{`"tag_name`":`"$($mock.latest)`"}" }
+        'repos/fnyfree/luma-rgb/git/ref/heads/main' { return "{`"object`":{`"sha`":`"$($mock.head)`"}}" }
+        'repos/fnyfree/luma-rgb/git/matching-refs/tags/v1.3.0' { return ConvertTo-Json -InputObject $mock.refs }
+        'repos/fnyfree/luma-rgb/git/ref/tags/v1.3.0' { return "{`"object`":{`"sha`":`"$($mock.head)`"}}" }
+        'repos/fnyfree/luma-rgb/releases?per_page=100' { return ConvertTo-Json -InputObject $mock.releases -Depth 8 }
+        'repos/fnyfree/luma-rgb/releases' {
+            $new = $input | ConvertFrom-Json -AsHashtable
+            if (-not $new.draft -or $new.target_commitish -cne $mock.head) { throw 'Expected a draft at main.' }
+            $mock.releases = @($new + @{ id = 42; author = @{login = 'github-actions[bot]'}; assets = @() })
+            return ConvertTo-Json -InputObject $mock.releases[0] -Depth 8
+        }
+        'repos/fnyfree/luma-rgb/releases/42' {
+            if ($args -contains 'PATCH') {
+                if ($args -notcontains 'draft=false' -or $args -notcontains 'make_latest=true' -or
+                    $mock.releases[0].assets.Count -ne 8) { throw 'Incomplete release.' }
+                $mock.published++
+                $mock.latest = $mock.releases[0].tag_name
+                return
+            }
+            return ConvertTo-Json -InputObject $mock.releases[0] -Depth 8
+        }
+        default { throw "Unexpected API: $args" }
+    }
+}
+
+function Assert-Rejected([scriptblock] $Run, [string] $Reason) {
+    try { & $Run 6> $null }
+    catch { if ($_.Exception.Message -notmatch $Reason) { throw }; return }
+    throw "Expected refusal: $Reason"
+}
+
+function Assert-Plan([string] $Expected) {
+    [File]::WriteAllText($env:GITHUB_OUTPUT, '')
+    & $release -Mode Plan 6> $null
+    if ([File]::ReadAllText($env:GITHUB_OUTPUT).Trim() -cne "ready=$Expected") { throw "Expected ready=$Expected" }
+}
+
+$saved = @{}
+foreach ($key in 'PATH','GITHUB_OUTPUT','GITHUB_SHA','GITHUB_EVENT_NAME','GITHUB_REF','GITHUB_REPOSITORY') {
+    $saved[$key] = [Environment]::GetEnvironmentVariable($key)
+}
+try {
+    $env:PATH = ''
+    $env:GITHUB_OUTPUT = Join-Path $root 'plan.txt'
+    $env:GITHUB_SHA = $sha
+    $env:GITHUB_EVENT_NAME = 'pull_request'
+    $env:GITHUB_REF = 'refs/heads/main'
+    $env:GITHUB_REPOSITORY = 'fnyfree/luma-rgb'
+    Assert-Rejected { & $release -Mode Publish } 'Only a main-branch'
+    $env:GITHUB_EVENT_NAME = 'push'
+    $env:GITHUB_REF = 'refs/heads/test'
+    Assert-Rejected { & $release -Mode Publish } 'Only a main-branch'
+    $env:GITHUB_REF = 'refs/heads/main'
+    Assert-Plan 'false'
+    [File]::WriteAllText((Join-Path $notes 'v1.3.0.md'), "# Luma RGB 1.2.9`n`n旧版")
+    Assert-Rejected { & $release -Mode Plan } 'Missing title'
+    [File]::WriteAllText((Join-Path $notes 'v1.3.0.md'), "# Luma RGB 1.3.0 · 测试`n`n测试发布")
+    $mock.latest = 'v1.10.0'
+    Assert-Plan 'false'
+    $mock.latest = 'v1.2.9'
+    $mock.head = 'b' * 40
+    Assert-Plan 'false'
+    $mock.head = $sha
+    Assert-Plan 'true'
+
+    $bytes = [byte[]](1,2,3)
+    $hash = [Convert]::ToHexString([SHA256]::HashData($bytes)).ToLowerInvariant()
+    $programs = @()
+    $sums = foreach ($type in 'full','integrated','compact','portable','source','third-party-sources') {
+        $archive = if ($type.EndsWith('source') -or $type.EndsWith('sources')) { $type } else { "win-x64-$type" }
+        $folder = "Luma-RGB-1.3.0-$archive"
+        $file = Join-Path $dist "$folder.zip"
+        $zip = [ZipFile]::Open($file, [ZipArchiveMode]::Create)
+        try {
+            if ($archive -ne $type) {
+                $programs += "$hash  $type/Luma.exe"
+                $stream = $zip.CreateEntry("$folder/Luma.exe").Open()
+                try { $stream.Write($bytes) } finally { $stream.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+        "$((Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant())  $folder.zip"
+    }
+    $manifest = Join-Path $dist 'SHA256SUMS.txt'
+    [File]::WriteAllLines((Join-Path $dist 'EXECUTABLES.sha256'), [string[]]$programs)
+    [File]::WriteAllLines($manifest, [string[]]$sums[0..4])
+    Assert-Rejected { & $release -Mode Publish } 'Expected six archives'
+    [File]::WriteAllLines($manifest, [string[]]($sums -replace '^[a-f0-9]{64}', ('0' * 64)))
+    Assert-Rejected { & $release -Mode Publish } 'Archive checksum mismatch'
+    [File]::WriteAllLines($manifest, [string[]]$sums)
+    $mock.refs = @(@{ref = 'refs/tags/v1.3.0'; object = @{sha = 'b' * 40}})
+    Assert-Rejected { & $release -Mode Publish } 'points elsewhere'
+    $mock.refs = @()
+    $mock.fail = 3
+    Assert-Rejected { & $release -Mode Publish } 'Upload failed'
+    if ($mock.published -ne 0 -or $mock.releases[0].assets.Count -ne 2) { throw 'Partial publication.' }
+    $mock.releases[0].author.login = 'someone'
+    Assert-Rejected { & $release -Mode Publish } 'unrelated release'
+    $mock.releases[0].author.login = 'github-actions[bot]'
+    $good = $mock.releases[0].assets[0].digest
+    $mock.releases[0].assets[0].digest = 'sha256:bad'
+    Assert-Rejected { & $release -Mode Publish } 'Unexpected release file'
+    $mock.releases[0].assets[0].digest = $good
+    & $release -Mode Publish 6> $null
+    Assert-Plan 'false'
+    & $release -Mode Publish 6> $null
+    if ($mock.published -ne 1 -or $mock.uploads -ne 9) { throw 'Duplicate release or upload.' }
+    Write-Host 'Offline release checks passed.'
+} finally {
+    foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+}

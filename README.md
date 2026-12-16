@@ -2,11 +2,11 @@
 
 在 Windows 11 上统一管理主板、内存、显卡、风扇灯和利民水冷屏。选一套配色，设好工作时段和空闲规则，关上窗口就能在托盘里运行。无需登录，日常可离线使用。
 
-**[下载 1.2.5 完整离线版 · Windows x64](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-full.zip)**　[全部版本与更新说明](https://github.com/fnyfree/luma-rgb/releases/tag/v1.2.5)　[硬件兼容表](docs/HARDWARE.md)　[快速开始](docs/快速开始.md)
+**[下载最新版完整离线包 · Windows x64](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-full.zip)**　[最新版本与更新说明](https://github.com/fnyfree/luma-rgb/releases/latest)　[硬件兼容表](docs/HARDWARE.md)　[快速开始](docs/快速开始.md)
 
 ![Luma RGB 灯光面板，冰川蓝常亮 75%](docs/images/home.png)
 
-[为什么做 Luma RGB](docs/为什么开发Luma.md) · [1.2.6 更新记录](docs/releases/v1.2.6.md) · [1.2.6 性能实测](docs/PERFORMANCE.md) · [源码构建](#从源码构建) · C# / WPF · MIT
+[为什么做 Luma RGB](docs/为什么开发Luma.md) · [历史版本](https://github.com/fnyfree/luma-rgb/releases) · [1.2.6 性能实测](docs/PERFORMANCE.md) · [源码构建](#从源码构建) · C# / WPF · MIT
 
 ## 选择下载包
 
@@ -14,12 +14,14 @@
 
 | Windows x64 下载 | 下载大小（约） | .NET 10 桌面运行时 | OpenRGB 和 PawnIO 安装包 |
 | --- | ---: | --- | --- |
-| [**完整离线版** `full`](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-full.zip) | 92 MiB | 自带 | 自带 |
-| [便携版 `portable`](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-portable.zip) | 67 MiB | 自带 | 按需获取 |
-| [精简离线版 `integrated`](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-integrated.zip) | 25 MiB | 需预装 | 自带 |
-| [精简版 `compact`](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-win-x64-compact.zip) | 0.55 MiB | 需预装 | 按需获取 |
+| [**完整离线版** `full`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-full.zip) | 92 MiB | 自带 | 自带 |
+| [便携版 `portable`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-portable.zip) | 67 MiB | 自带 | 按需获取 |
+| [精简离线版 `integrated`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-integrated.zip) | 25 MiB | 需预装 | 自带 |
+| [精简版 `compact`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-compact.zip) | 0.56 MiB | 需预装 | 按需获取 |
 
-四种包的灯控功能相同。精简版可单独使用 `Luma.exe`，需安装 [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0)。[ZIP 校验值](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/SHA256SUMS.txt) · [主程序校验值](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/EXECUTABLES.sha256) · [第三方说明](NOTICE.md)
+四种包的灯控功能相同。精简版可单独使用 `Luma.exe`，需安装 [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0)。[ZIP 校验值](https://github.com/fnyfree/luma-rgb/releases/latest/download/SHA256SUMS.txt) · [主程序校验值](https://github.com/fnyfree/luma-rgb/releases/latest/download/EXECUTABLES.sha256) · [第三方说明](NOTICE.md)
+
+**接收更新提醒**　在 [GitHub 仓库](https://github.com/fnyfree/luma-rgb)右上角选择 **Watch → Custom → Releases**。Luma 不会在后台联网检查新版或自动替换程序。解压后可在文件夹名和「设备 → 设备报告」中核对版本。
 
 ## 第一次使用
 
@@ -27,7 +29,7 @@
 2. **选择灯效**。在「灯光」调整颜色和亮度。若显示「输出已暂停」，请从 SignalRGB 的托盘菜单正常退出，再点「设备 → 重新连接」。
 3. **收到托盘**。关闭窗口后灯光与水冷屏继续工作。点任务栏右侧的 ∧ 查找图标，或再运行同一版本打开面板。要停止输出，在「设置」或托盘菜单选择「完全退出」。
 
-**从 1.2.4 升级**　先在「设置 → 配置目录」备份配置，特别是程序旁的 `Data`。完全退出旧版后再换包。如果更换了程序路径，重新设置登录启动。1.2.4 的 `portable` 只自带 .NET。新包打开后，「设备 → 设备报告」首行显示「完整离线版」即表示两个随包组件都已通过校验。
+**从旧版升级**　先在「设置 → 配置目录」备份设置和水冷屏素材，特别是程序旁的 `Data`。完全退出旧版后再换包。如果更换了程序路径，重新设置登录启动。「设备 → 设备报告」首行显示「完整离线版」即表示两个随包组件都已通过校验。
 
 ### 显示 0 个灯区怎么办
 

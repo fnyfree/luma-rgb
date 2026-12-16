@@ -22,7 +22,7 @@ Luma RGB 的项目代码、界面、图标和示意插图按随附的 MIT 许可
 
 ## 对应源码和许可文件
 
-[下载 v1.2.5 第三方源码归档](https://github.com/fnyfree/luma-rgb/releases/download/v1.2.5/Luma-RGB-1.2.5-third-party-sources.zip)。归档内的 `third-party-sources.json` 列出逐个上游文件的来源和 SHA-256。各项目保留原始目录结构、构建说明和许可文件。第三方源码归档供查阅或自行编译，日常使用无需下载。
+在 [GitHub Releases](https://github.com/fnyfree/luma-rgb/releases) 选择与当前程序相同的版本，下载 `Luma-RGB-<版本>-third-party-sources.zip`。归档内的 `third-party-sources.json` 列出逐个上游文件的来源和 SHA-256。各项目保留原始目录结构、构建说明和许可文件。第三方源码归档供查阅或自行编译，日常使用无需下载。
 
 - OpenRGB 的构建文件在源码包的 `OpenRGB.pro`、`.gitlab-ci.yml` 和 `scripts` 中。其 Windows 版使用 Qt Base 和 Qt 5 Compatibility 6.8.3 动态库，版权归 The Qt Company Ltd. 及其他贡献者所有。LGPL 第 3 版、GPL 第 3 版及相关声明见 `licenses/Qt.txt`。[Qt 许可说明](https://www.qt.io/development/open-source-lgpl-obligations)
 - Luma 可以通过本机 SDK 连接自行编译、修改或更换依赖的独立 OpenRGB。内置解压和启动流程只接受清单中已校验的文件。用户可以自行替换适用 LGPL 的库，并为调试修改而进行相应逆向工程。

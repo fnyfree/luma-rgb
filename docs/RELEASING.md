@@ -36,19 +36,41 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Offline
 
 默认缓存目录是 `.tools/official`。改用已有目录时，分别传入 `-Cache` 和 `-ComponentCache`。脚本校验两份离线包的必需文件，打包后再用 [桌面测试](TESTING.md) 检查 `dist/full/Components` 中的实际文件。仅在整个构建成功后使用本次产物。此时 `SHA256SUMS.txt` 列出五份 ZIP，`EXECUTABLES.sha256` 列出四个目录的主程序。
 
-### 发布到 GitHub
+## GitHub 自动发布
 
-公开 CI 只生成基础版本和 Luma 源码包。发布含第三方组件的离线版时，先核对[第三方说明](../NOTICE.md)和[来源清单](../scripts/third-party-sources.json)。上一步已取得安装包后，用以下命令生成含上游源码归档的整套附件。
+合入 `main` 前完成两项准备。
+
+1. 在 `Directory.Build.props` 中把 `Version` 提高到新的三段式正式版本号，例如 `1.2.7`。
+2. 新建 `docs/releases/v1.2.7.md`。首行使用 `# Luma RGB 1.2.7 · 本次更新摘要`，正文写明升级方法、验证范围、签名状态与下载链接。可参考 [1.2.6 更新说明](releases/v1.2.6.md)。链接中的标签和源码包名要与新版本一致。
+
+[Windows 工作流](../.github/workflows/windows.yml)会在主仓库的 `main` 收到推送时核对最新版。版本号没有提高或说明文件缺失时，只做普通构建。资料齐全后会验证组件和上游源码，构建四种 Windows 包，运行核心测试、两种桌面测试、离屏渲染、离线组件和 MSIX 检查。任一步失败都会阻止发布。PR、其他分支、标签和派生仓库无法进入发布任务。
+
+只有独立发布任务取得仓库内容写权限。它读取同一次构建的附件，在草稿中逐项核对八份文件的名称与 SHA-256，再次确认提交仍在 `main` 顶端、没有更高版本且标签没有冲突，然后发布并设为 Latest。无需自行打标签或配置个人访问令牌。项目默认不签名。
+
+从 1.2.6 开始，GitHub 上四个 Windows ZIP 的文件名固定为 `Luma-RGB-win-x64-<类型>.zip`，版本号保留在标签和解压目录中。README 使用 `releases/latest/download/`，无需每次修改。历史说明使用 `releases/download/v<版本>/`。本地构建仍保留带版本号的 ZIP 文件名，两种命名下的 ZIP 内容相同。发布时按公开文件名生成校验清单。
+
+### 失败后恢复
+
+- 在 GitHub Actions 里检查失败的步骤。网络暂时中断可以重跑失败任务。需要重新判定版本时，选择 **Windows → Run workflow → main**。同一正式版重复运行会跳过发布。
+- 同一提交的自动草稿可补传缺少的文件。若草稿来自人工、提交已变、已有附件校验失败或标签指向其他提交，任务会停止。先核实草稿与标签归属，再决定如何处理。已公开的版本不会被覆盖。
+- 上游安装程序、签名或源码摘要变化时，先核对[第三方说明](../NOTICE.md)和[来源清单](../scripts/third-party-sources.json)，保留校验。需要复现旧版时，可从对应 Release 的 `third-party-sources` 归档恢复原始源码文件。
+
+### 本地复核
+
+可在本地运行以下步骤预检发布文件，默认不会上传或发布。
 
 ```powershell
+pwsh -NoProfile -File .\scripts\components.ps1 -Fetch
 pwsh -NoProfile -File .\scripts\components.ps1 -Sources -Fetch
 pwsh -NoProfile -File .\scripts\build.ps1 -Package -Render -Offline -ThirdPartySources
 pwsh -NoProfile -File .\scripts\store.ps1 -Check
+pwsh -NoProfile -File .\tests\ReleaseChecks.ps1
+pwsh -NoProfile -File .\scripts\release.ps1 -Mode Check
 ```
 
 - 在干净的发布提交上执行。校验失败时核对上游版本、内容及许可。压缩格式改变也会导致哈希变化。需要复现旧版时，可将对应 Release 的 `third-party-sources` 归档中的原始 `.tar.gz`、`.tar.xz` 文件放回组件缓存。
 - 核对 `SHA256SUMS.txt` 列出的六份 ZIP，含四个 Windows 版本、Luma 源码和一份独立的第三方源码。后者收录来源清单和许可文件。两种离线版均保留安装程序原文件。源码和许可证来自上游项目，第三方源码包只需上传一份。
-- 用 [1.2.5 更新说明](releases/v1.2.5.md)作为示例。版本标签与构建提交一致。核对 README 直链、发布正文、签名状态和硬件验证范围。草稿仅上传六个归档、`SHA256SUMS.txt` 和 `EXECUTABLES.sha256`。确认附件齐全后再发布。
+- 本地预检目录位于 `artifacts/release/<本次编号>`，含六个归档、`SHA256SUMS.txt` 和 `EXECUTABLES.sha256`。测试脚本以小型样本模拟 GitHub，不会调用真实发布接口。
 - 从公开下载链接回读附件，逐项检查哈希。将 `full` 解压到空目录，核对主程序及 DLL、两份安装包、`manifest.json` 和许可文件。执行[组件检查](TESTING.md)，无需安装驱动或写入硬件。
 
 ## 发布者身份
@@ -103,4 +125,4 @@ $display = Read-Host 'Package/Properties/PublisherDisplayName'
 - [ ] 更换缓存中的动态画面时旧片保持播放，失败后能继续使用原片。缺少设备、传感器或解码器时显示正确提示。
 - [ ] 对照支持矩阵标明实机验证、模拟测试、未验证机型和驱动要求。不要按设备名称或厂商覆盖率推断成功率。
 - [ ] 读取两个 EXE 的签名状态，确认发布说明准确披露签名状态。校验公开 ZIP 和 EXE 的 SHA-256。
-- [ ] 分享源码和编译说明，确保未包含本地设置、日志、密钥或用户设备标识。CI 仅生成测试产物，不创建公开发布。
+- [ ] 分享源码和编译说明，确保未包含本地设置、日志、密钥或用户设备标识。确认发布页附件齐全、最新下载链接可用。
