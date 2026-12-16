@@ -88,6 +88,10 @@ public sealed class OutputWorker : IAsyncDisposable
     private readonly Func<long, bool>? _isCurrent;
     private long _generation;
     private int _discard;
+    // Boxed Request dropped by the retry cooldown. Shutdown gives it one bounded
+    // final attempt: on exit it is usually the blackout, and skipping it would
+    // leave the hardware lit after the process has gone.
+    private object? _stashed;
 
     public OutputWorker(IOutputFactory factory, Action<DeviceReport> report, TimeProvider? timeProvider = null,
         Func<long, bool>? isCurrent = null)
@@ -147,7 +151,17 @@ public sealed class OutputWorker : IAsyncDisposable
                         ? new(ConnectionState.Searching, "正在等待华硕灯效服务枚举设备，可能需要约 1 分钟。", [])
                         : DeviceReport.Searching);
                 }
-                if (settings.Output == OutputKind.Preview || now < retryAt) continue;
+                // The very last queued frame is normally the shutdown blackout. Deliver it
+                // once despite the retry cooldown — bounded by the pump's own stop deadline —
+                // because silently skipping it would leave the hardware lit after exit.
+                bool lastFrame = _frames.Reader.Completion.IsCompleted && !_frames.Reader.TryPeek(out _);
+                if (settings.Output == OutputKind.Preview) continue;
+                if (now < retryAt && !lastFrame)
+                {
+                    Volatile.Write(ref _stashed, (object)request);
+                    continue;
+                }
+                Volatile.Write(ref _stashed, null);
                 try
                 {
                     if (now >= checkAt || output == null || lastPhase != request.Phase)
@@ -238,6 +252,11 @@ public sealed class OutputWorker : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        // Revive a cooldown-dropped frame when nothing newer is queued: it then arrives
+        // after the writer completes, where the pump treats it as the last frame and
+        // delivers it once, ignoring the cooldown.
+        if (!_frames.Reader.TryPeek(out _) && Interlocked.Exchange(ref _stashed, null) is Request revive)
+            _frames.Writer.TryWrite(revive);
         _frames.Writer.TryComplete();
         _stopping.CancelAfter(TimeSpan.FromMilliseconds(1600));
         try { await _pump.ConfigureAwait(false); }

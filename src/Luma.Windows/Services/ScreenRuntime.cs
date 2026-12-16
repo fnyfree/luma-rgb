@@ -360,8 +360,24 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         _closing = true;
         _stop.CancelAfter(1800);
         _wake.Set();
-        try { await _pump.ConfigureAwait(false); }
-        finally { _stop.Dispose(); _wake.Dispose(); }
+        try
+        {
+            // The worker's own transfers are bounded, but a controller wedged inside a
+            // driver must not hang the whole exit on it. After a final grace period the
+            // cleanup is left to process teardown instead of waiting forever.
+            await _pump.WaitAsync(TimeSpan.FromSeconds(6)).ConfigureAwait(false);
+        }
+        catch (TimeoutException) { }
+        finally
+        {
+            // A timed-out worker may still be inside a native transfer: its cancellation
+            // source and wake event must stay usable, so only a finished pump releases them.
+            if (_pump.IsCompleted)
+            {
+                _stop.Dispose();
+                _wake.Dispose();
+            }
+        }
     }
 
     public ValueTask DisposeAsync() => CloseAsync(false);

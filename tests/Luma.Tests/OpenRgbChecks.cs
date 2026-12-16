@@ -205,7 +205,7 @@ internal static partial class OpenRgbChecks
     private enum GroupTest
     {
         None, Reverse, Reject, Duplicate, WrongId, WrongCode, ChangedId, Hotplug, Cancel, EndOfStream, CancelTarget,
-        ExactBuffer, OverBuffer, SerialRetry
+        ExactBuffer, OverBuffer, SerialRetry, Concurrent
     }
 
     private static async Task EndToEnd(int v, bool reject = false, bool malformed = false,
@@ -350,6 +350,33 @@ internal static partial class OpenRgbChecks
                 await Ack(b, 1050);
                 await update;
                 True(sdk.IsAvailable);
+                return;
+            }
+            if (group == GroupTest.Concurrent)
+            {
+                await Pixels(a, Rgb.Black);
+                await Pixels(b, Rgb.Black);
+                await Ack(a, 1050);
+                await Ack(b, 1050);
+                await update;
+                // Park the first writer by withholding its acknowledgements, then prove a
+                // second writer is refused by the single-writer gate before it may touch
+                // the shared send buffer, and that the connection recovers afterwards.
+                var park = new Rgb(90, 30, 140);
+                var held = sdk.ApplyAsync(park, [], ct).AsTask();
+                await Pixels(a, park);
+                await Pixels(b, park);
+                await ThrowsAsync<InvalidOperationException>(() => sdk.ApplyAsync(Rgb.White, [], ct).AsTask());
+                await Ack(a, 1050);
+                await Ack(b, 1050);
+                await held;
+                True(sdk.IsAvailable);
+                var next = sdk.ApplyAsync(Rgb.White, [], ct).AsTask();
+                await Pixels(a, Rgb.White);
+                await Pixels(b, Rgb.White);
+                await Ack(a, 1050);
+                await Ack(b, 1050);
+                await next;
                 return;
             }
             // Both independent packets must arrive before either ACK is returned.

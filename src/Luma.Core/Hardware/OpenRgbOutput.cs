@@ -209,11 +209,19 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         CancellationToken cancellation)
     {
         if (!IsAvailable) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
-        if (_directBytes > 0 && excluded.Length == 0 && phase == HeaderPhase.None && deviceId == null &&
-            PrepareDirect(color))
+        if (_directBytes > 0 && excluded.Length == 0 && phase == HeaderPhase.None && deviceId == null)
         {
-            await SendDirectAsync(color, excluded, cancellation).ConfigureAwait(false);
-            return;
+            // Claim the single-writer slot before assembling the shared packet: a concurrent
+            // public call must fail the gate here instead of overwriting a buffer that
+            // another sender is about to submit. A declined combination releases the slot
+            // and falls through to the serial request path.
+            BeginRequest(_endpoints.Count);
+            if (PrepareDirect(color))
+            {
+                await SendDirectAsync(color, excluded, cancellation).ConfigureAwait(false);
+                return;
+            }
+            Interlocked.Exchange(ref _expecting, 0);
         }
         bool changed = false, wroteMode = false;
         foreach (var endpoint in _endpoints)
@@ -332,7 +340,6 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SendDirectAsync(Rgb color, string[] excluded, CancellationToken cancellation)
     {
-        BeginRequest(_endpoints.Count);
         try
         {
             await _stream.WriteAsync(_outgoing.AsMemory(0, _directBytes), cancellation).ConfigureAwait(false);

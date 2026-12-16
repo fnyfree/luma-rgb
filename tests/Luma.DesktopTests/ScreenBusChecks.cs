@@ -129,4 +129,47 @@ internal static class ScreenBusChecks
         if (usb.WrongThread || usb.OwnerThread == 0)
             throw new Exception("LCD writes moved across workers during a reconnect or shutdown");
     }
+
+    // A controller wedged inside its driver must not hang the shutdown: the closing wait
+    // is bounded and leaves the stuck worker to process teardown. No real USB involved.
+    public static async Task WedgedExit()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        int entered = 0;
+        var wedged = new WedgedBus(() => Interlocked.Increment(ref entered), gate);
+        var closing = default(ScreenReport);
+        await using var worker = new ScreenRuntime(r => Volatile.Write(ref closing, r), wedged);
+        var options = new ScreenSettings { Enabled = true, Face = ScreenFace.Clock };
+        worker.Update(new ScreenRequest(options, "", true, true, false, false, 0, 0, 1));
+        var watch = Stopwatch.StartNew();
+        while (Volatile.Read(ref entered) == 0)
+        {
+            if (watch.ElapsedMilliseconds > 3000) throw new Exception("The wedged panel never received a frame.");
+            await Task.Delay(15).ConfigureAwait(false);
+        }
+        watch.Restart();
+        await worker.CloseAsync(true).ConfigureAwait(false);
+        if (watch.ElapsedMilliseconds > 8000)
+            throw new Exception($"Closing waited {watch.ElapsedMilliseconds} ms on a wedged LCD transfer.");
+        gate.Set();
+    }
+
+    private sealed class WedgedBus(Action enter, ManualResetEventSlim gate) : IScreenBus
+    {
+        public bool Present() => true;
+        public bool Busy() => false;
+        public IScreenPanel Connect(CancellationToken token) => new Panel(enter, gate);
+
+        private sealed class Panel(Action enter, ManualResetEventSlim gate) : IScreenPanel
+        {
+            public byte Model => 51;
+            // Deliberately ignores the cancellation, like a driver stuck in kernel space.
+            public void Display(byte[] frame, CancellationToken cancellation)
+            {
+                enter();
+                gate.Wait();
+            }
+            public void Dispose() { }
+        }
+    }
 }

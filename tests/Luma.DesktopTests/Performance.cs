@@ -13,6 +13,7 @@ internal sealed class Performance : IOutputFactory, ILightOutput
 {
     private int _writes;
     private long _lastColor;
+    internal int Writes => Volatile.Read(ref _writes);
     private AutoResetEvent? _written;
     private TaskCompletionSource<ILightOutput>? _pending;
     private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);

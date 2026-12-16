@@ -393,6 +393,7 @@ internal static class Checks
         AuraChecks.Run(Require).GetAwaiter().GetResult();
         Performance.ExitDuringConnection(Require);
         Performance.TrayAnimation(Require);
+        OutputClockChecks.Run(Require);
         CheckActivity();
         SnapshotChecks.Run();
         Require(true, "lighting conflict detection validates Windows process records and rejects partial snapshots");
@@ -414,6 +415,8 @@ internal static class Checks
         Require(true, "retained lighting layers recolor, clip, turn off and recover");
         Task.Run(ScreenBusChecks.Exercise).GetAwaiter().GetResult();
         Require(true, "screen preview, conflict handoff, unplug, reconnect and final blackout on simulated USB");
+        Task.Run(ScreenBusChecks.WedgedExit).GetAwaiter().GetResult();
+        Require(true, "a wedged LCD transfer cannot hang the bounded shutdown wait");
         Theme.Apply(Appearance.Dark);
         Program.WithConnectedDevices(Appearance.Dark, CheckConnectedPanel);
         var settings = new Preferences { Theme = Appearance.Dark, Output = OutputKind.Preview, IdleEnabled = false };

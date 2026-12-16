@@ -34,8 +34,9 @@ internal static class HidWindowChecks
             // The receiver is deliberately not reading. A small buffer forces pending
             // operations, which must all be drained before this window can be reused.
             try { writer.Send(client, frame, default); }
-            catch (IOException) { stalled = true; }
-            verify(stalled, "a stalled LCD connection cancels and drains pending writes");
+            catch (IOException e) when (e.HResult is 258 or 996) { stalled = true; }
+            verify(stalled && writer.Usable,
+                "a stalled LCD wait reports a still-pending transfer and stays reusable after the bounded drain");
         }
 
         using var receiver = Connect(Report * Count * 2, out var sender);
@@ -59,6 +60,14 @@ internal static class HidWindowChecks
                 verify(match && Count % CoolerHid.FrameWindow.Depth != 0,
                     $"LCD frame {pass} preserves every report ID, payload, order and partial final group");
             }
+            // Closing the peer turns the next submission into an immediate refusal. Only
+            // a definitive code like this may pin the process to single-report writes;
+            // a pending timeout (258/996) or a cancellation (998) must never latch it.
+            receiver.Dispose();
+            bool refused = false;
+            try { writer.Send(sender, frame, default); }
+            catch (IOException e) { refused = e.HResult is not (258 or 996 or 998); }
+            verify(refused, "a refused LCD write carries a definitive error code, not a timeout");
         }
     }
 

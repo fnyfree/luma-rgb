@@ -136,6 +136,7 @@ internal sealed class CoolerHid : IScreenPanel
     {
         if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2 || frame[12] != 2)
             throw new InvalidDataException("屏幕画面长度或类型不匹配。");
+        if (_window is { Usable: false }) _window = null;
         if (!_sequential && SupportsWindow(Model, Variant))
         {
             try
@@ -143,10 +144,13 @@ internal sealed class CoolerHid : IScreenPanel
                 (_window ??= new FrameWindow()).Send(_file, frame, cancellation);
                 return;
             }
-            catch (IOException)
+            catch (IOException e) when (e.HResult is not (258 or 996 or 998))
             {
-                // The panel may have accepted part of the frame. Let the normal re-open
-                // path re-establish framing before retrying with one report at a time.
+                // 258/996 mark a report still pending after its wait and 998 a cancelled
+                // one: sleep, resume and replug produce those and must not pin the whole
+                // process to single reports. Anything else is the panel actively
+                // refusing queued writes — fall back for the rest of this process and
+                // let the normal re-open path re-establish framing.
                 _sequential = true;
                 throw;
             }
@@ -170,11 +174,17 @@ internal sealed class CoolerHid : IScreenPanel
     {
         internal const int Depth = 16;
         private const int Size = TrccProtocol.Block + 1;
+        // A driver that ignores CancelIoEx would hang an unbounded drain and with it the
+        // whole shutdown. Retired windows are never reused or freed: their events and
+        // pinned buffers stay valid for the kernel until the process exits.
+        private const int DrainMilliseconds = 2000;
+        private static readonly List<FrameWindow> _retired = [];
         private readonly byte[] _data = GC.AllocateArray<byte>(Size * Depth, pinned: true);
         private readonly NativeOverlapped[] _ops = GC.AllocateArray<NativeOverlapped>(Depth, pinned: true);
         private readonly EventWaitHandle[] _events = new EventWaitHandle[Depth];
         private readonly nint[] _handles = new nint[Depth];
         private readonly nint _start;
+        internal bool Usable { get; private set; } = true;
 
         internal FrameWindow()
         {
@@ -197,7 +207,7 @@ internal sealed class CoolerHid : IScreenPanel
             for (int offset = 0; offset < frame.Length;)
             {
                 cancellation.ThrowIfCancellationRequested();
-                if (Environment.TickCount64 > deadline) throw new IOException("水冷屏响应超时。");
+                if (Environment.TickCount64 > deadline) throw new IOException("水冷屏响应超时。", 258);
                 int posted = 0;
                 try
                 {
@@ -206,8 +216,9 @@ internal sealed class CoolerHid : IScreenPanel
                         int pos = posted * Size;
                         frame.Slice(offset, TrccProtocol.Block).CopyTo(_data.AsSpan(pos + 1));
                         _ops[posted] = new NativeOverlapped { EventHandle = _handles[posted] };
-                        if (!WriteFile(file, _start + pos, Size, 0, ref _ops[posted]) && Marshal.GetLastWin32Error() != 997)
-                            throw new IOException("水冷屏传输中断。");
+                        if (!WriteFile(file, _start + pos, Size, 0, ref _ops[posted]) &&
+                            Marshal.GetLastWin32Error() is int code and not 997)
+                            throw new IOException("水冷屏传输中断。", code);
                         posted++;
                         offset += TrccProtocol.Block;
                     }
@@ -216,17 +227,31 @@ internal sealed class CoolerHid : IScreenPanel
                     for (int i = posted - 1; i >= 0; i--)
                     {
                         if (!GetOverlappedResultEx(file, ref _ops[i], out uint length, i == posted - 1 ? 650u : 0u, false))
-                            throw new IOException($"水冷屏未完成传输（{Marshal.GetLastWin32Error()}）。");
-                        if (length != Size) throw new IOException("水冷屏 USB 数据长度不匹配。");
+                        {
+                            int error = Marshal.GetLastWin32Error();
+                            throw new IOException($"水冷屏未完成传输（{error}）。", error);
+                        }
+                        if (length != Size) throw new IOException("水冷屏 USB 数据长度不匹配。", 1);
                     }
                     posted = 0;
                 }
                 finally
                 {
-                    // CancelIoEx is only a request. Drain every issued operation before
-                    // reusing the slots or allowing their pinned buffers to be collected.
+                    // CancelIoEx is only a request. Drain every issued operation with a
+                    // bounded wait before the slots may be reused; one that never
+                    // completes retires this window instead of hanging shutdown.
                     for (int i = 0; i < posted; i++) CancelIoEx(file, ref _ops[i]);
-                    for (int i = 0; i < posted; i++) GetOverlappedResult(file, ref _ops[i], out _, true);
+                    long budget = Environment.TickCount64 + DrainMilliseconds;
+                    for (int i = 0; i < posted && Usable; i++)
+                    {
+                        int left = (int)Math.Max(0, budget - Environment.TickCount64);
+                        if (!GetOverlappedResultEx(file, ref _ops[i], out _, (uint)left, false) &&
+                            Marshal.GetLastWin32Error() is 258 or 996)
+                        {
+                            Usable = false;
+                            lock (_retired) _retired.Add(this);
+                        }
+                    }
                     GC.KeepAlive(this);
                 }
             }
@@ -234,6 +259,8 @@ internal sealed class CoolerHid : IScreenPanel
 
         public void Dispose()
         {
+            // A retired window keeps its events: the kernel may still signal them.
+            if (!Usable) return;
             foreach (var signal in _events) signal?.Dispose();
         }
     }

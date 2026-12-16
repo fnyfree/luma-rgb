@@ -11,15 +11,20 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
     private TimeSpan _interval;
     private Preferences? _animated, _lastSettings;
     private LightingState _state;
-    private long _origin, _lastSend;
+    private long _origin, _lastSend, _deadline;
     private HeaderPhase _phase, _lastPhase;
     private Rgb _lastColor;
     private bool _closed;
+    private static readonly long Never = long.MaxValue;
 
     // The dispatcher owns user intent. Only this snapshot crosses to the timer.
     // Neither the UI nor the timer waits for the hardware to complete a frame.
+    // deadline (a Stopwatch timestamp) bounds how long the snapshot may speak for the
+    // user: the dispatcher cannot re-evaluate rules while it is blocked, so the clock
+    // itself must stop replaying a manual override or header-test diagnostic once its
+    // window has passed. The next dispatcher tick reschedules a fresh, valid snapshot.
     internal void Schedule(Preferences settings, LightingState state, long origin, HeaderPhase phase,
-        TimeSpan interval)
+        TimeSpan interval, long? deadline = null)
     {
         lock (_gate)
         {
@@ -28,6 +33,7 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
             _state = state;
             _origin = origin;
             _phase = phase;
+            _deadline = deadline ?? Never;
             if (interval == _interval) return;
             _interval = interval;
             if (_animated == null) _timer?.Change(Timeout.Infinite, Timeout.Infinite);
@@ -59,6 +65,9 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
 
     private void Send(Preferences settings, Rgb color, bool refresh)
     {
+        // An expired snapshot keeps quiet: an unresponsive tray must not keep
+        // replaying a countdown scene or a header-test diagnostic forever.
+        if (Stopwatch.GetTimestamp() >= _deadline) return;
         // Quantization can repeat the same color near the end of a breath. Keep
         // the heartbeat for connection retries and conflict detection.
         long now = Environment.TickCount64;

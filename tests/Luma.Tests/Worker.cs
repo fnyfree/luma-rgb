@@ -460,9 +460,10 @@ internal static class Worker
                 b.Fail = false;
                 worker.Send(scene, Rgb.Black);
             }
-            // Dispose drains the bounded queue. A second failure cannot trigger another early retry.
-            Equal(2, b.Opens);
-            Equal(2, b.Colors.Count);
+            // Dispose delivers the final blackout once despite the retry cooldown, so the
+            // hardware ends dark; the earlier failure cannot trigger another early retry.
+            Equal(3, b.Opens);
+            True(b.Colors.SequenceEqual(new[] { Rgb.White, Rgb.Black, Rgb.Black }));
         });
         test("Failed writes back off and recover after eight seconds", async () =>
         {
@@ -492,6 +493,19 @@ internal static class Worker
             }
             True(b.Colors.SequenceEqual(new[] { Rgb.White, Rgb.Black }));
             Equal(1, b.Disposals);
+        });
+        test("A shutdown blackout inside the retry cooldown still reaches the device once", async () =>
+        {
+            var b = new Backend { Fail = true };
+            var scene = settings with { Output = OutputKind.OpenRgb };
+            var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(scene, Rgb.White);
+            await Until(() => b.Reports.Any(r => r.State == ConnectionState.Unavailable));
+            b.Fail = false;
+            worker.Send(scene, Rgb.Black);
+            await worker.DisposeAsync();
+            True(b.Colors.SequenceEqual(new[] { Rgb.Black }));
+            Equal(2, b.Opens);
         });
     }
 }

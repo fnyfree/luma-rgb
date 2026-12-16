@@ -130,8 +130,25 @@ internal sealed partial class Session : IAsyncDisposable
         bool active = !_disposed && _started && State.Animated &&
             (Report.State == ConnectionState.Ready || show);
         var interval = active ? Effects.Interval(State.Scene, State.Level) : TimeSpan.Zero;
+        // Bound how long this snapshot may speak for the user: while the dispatcher is
+        // blocked nobody re-evaluates the countdown or the header test, so the clock
+        // must stop replaying them once their window has passed.
+        long? deadline = null;
+        if (Settings.OverrideUntil is { } until)
+        {
+            var left = until - DateTime.Now;
+            if (left < TimeSpan.Zero) left = TimeSpan.Zero;
+            deadline = Stopwatch.GetTimestamp() + (long)Math.Ceiling(left.TotalSeconds * Stopwatch.Frequency);
+        }
+        if (HeaderTest != HeaderPhase.None)
+        {
+            var left = TimeSpan.FromSeconds(40) - Stopwatch.GetElapsedTime(_headerStart);
+            if (left < TimeSpan.Zero) left = TimeSpan.Zero;
+            var limit = Stopwatch.GetTimestamp() + (long)Math.Ceiling(left.TotalSeconds * Stopwatch.Frequency);
+            deadline = deadline is { } first ? Math.Min(first, limit) : limit;
+        }
         // One animation timer at a time. The visible preview needs the dispatcher.
-        _clock?.Schedule(Settings, State, _phaseStart, HeaderTest, show ? TimeSpan.Zero : interval);
+        _clock?.Schedule(Settings, State, _phaseStart, HeaderTest, show ? TimeSpan.Zero : interval, deadline);
         if (active && show && _animation.Interval != interval) _animation.Interval = interval;
         _animation.IsEnabled = active && show;
         return active;
