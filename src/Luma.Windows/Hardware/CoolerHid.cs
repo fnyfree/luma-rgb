@@ -32,7 +32,7 @@ internal sealed class CoolerHid : IScreenPanel
     private readonly byte[] _packet = GC.AllocateArray<byte>(TrccProtocol.Block + 1, pinned: true);
     private readonly nint _address, _event;
     private FrameWindow? _window;
-    private static volatile bool _sequential;
+    private static volatile int _depth = FrameWindow.Depth;
     public byte Model { get; private set; }
     public byte Variant { get; private set; }
 
@@ -141,21 +141,20 @@ internal sealed class CoolerHid : IScreenPanel
         // soon as their stuck operations complete, even after the process has been pinned
         // to single reports by a real refusal.
         FrameWindow.Reclaim();
-        if (!_sequential && SupportsWindow(Model, Variant) && FrameWindow.HasRoom())
+        int depth = _depth;
+        if (depth > 1 && SupportsWindow(Model, Variant) && FrameWindow.HasRoom())
         {
             try
             {
-                (_window ??= new FrameWindow()).Send(_file, frame, cancellation);
+                (_window ??= new FrameWindow()).Send(_file, frame, cancellation, depth);
                 return;
             }
             catch (IOException e) when (RejectsQueuedWrites(e.HResult))
             {
-                // Only a definitive refusal — the function is unsupported, a parameter is
-                // invalid or the driver rejects the queued buffer — pins the process to
-                // single reports. Transient outcomes (a still-pending wait, an aborted
-                // transfer, a gone device) recover on their own after sleep, resume or
-                // a replug and must never latch.
-                _sequential = true;
+                // The working 16-report group remains available if a driver
+                // rejects larger buffers. Reconnect before trying a smaller
+                // window so a partial frame can never spill into the next one.
+                _depth = ReducedDepth(depth, e.HResult);
                 throw;
             }
         }
@@ -178,12 +177,19 @@ internal sealed class CoolerHid : IScreenPanel
     // ERROR_INVALID_USER_BUFFER are the controller plainly refusing queued reports.
     internal static bool RejectsQueuedWrites(int hresult) => hresult is 1 or 50 or 87 or 1784;
 
+    internal static int ReducedDepth(int current, int error) => error switch
+    {
+        87 or 1784 when current > 16 => 16,
+        1 or 50 or 87 or 1784 => 1,
+        _ => current
+    };
+
     // A single owner submits reports in wire order. A fresh manual-reset event and
     // separate pinned storage for each outstanding I/O keep the USB endpoint busy
     // while the worker sleeps. Never queue across a frame boundary.
     internal sealed class FrameWindow : IDisposable
     {
-        internal const int Depth = 16;
+        internal const int Depth = 32;
         private const int Size = TrccProtocol.Block + 1;
         // A driver that ignores CancelIoEx would hang an unbounded drain and with it the
         // whole shutdown. Retired windows are never reused: their pinned buffers stay
@@ -244,8 +250,9 @@ internal sealed class CoolerHid : IScreenPanel
             }
         }
 
-        internal void Send(SafeFileHandle file, ReadOnlySpan<byte> frame, CancellationToken cancellation)
+        internal void Send(SafeFileHandle file, ReadOnlySpan<byte> frame, CancellationToken cancellation, int depth = Depth)
         {
+            if (depth is < 1 or > Depth) throw new ArgumentOutOfRangeException(nameof(depth));
             if (frame.Length != TrccProtocol.FrameBytes) throw new InvalidDataException("屏幕画面长度错误。");
             long deadline = Environment.TickCount64 + 3500;
             for (int offset = 0; offset < frame.Length;)
@@ -255,14 +262,14 @@ internal sealed class CoolerHid : IScreenPanel
                 int posted = 0;
                 try
                 {
-                    while (posted < Depth && offset < frame.Length)
+                    while (posted < depth && offset < frame.Length)
                     {
                         int pos = posted * Size;
                         frame.Slice(offset, TrccProtocol.Block).CopyTo(_data.AsSpan(pos + 1));
                         _ops[posted] = new NativeOverlapped { EventHandle = _handles[posted] };
-                        // Manual-reset events stay signaled after use; clear each slot
-                        // before its operation is queued so a wait never sees a stale one.
-                        _events[posted].Reset();
+                        // WriteFile resets OVERLAPPED.hEvent on submission. Each slot
+                        // has a distinct manual event and its prior write has drained.
+                        // Avoid a second kernel transition for every 513-byte report.
                         if (!WriteFile(file, _start + pos, Size, 0, ref _ops[posted]) &&
                             Marshal.GetLastWin32Error() is int code and not 997)
                             throw new IOException("水冷屏传输中断。", code);

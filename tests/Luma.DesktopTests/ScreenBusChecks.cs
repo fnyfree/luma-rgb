@@ -15,6 +15,7 @@ internal static class ScreenBusChecks
         internal int Opens, Active, Writes, MaxActive, OwnerThread;
         internal volatile bool WrongThread;
         internal volatile bool Black;
+        internal int FirstPixel;
 
         public bool Present() => Attached;
         public bool Busy() => Competing;
@@ -39,6 +40,7 @@ internal static class ScreenBusChecks
                 if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2)
                     throw new InvalidDataException("Unexpected packet");
                 bus.Black = frame.AsSpan(20).IndexOfAnyExcept((byte)0) == -1;
+                Volatile.Write(ref bus.FirstPixel, BitConverter.ToUInt16(frame, TrccProtocol.Header));
                 Interlocked.Increment(ref bus.Writes);
             }
             public void Dispose() => Interlocked.Decrement(ref bus.Active);
@@ -47,6 +49,7 @@ internal static class ScreenBusChecks
 
     public static async Task Exercise()
     {
+        await ReplayChecks();
         var usb = new SimulatedBus();
         ScreenReport report = ScreenReport.Initial;
         ScreenReport Read() => Volatile.Read(ref report);
@@ -167,6 +170,67 @@ internal static class ScreenBusChecks
             // Always let the deliberately wedged worker unwind so the pool thread returns.
             gate.Set();
         }
+    }
+
+    private static async Task ReplayChecks()
+    {
+        var folder = Directory.CreateTempSubdirectory("LumaReplay");
+        try
+        {
+            ClipInfo info;
+            using (var file = new FileStream(Path.Combine(folder.FullName, "screen.lmc"),
+                FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                var writer = new ScreenClip.ClipWriter(file, true, null, default);
+                using var frame = new System.Drawing.Bitmap(320, 240);
+                using var pen = System.Drawing.Graphics.FromImage(frame);
+                pen.Clear(System.Drawing.Color.Red);
+                writer.Add(frame, 0);
+                pen.Clear(System.Drawing.Color.Lime);
+                writer.Add(frame, 10000);
+                info = writer.Finish(20000);
+            }
+            var options = new ScreenSettings { Enabled = true, Face = ScreenFace.Motion,
+                Brightness = 100, ClipHash = info.Hash };
+            const int cap = ScreenRuntime.LoopPackets.Limit;
+            if (cap * TrccProtocol.FrameBytes > 4 * 1024 * 1024 ||
+                !ScreenRuntime.LoopPackets.Eligible(options, cap) ||
+                ScreenRuntime.LoopPackets.Eligible(options, cap + 1) ||
+                ScreenRuntime.LoopPackets.Eligible(options with { Loop = false }, 2) ||
+                ScreenRuntime.LoopPackets.Eligible(options with { Overlay = true }, 2))
+                throw new Exception("Loop memory limit or eligibility mismatch");
+
+            var bus = new SimulatedBus();
+            ScreenReport report = ScreenReport.Initial;
+            await using var worker = new ScreenRuntime(value => Volatile.Write(ref report, value), bus);
+            var request = new ScreenRequest(options, folder.FullName, true, true, false, false, 0, 0, 1);
+            async Task WaitFor(ScreenRequest next, Func<bool> condition)
+            {
+                int before = Volatile.Read(ref bus.Writes);
+                request = next with { SeekVersion = request.SeekVersion + 1 };
+                worker.Update(request);
+                using var timeout = new CancellationTokenSource(3000);
+                while (Volatile.Read(ref bus.Writes) <= before || !condition())
+                    await Task.Delay(10, timeout.Token);
+            }
+            await WaitFor(request, () => !bus.Black && Volatile.Read(ref report).Connected);
+            int first = Volatile.Read(ref bus.FirstPixel);
+            await WaitFor(request with { Seek = 10000 }, () => Volatile.Read(ref bus.FirstPixel) != first);
+            int second = Volatile.Read(ref bus.FirstPixel);
+            await WaitFor(request with { Seek = 0 }, () => Volatile.Read(ref bus.FirstPixel) == first);
+            if (worker.Renders != 2 || Volatile.Read(ref report).Preview != null)
+                throw new Exception("A replay decoded twice or leaked a preview");
+            await WaitFor(request with { Observe = true, Paused = true, Seek = 10000 },
+                () => Volatile.Read(ref bus.FirstPixel) == second && Volatile.Read(ref report).Preview != null);
+            await WaitFor(request with { Observe = false, Paused = false, Options = options with { Brightness = 33 } },
+                () => Volatile.Read(ref bus.FirstPixel) != second && !bus.Black);
+            await WaitFor(request with { LightsOn = false }, () => bus.Black);
+            await WaitFor(request with { LightsOn = true, Options = options, Seek = 0 },
+                () => !bus.Black && Volatile.Read(ref bus.FirstPixel) == first);
+            if (worker.Transfers?.Timing() == null) throw new Exception("Missing screen transfer sample");
+            Console.WriteLine("PASS bounded LCD loop packets survive seek, preview, brightness and blackout");
+        }
+        finally { folder.Delete(true); }
     }
 
     private sealed class WedgedBus(Action enter, ManualResetEventSlim gate) : IScreenBus

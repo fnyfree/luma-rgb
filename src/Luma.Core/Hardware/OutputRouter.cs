@@ -25,7 +25,7 @@ public interface IOutputPlanner
 public sealed class OutputRouter : IAsyncDisposable
 {
     private readonly record struct Frame(Preferences Settings, Rgb Color, long Generation, long Intent, HeaderPhase Phase,
-        bool Animation);
+        Effect? Animation);
     private readonly Channel<Frame> _frames = Channel.CreateBounded<Frame>(new BoundedChannelOptions(1)
     {
         SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
@@ -61,7 +61,7 @@ public sealed class OutputRouter : IAsyncDisposable
     }
 
     public void Send(Preferences settings, Rgb color, bool refresh = false, HeaderPhase phase = HeaderPhase.None,
-        bool animation = false)
+        Effect? animation = null)
     {
         lock (_input)
         {
@@ -69,13 +69,13 @@ public sealed class OutputRouter : IAsyncDisposable
             if (refresh) _generation++;
             var frame = new Frame(settings, color, _generation, Interlocked.Increment(ref _intent), phase, animation);
             _latest = frame;
-            if (animation && !refresh && phase == HeaderPhase.None && _pause == null &&
+            if (animation.HasValue && !refresh && phase == HeaderPhase.None && _pause == null &&
                 _stable is { } route && ReferenceEquals(settings, route.Input))
             {
                 var remaining = route.Recheck - _time.GetUtcNow();
                 if (remaining > TimeSpan.Zero && remaining <= TimeSpan.FromSeconds(5))
                 {
-                    route.Worker.Send(route.Target, color, intent: frame.Intent, animation: true);
+                    route.Worker.Send(route.Target, color, intent: frame.Intent, animation: animation);
                     return;
                 }
             }

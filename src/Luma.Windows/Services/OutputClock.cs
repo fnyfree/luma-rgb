@@ -8,6 +8,8 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
 {
     private readonly Lock _gate = new();
     private Timer? _timer;
+    private FrameAlarm? _precise;
+    private bool _coarseOnly;
     private TimeSpan _interval;
     private Preferences? _animated, _lastSettings;
     private LightingState _state;
@@ -36,8 +38,12 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
             _deadline = deadline ?? Never;
             if (interval == _interval) return;
             _interval = interval;
-            if (_animated == null) _timer?.Change(Timeout.Infinite, Timeout.Infinite);
-            else (_timer ??= new Timer(Pulse)).Change(interval, Timeout.InfiniteTimeSpan);
+            if (_animated == null)
+            {
+                _timer?.Change(Timeout.Infinite, Timeout.Infinite);
+                ReleaseAlarm();
+            }
+            else Arm(interval);
         }
     }
 
@@ -60,26 +66,52 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
             // from a user action must always go through, even in the instant its window
             // has just closed. A stale snapshot stays quiet but keeps the timer armed,
             // so a later schedule with an unchanged interval resumes without a gap.
+            var delay = _interval;
             bool stale = Stopwatch.GetTimestamp() >= _deadline;
             if (!stale)
             {
-                var color = _state.ColorAt(Stopwatch.GetElapsedTime(_origin).TotalSeconds);
+                double seconds = Stopwatch.GetElapsedTime(_origin).TotalSeconds;
+                var color = _state.ColorAt(seconds);
                 Send(_animated, color, false, true);
+                delay = Effects.BreathDelay(_state.Scene, _state.Level, seconds, _interval);
             }
             // Never queue catch-up ticks. Skip to the current point in the effect.
-            _timer!.Change(_interval, Timeout.InfiniteTimeSpan);
+            Arm(delay);
         }
+    }
+
+    private void Arm(TimeSpan delay)
+    {
+        if (!_coarseOnly && _state.Scene.Effect == Effect.Breathe && _interval.TotalMilliseconds < 100)
+        {
+            if (_precise == null)
+            {
+                _timer?.Change(Timeout.Infinite, Timeout.Infinite);
+                _precise = new FrameAlarm(static (target, _) => ((OutputClock)target!).Pulse(null), this);
+            }
+            if (_precise.Start(delay)) return;
+            _coarseOnly = true;
+        }
+        ReleaseAlarm();
+        (_timer ??= new Timer(Pulse)).Change(delay, Timeout.InfiniteTimeSpan);
+    }
+
+    private void ReleaseAlarm()
+    {
+        _precise?.Dispose();
+        _precise = null;
     }
 
     private void Send(Preferences settings, Rgb color, bool refresh, bool animation = false)
     {
         // A quantized plateau can start before a slower device reaches the
-        // last color. Complete its pending mode on an existing timer tick.
+        // last color. Complete its pending write on an existing timer tick.
         // Otherwise keep only the heartbeat for retries and conflict checks.
         long now = Environment.TickCount64;
         if (!refresh && ReferenceEquals(settings, _lastSettings) && _lastColor == color &&
             _lastPhase == _phase && now - _lastSend < 950 && !(animation && output.NeedsRepeat)) return;
-        output.Send(settings, color, refresh, _phase, animation);
+        // The active scene may come from a schedule rather than the manual preset.
+        output.Send(settings, color, refresh, _phase, animation ? _state.Scene.Effect : null);
         _lastSettings = settings;
         _lastColor = color;
         _lastPhase = _phase;
@@ -93,6 +125,7 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
             _closed = true;
             _animated = null;
             _timer?.Dispose();
+            ReleaseAlarm();
         }
     }
 }

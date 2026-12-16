@@ -45,6 +45,28 @@ public static class Effects
         return TimeSpan.FromMilliseconds(Math.Floor(1000 / rate));
     }
 
+    // The slope of a cosine envelope peaks at one quarter of the cycle.
+    // Sample the ramp in roughly two-level steps, doubling or tripling
+    // the delay around the turns. Keep at least 48 samples per period
+    // unless the transport or the existing animation rate caps it.
+    public static (TimeSpan Fast, TimeSpan Slow) BreathRange(Scene scene, int level, TimeSpan minimum) =>
+        (BreathDelay(scene, level, Period(scene) / 4, minimum), BreathDelay(scene, level, 0, minimum));
+
+    public static TimeSpan BreathDelay(Scene scene, int level, double seconds, TimeSpan minimum)
+    {
+        if (scene.Effect != Effect.Breathe || minimum.TotalMilliseconds >= 100 ||
+            minimum <= TimeSpan.Zero || level <= 0) return minimum;
+        double peak = Math.Max(scene.Color.R, Math.Max(scene.Color.G, scene.Color.B)) * level / 100d;
+        double period = Period(scene), angle = Math.Tau * (seconds / period % 1);
+        double slope = peak * .92 * Math.PI / period;
+        double limit = Math.Min(125, period * 1000 / 48);
+        double step = Math.Clamp(peak / 48, 1, 2.15);
+        double change = Math.Abs(Math.Sin(angle));
+        double stride = Math.Max(minimum.TotalMilliseconds, step * 1000 / Math.Max(1, slope));
+        double delay = Math.Min(limit, stride * (change >= .59 ? 1 : change >= .21 ? 2 : 3));
+        return TimeSpan.FromMilliseconds(Math.Max(minimum.TotalMilliseconds, delay));
+    }
+
     // All outputs use the same monotonic clock. Changing system time only affects the scheduler.
     public static Rgb Sample(Scene scene, int level, double seconds)
     {

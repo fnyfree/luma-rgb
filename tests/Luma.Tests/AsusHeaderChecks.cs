@@ -6,6 +6,121 @@ internal static partial class OpenRgbChecks
 
     private static void RegisterAsusHeaders(Action<string, Action> test, Action<string, Func<Task>> asyncTest)
     {
+        const string firmware = "AULA3-AR32-0309";
+        asyncTest("A long Aura frame can remain in flight while RAM advances, then settles on black or a plateau", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var join = OpenRgbOutput.ConnectAsync(peer.Port, peer.Token);
+            await peer.Accept(AsusPorts([3, 120, 120, 120], fixedFirst: true, firmware: firmware),
+                BoardOrRam(address: "0x71"));
+            using var sdk = await join;
+            long now = 1000;
+            sdk.ModeClock = () => now;
+            string[] enabled = [];
+            var initial = sdk.ApplyAsync(Rgb.White, enabled, peer.Token);
+            foreach (int id in new[] { 1, 2 })
+            {
+                await peer.Expect(id, 1100);
+                await peer.Expect(id, 1050);
+            }
+            await initial;
+            var mint = new Rgb(11, 20, 13);
+            now += 42;
+            var fast = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token);
+            Equal(mint.R, (await peer.Expect(2, 1050))[6]);
+            await fast;
+            True(sdk.NeedsWrite && sdk.PendingAt > now && sdk.PendingAt <= now + 42);
+            now += 42;
+            var settle = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token);
+            Equal(mint.R, (await peer.Expect(1, 1050))[6]);
+            await settle;
+            True(!sdk.NeedsWrite && sdk.PendingAt == 0);
+            now += 30;
+            var off = sdk.ApplyAnimationAsync(Rgb.Black, enabled, HeaderPhase.None, peer.Token);
+            Equal((byte)0, (await peer.Expect(1, 1050))[6]);
+            Equal((byte)0, (await peer.Expect(2, 1050))[6]);
+            await off;
+            var restore = sdk.ApplyAsync(Rgb.White, enabled, peer.Token);
+            Equal((byte)255, (await peer.Expect(1, 1050))[6]);
+            Equal((byte)255, (await peer.Expect(2, 1050))[6]);
+            await restore;
+            True(sdk.Devices.All(d => d.Delivery?.Writes == 4));
+            now += 30;
+            foreach (var effect in new[] { Effect.Fade, Effect.Spectrum })
+            {
+                var sample = effect == Effect.Fade ? mint : Rgb.White;
+                var normal = sdk.ApplyAnimationAsync(sample, enabled, HeaderPhase.None, peer.Token, effect);
+                Equal(sample.R, (await peer.Expect(1, 1050))[6]);
+                Equal(sample.R, (await peer.Expect(2, 1050))[6]);
+                await normal;
+                True(!sdk.NeedsWrite);
+            }
+        });
+        test("Selective updates require an exact, contiguous Aura layout", () =>
+        {
+            int[] lengths = [3, 120, 120, 120];
+            True(OpenRgbController.Parse(AsusPorts(lengths, fixedFirst: true, firmware: firmware), 6).IndependentZones);
+            foreach (var raw in new[]
+            {
+                AsusPorts(lengths, fixedFirst: true),
+                AsusPorts(lengths, pid: "19AFA", fixedFirst: true, firmware: firmware),
+                AsusPorts(lengths, lastMode: true, fixedFirst: true, firmware: firmware),
+                AsusPorts(lengths, lastFlags: 2, fixedFirst: true, firmware: firmware),
+                AsusPorts(lengths, lastName: "Addressable RGB Header 2", fixedFirst: true, firmware: firmware),
+                AsusPorts([3, 0, 120, 120], fixedFirst: true, firmware: firmware),
+                AsusPorts(lengths, fixedFirst: true, extraColor: true, firmware: firmware)
+            })
+                True(!OpenRgbController.Parse(raw, 6).IndependentZones);
+        });
+        asyncTest("Animation on lit Aura sections skips black zones, restores all pixels and recovers after refusal", async () =>
+        {
+            using var peer = new HeaderPeer();
+            var join = OpenRgbOutput.ConnectAsync(peer.Port, peer.Token);
+            await peer.Accept(AsusPorts([3, 120, 120, 120], fixedFirst: true, firmware: firmware));
+            using var sdk = await join;
+            var parts = sdk.Devices.Single().Sections;
+            string[] muted = [parts[1].Id, parts[2].Id];
+            var first = sdk.ApplyAsync(Rgb.White, muted, peer.Token);
+            await peer.Expect(1, 1100);
+            var pixels = await peer.Expect(1, 1050);
+            await first;
+            True(pixels.AsSpan(6 + 12, 240 * 4).IndexOfAnyExcept((byte)0) < 0);
+            var step = sdk.ApplyAnimationAsync(new Rgb(9, 11, 13), muted, HeaderPhase.None, peer.Token);
+            foreach (int i in new[] { 0, 3 })
+            {
+                var body = await peer.Expect(1, 1051);
+                Equal(body.Length, BitConverter.ToInt32(body));
+                Equal(i, BitConverter.ToInt32(body, 4));
+                Equal((ushort)parts[i].Count, BitConverter.ToUInt16(body, 8));
+                Equal(10 + 4 * parts[i].Count, body.Length);
+                for (int at = 10; at < body.Length; at += 4)
+                    Equal(0x0d0b09, BitConverter.ToInt32(body, at));
+            }
+            await step;
+            async Task<byte[]> Whole(Rgb color, string[] mask, HeaderPhase phase = HeaderPhase.None)
+            {
+                var send = sdk.ApplyAnimationAsync(color, mask, phase, peer.Token);
+                var body = await peer.Expect(1, 1050);
+                await send;
+                return body;
+            }
+            var restored = await Whole(Rgb.White, []);
+            True(restored[18] == 255 && restored[498] == 255);
+            await Whole(Rgb.White, muted);
+            await Whole(Rgb.White, muted, HeaderPhase.Colors);
+            await Whole(Rgb.White, muted);
+            var black = await Whole(Rgb.Black, muted);
+            True(black.AsSpan(6).IndexOfAnyExcept((byte)0) < 0);
+            await Whole(Rgb.White, muted);
+            var reject = sdk.ApplyAnimationAsync(new Rgb(6, 7, 9), muted, HeaderPhase.None, peer.Token);
+            await peer.Expect(1, 1051);
+            await peer.Expect(1, 1051, status: 2);
+            var fallback = await peer.Expect(1, 1050);
+            await reject;
+            True(fallback[6] == 6 && fallback[18] == 0 && fallback[^4] == 6);
+            await Whole(Rgb.White, muted);
+            True(sdk.Skipped.Count == 0 && sdk.IsAvailable);
+        });
         test("ASUS single-port controllers expose empty connectors without an active output", () =>
         {
             foreach (string pid in new[] { "1867", "1872", "18a3", "18A5", "18F3", "1939", "19af", "1AA6", "1BED" })
@@ -83,7 +198,7 @@ internal static partial class OpenRgbChecks
     private static byte[] AsusPorts(int[] lengths, string pid = "19AF", bool legacy = false, string vid = "0B05",
         string vendor = "ASUS", int modeCount = 19, int activeMode = 0, int directFlags = 32, int controllerFlags = 1,
         string? lastName = null, int lastMaximum = 500, int lastFlags = 62, bool lastMatrix = false,
-        bool lastMode = false, bool extraColor = false, bool fixedFirst = false)
+        bool lastMode = false, bool extraColor = false, bool fixedFirst = false, string firmware = "")
     {
         using var buffer = new MemoryStream();
         using var w = new BinaryWriter(buffer);
@@ -91,7 +206,7 @@ internal static partial class OpenRgbChecks
         Text(w, "ASUS " + AsusProduct + (legacy ? " Addressable" : ""));
         Text(w, vendor);
         Text(w, legacy ? "ASUS Aura USB Device" : "ASUS Aura USB Mainboard Device");
-        Text(w, ""); Text(w, ""); Text(w, $@"HID: \\?\hid#vid_{vid}&pid_{pid}&mi_00#fixture");
+        Text(w, firmware); Text(w, ""); Text(w, $@"HID: \\?\hid#vid_{vid}&pid_{pid}&mi_00#fixture");
         w.Write((ushort)modeCount); w.Write(activeMode);
         for (int i = 0; i < modeCount; i++)
         {

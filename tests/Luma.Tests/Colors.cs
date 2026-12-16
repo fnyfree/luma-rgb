@@ -71,6 +71,42 @@ internal static class Colors
                 Equal(scene.Color.Scale(.33), Effects.Sample(scene, 33, period / 2));
             }
         });
+        test("Breathing reduces work at both turns without changing tempo, mode limits or brightness", () =>
+        {
+            var sample = Scene.Default with { Effect = Effect.Breathe, Color = new(137, 255, 202), Speed = 45 };
+            var modeLimit = TimeSpan.FromMilliseconds(100);
+            Equal(modeLimit, Effects.BreathDelay(sample, 40, 1.2, modeLimit));
+            Equal(TimeSpan.Zero, Effects.BreathDelay(sample, 40, 1.2, TimeSpan.Zero));
+            var other = TimeSpan.FromMilliseconds(50);
+            Equal(other, Effects.BreathDelay(sample with { Effect = Effect.Fade }, 40, 1.2, other));
+            foreach (int speed in new[] { 1, 16, 40, 45, 70, 100 })
+            foreach (int level in new[] { 2, 10, 33, 40, 67, 100 })
+            {
+                var scene = sample with { Speed = speed };
+                double period = 16 * Math.Pow(.1, (speed - 1) / 99d);
+                var minimum = Effects.Interval(scene, level);
+                var fastest = Effects.BreathDelay(scene, level, period / 4, minimum);
+                True(Effects.BreathDelay(scene, level, 0, minimum) >= fastest);
+                True(Effects.BreathDelay(scene, level, period / 2, minimum) >= fastest);
+                int steps = 0, highest = 0, jump = 0;
+                double time = 0;
+                int previous = Effects.Sample(scene, level, 0).G;
+                while (time < period)
+                {
+                    var delay = Effects.BreathDelay(scene, level, time, minimum);
+                    True(delay >= minimum && delay.TotalMilliseconds <= 125);
+                    time += delay.TotalSeconds;
+                    int next = Effects.Sample(scene, level, time).G;
+                    highest = Math.Max(highest, next);
+                    jump = Math.Max(jump, Math.Abs(next - previous));
+                    previous = next;
+                    steps++;
+                }
+                True(Math.Abs(highest - scene.Color.Scale(level / 100d).G) <= 1);
+                if (speed == 45 && level == 40)
+                    True(steps is >= 95 and <= 115 && jump <= 3);
+            }
+        });
         test("Animation brightness never exceeds configured cap", () =>
         {
             foreach (var effect in Enum.GetValues<Effect>())

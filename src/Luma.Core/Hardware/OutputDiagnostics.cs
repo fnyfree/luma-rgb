@@ -49,9 +49,13 @@ public sealed class OutputActivity
     public long Failures => Volatile.Read(ref _failures);
     public long SinceWriteMs => Math.Max(0, Environment.TickCount64 - Volatile.Read(ref _lastWrite));
 
-    internal void Written(long started, bool animation)
+    /// <summary>Record a completed transfer. Start times use Stopwatch ticks.</summary>
+    public void Written(long started, bool animation) =>
+        Written(started, animation, animation ? Stopwatch.GetTimestamp() : 0);
+
+    internal void Written(long started, bool animation, long received)
     {
-        long now = animation ? Stopwatch.GetTimestamp() : 0;
+        long now = animation ? received : 0;
         if (animation && _lastFrame != 0)
         {
             static long Micros(long from, long to) =>

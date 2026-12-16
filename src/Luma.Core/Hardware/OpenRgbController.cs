@@ -38,6 +38,9 @@ internal sealed record SdkWrite(int Code, byte[] Body, int ColorStart, bool Once
 
 internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, SkipCause? Reason)
 {
+    // SDK 6 UpdateZoneLEDs is synchronous. Use it only on known Aura USB
+    // layouts where a zone corresponds to exactly one physical channel.
+    internal bool IndependentZones { get; init; }
     private const uint AutomaticSave = 1 << 9, PerLed = 1 << 5, Specific = 1 << 6;
     private sealed record Mode(int Index, int Start, int End, int ColorOffset, int NameRank, uint Flags,
         uint ColorType, uint Minimum, uint Maximum, int Count, bool InRange, bool FullBrightness)
@@ -159,7 +162,7 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
         var name = Text();
         var vendor = Text();
         var description = Text();
-        Text(); // firmware
+        var firmware = Text();
         var serial = Text();
         var location = Text();
         int modeCount = reader.ReadUInt16();
@@ -176,6 +179,11 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
         bool verified = layout != null && layout.Length == zones;
         bool aura = sdkBoard && vendor == "ASUS" &&
             description is "ASUS Aura USB Mainboard Device" or "ASUS Aura USB Device" && zones is >= 2 and <= 8;
+        const string directPath = @"HID: \\?\HID#VID_0B05&PID_19AF";
+        bool separate = aura && description == "ASUS Aura USB Mainboard Device" &&
+            firmware == "AULA3-AR32-0309" && zones == 4 &&
+            location.StartsWith(directPath, StringComparison.OrdinalIgnoreCase) &&
+            location.Length > directPath.Length && location[directPath.Length] is '&' or '#';
         int pixels = 0;
         bool split = zones is >= 2 and <= 32 || (zones == 1 && verified);
         var key = LightDevice.Key("sdk", $"{name}|{vendor}|{serial}|{location}");
@@ -230,6 +238,10 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
             if (version < 6) continue;
             int zoneActive = reader.ReadInt32();
             var perZone = Modes(reader.ReadUInt16());
+            const uint configuredLinear = 62 | (1 << 12);
+            separate = separate && perZone.Length == 0 && zoneActive == -1 &&
+                (i == 0 ? actual == 3 && zoneFlags == 0 :
+                    maximum == 500 && zoneFlags == configuredLinear && zoneName == prefix + i);
             if (verified) verified = vendor == "Gigabyte"
                 ? zoneActive is -1 or 0 && perZone.Length == 7 && GigabyteModes(perZone)
                 : perZone.Length == 0;
@@ -302,7 +314,11 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
             SdkWrite select = direct == preferred ? new(1100, [], 0, true) : ModeWrite(direct);
             // Preserve a disabled fixed section when the last header is resized to zero.
             if (connectors.Length > 0 && parts.Count == 1) sections = parts.ToArray();
-            return new(device with { Sections = sections, Headers = connectors }, [select, new(1050, frame, 6)], null);
+            return new(device with { Sections = sections, Headers = connectors }, [select, new(1050, frame, 6)], null)
+            {
+                IndependentZones = separate && aura && controllerFlags == 1 && sections.Length == zones &&
+                    connectors.Length == zones - 1 && direct is { Index: 0, NameRank: 0, Flags: PerLed }
+            };
         }
         var uniform = safe.Where(m => m.Uniform).MinBy(m => m.NameRank);
         if (uniform != null) return new(device with { UniformColor = true }, [ModeWrite(uniform)], null);

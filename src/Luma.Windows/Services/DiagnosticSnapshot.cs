@@ -67,7 +67,16 @@ internal static class DiagnosticSnapshot
         {
             text.Append($"  ·  速度 {state.Scene.Speed}%");
             var interval = Session.HardwareInterval(state, report.Devices, settings.Excluded);
-            if (interval > TimeSpan.Zero) text.Append($"  ·  目标采样间隔 {interval.TotalMilliseconds:0} ms");
+            if (interval > TimeSpan.Zero)
+            {
+                if (state.Scene.Effect == Effect.Breathe && interval.TotalMilliseconds < 100)
+                {
+                    var (fast, slow) = Effects.BreathRange(state.Scene, state.Level, interval);
+                    text.Append(fast == slow ? $"  ·  目标采样间隔 {fast.TotalMilliseconds:0} ms" :
+                        $"  ·  自适应采样 {fast.TotalMilliseconds:0}–{slow.TotalMilliseconds:0} ms");
+                }
+                else text.Append($"  ·  目标采样间隔 {interval.TotalMilliseconds:0} ms");
+            }
             else text.Append("  ·  无启用灯区，动画输出暂停");
         }
         if (state.IsLit && !state.Animated && state.ColorAt(0) == Rgb.Black) text.Append("  ·  输出为黑色");
@@ -99,6 +108,9 @@ internal static class DiagnosticSnapshot
         }
         else if (session.Screen.Diagnostic is { State: not LogState.Disabled }) text.Append("  ·  开关已关");
         text.AppendLine();
+        if (settings.Screen.Enabled && session.ScreenTransfers?.Timing() is { } framesTiming)
+            text.AppendLine($"  最近 {framesTiming.Count} 次屏幕传输（含保活）  ·  间隔中位数 {framesTiming.MedianMs:F1} ms" +
+                $"  ·  间隔 P95 {framesTiming.P95Ms:F1} ms  ·  USB 耗时 P95 {framesTiming.WriteP95Ms:F1} ms");
     }
 
     internal static void AppendDevices(StringBuilder text, DeviceReport report, string[] excluded)

@@ -146,6 +146,13 @@ internal sealed partial class Session : IAsyncDisposable
         {
             var light = lights[i];
             if (excluded.Length > 0 && excluded.Contains(light.Id)) continue;
+            if (light.Sections.Length > 0 && excluded.Length >= light.Sections.Length)
+            {
+                bool enabled = false;
+                foreach (var section in light.Sections)
+                    if (!excluded.Contains(section.Id)) { enabled = true; break; }
+                if (!enabled) continue;
+            }
             if (!light.UniformColor) return interval;
             uniform = true;
         }

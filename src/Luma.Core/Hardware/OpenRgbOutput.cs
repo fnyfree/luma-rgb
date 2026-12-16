@@ -21,23 +21,24 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     private ReadOnlyMemory<byte> _pending;
     private readonly Dictionary<int, int> _counts = [];
     private byte[]? _notification;
-    private readonly record struct Reply(int Id, int Code, int Status);
+    private readonly record struct Reply(int Id, int Code, int Status, long Received);
     private Channel<Reply>? _replies;
     private readonly Reply[] _group = new Reply[8];
-    private int _directBytes;
+    private bool _canBatch;
     private bool _serial;
     private int _expecting;
     private int _writing;
     private volatile bool _disconnected;
     private NetworkStream _stream = null!;
     private long _nextModeWrite;
+    private long _pendingDirect;
     internal Func<long> ModeClock { get; set; } = static () => Environment.TickCount64;
     private Endpoint[]? _mixedOrder;
     public const int ModeIntervalMs = 100;
     internal bool ModePending { get; private set; }
-    internal long PendingAt => ModePending ? _nextModeWrite : 0;
+    internal long PendingAt => ModePending ? _nextModeWrite : _pendingDirect;
     private int _resendReceiver;
-    internal bool NeedsWrite => ModePending || Volatile.Read(ref _resendReceiver) != 0;
+    internal bool NeedsWrite => ModePending || _pendingDirect != 0 || Volatile.Read(ref _resendReceiver) != 0;
 
     // A sleeping receiver can miss its first frame even though the server
     // acknowledged it. Invalidate its cache only on the normal writer thread.
@@ -55,6 +56,25 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         internal bool Failed;
         internal uint Mask;
         internal string[]? LastExclusions;
+        internal bool IndependentZones;
+        internal SdkWrite[]? ZoneFrames;
+        internal int MinSpacing;
+        internal long AvailableAt;
+
+        internal SdkWrite[] BuildZones()
+        {
+            var zones = new SdkWrite[Info.Sections.Length];
+            for (int i = 0; i < zones.Length; i++)
+            {
+                int count = Info.Sections[i].Count;
+                var body = new byte[10 + 4 * count];
+                BinaryPrimitives.WriteInt32LittleEndian(body, body.Length);
+                BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(4), i);
+                BinaryPrimitives.WriteUInt16LittleEndian(body.AsSpan(8), checked((ushort)count));
+                zones[i] = new(1051, body, 10);
+            }
+            return zones;
+        }
 
         internal uint Disabled(string[] excluded)
         {
@@ -190,12 +210,17 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 _skipped.Add(SkippedLight.Known(device, cause));
                 if (device.Headers.Length > 0) _inactiveBoards.Add(new(id, device, []));
             }
-            else _endpoints.Add(new(id, device, controller.Writes));
+            else _endpoints.Add(new(id, device, controller.Writes)
+            {
+                IndependentZones = controller.IndependentZones && device.Sections.Length != 0,
+                MinSpacing = controller.IndependentZones ? AuraSpacing(device.Sections) : 0
+            });
         }
         // A mixed SDK connection has more than one cadence. Track only
         // successful, individual commands there. Single-rate connections
         // already have a worker counter and need no extra measurements.
-        bool mixed = _endpoints.Any(e => e.Info.UniformColor) && _endpoints.Any(e => !e.Info.UniformColor);
+        bool mixed = _endpoints.Count > 1 && (_endpoints.Any(e => e.MinSpacing > 0)
+            || _endpoints.Any(e => e.Info.UniformColor) && _endpoints.Any(e => !e.Info.UniformColor));
         for (int i = 0; i < _endpoints.Count; i++)
         {
             var endpoint = _endpoints[i];
@@ -223,7 +248,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         // setup, explicit colors and shutdown in their original SDK order.
         _mixedOrder = Devices.Any(device => !device.UniformColor) && Devices.Any(device => device.UniformColor)
             ? _endpoints.OrderBy(endpoint => endpoint.Info.UniformColor).ToArray() : null;
-        _directBytes = DirectSize();
+        _canBatch = CanBatch();
     }
 
     public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation) =>
@@ -235,7 +260,8 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     // Only automatic intermediate ticks may be coalesced. Explicit colors,
     // changes to excluded zones and shutdown still drain through the normal path.
     internal ValueTask ApplyAnimationAsync(Rgb color, string[] excluded, HeaderPhase phase,
-        CancellationToken cancellation) => ApplyFrameAsync(color, excluded, phase, null, cancellation, true);
+        CancellationToken cancellation, Effect effect = Effect.Breathe) =>
+        ApplyFrameAsync(color, excluded, phase, null, cancellation, effect);
 
     /// <summary>Address one known controller without sending a mode, color or blackout to its peers.</summary>
     public ValueTask ApplyDeviceAsync(string deviceId, Rgb color, CancellationToken cancellation)
@@ -246,8 +272,9 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ApplyFrameAsync(Rgb color, string[] excluded, HeaderPhase phase, string? deviceId,
-        CancellationToken cancellation, bool animation = false)
+        CancellationToken cancellation, Effect? effect = null)
     {
+        bool animation = effect.HasValue;
         if (!IsAvailable) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
         // One writer per whole frame, taken before any shared buffer is assembled: a
         // concurrent public call — global or targeted — fails here instead of
@@ -257,21 +284,25 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             throw new InvalidOperationException("OpenRGB 输出必须依次发送。");
         try
         {
-            if (deviceId == null) ModePending = false;
+            if (deviceId == null)
+            {
+                ModePending = false;
+                _pendingDirect = 0;
+            }
             if (deviceId == null && Volatile.Read(ref _resendReceiver) != 0 &&
                 Interlocked.Exchange(ref _resendReceiver, 0) != 0)
                 foreach (var endpoint in _endpoints)
                     if (!endpoint.Failed && SteelSeriesUsb.CanResend(endpoint.Info) && !excluded.Contains(endpoint.Info.Id))
                         endpoint.Last = null;
-            if (_directBytes > 0 && excluded.Length == 0 && phase == HeaderPhase.None && deviceId == null)
+            if (_canBatch && excluded.Length == 0 && phase == HeaderPhase.None && deviceId == null)
             {
-                BeginRequest(_endpoints.Count);
-                if (PrepareDirect(color))
+                var plan = PrepareDirect(color, effect);
+                if (plan.HasValue)
                 {
-                    await SendDirectAsync(color, excluded, cancellation).ConfigureAwait(false);
+                    if (plan.Value.Count != 0)
+                        await SendDirectAsync(color, excluded, cancellation, plan.Value).ConfigureAwait(false);
                     return;
                 }
-                Interlocked.Exchange(ref _expecting, 0);
             }
             bool changed = false, wroteMode = false;
             var order = animation ? _mixedOrder : null;
@@ -283,6 +314,8 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 var current = disabled ? Rgb.Black : color;
                 var test = disabled || endpoint.Info.Headers.Length == 0 ? HeaderPhase.None : phase;
                 var mask = endpoint.Disabled(excluded);
+                if (mask != 0 && mask == uint.MaxValue >> (32 - endpoint.Info.Sections.Length))
+                    current = Rgb.Black;
                 if (endpoint.Last == current && endpoint.Mask == mask && endpoint.Phase == test)
                 {
                     endpoint.LastExclusions = excluded;
@@ -310,18 +343,44 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 try
                 {
                     long started = endpoint.Info.Delivery == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
-                    foreach (var write in endpoint.Writes)
+                    // Send a full frame on transitions, diagnostics and blackouts.
+                    // Only omit zones already confirmed black in the last frame.
+                    bool partial = endpoint.IndependentZones && mask != 0 && animation &&
+                        test == HeaderPhase.None && endpoint.Phase == test && endpoint.Mask == mask &&
+                        endpoint.Last.HasValue && endpoint.Last != Rgb.Black && current != Rgb.Black;
+                    if (partial)
                     {
-                        if (write.Once && endpoint.Last.HasValue) continue;
-                        write.Paint(current, endpoint.Info.Sections, mask);
-                        if (test != HeaderPhase.None && write.Code == 1050)
-                            PaintHeaders(write, endpoint.Info.Headers, test, excluded);
-                        if (_disconnected) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
-                        if (_replies != null) BeginRequest(1);
-                        await SendAsync(endpoint.Index, write.Code, write.Body, cancellation).ConfigureAwait(false);
-                        await AckAsync(endpoint.Index, write.Code, cancellation).ConfigureAwait(false);
+                        var zones = endpoint.ZoneFrames ??= endpoint.BuildZones();
+                        try
+                        {
+                            for (int z = 0; z < zones.Length; z++)
+                            {
+                                if ((mask & (1u << z)) != 0) continue;
+                                zones[z].Paint(current);
+                                await SendWriteAsync(endpoint.Index, zones[z], cancellation).ConfigureAwait(false);
+                            }
+                        }
+                        catch (RejectedCommand)
+                        {
+                            // A valid refusal leaves the reply stream aligned. Repair
+                            // this frame and keep using full writes on this connection.
+                            partial = endpoint.IndependentZones = false;
+                        }
+                    }
+                    if (!partial)
+                    {
+                        foreach (var write in endpoint.Writes)
+                        {
+                            if (write.Once && endpoint.Last.HasValue) continue;
+                            write.Paint(current, endpoint.Info.Sections, mask);
+                            if (test != HeaderPhase.None && write.Code == 1050)
+                                PaintHeaders(write, endpoint.Info.Headers, test, excluded);
+                            await SendWriteAsync(endpoint.Index, write, cancellation).ConfigureAwait(false);
+                        }
                     }
                     endpoint.Info.Delivery?.Written(started, animation);
+                    if (endpoint.MinSpacing != 0)
+                        endpoint.AvailableAt = ModeClock() + endpoint.MinSpacing;
                     endpoint.Last = current;
                     endpoint.Phase = test;
                     endpoint.LastExclusions = excluded;
@@ -352,6 +411,15 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendWriteAsync(int index, SdkWrite write, CancellationToken cancellation)
+    {
+        if (_disconnected) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
+        if (_replies != null) BeginRequest(1);
+        await SendAsync(index, write.Code, write.Body, cancellation).ConfigureAwait(false);
+        await AckAsync(index, write.Code, cancellation).ConfigureAwait(false);
+    }
+
     private static void PaintHeaders(SdkWrite frame, SdkHeader[] headers, HeaderPhase phase, string[] excluded)
     {
         foreach (var header in headers)
@@ -366,36 +434,58 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     // SDK 6 dispatches writes by controller. Combine only established, independent
     // direct updates. Mode selection, resizing, diagnostic phases and targeted writes
     // retain the serial request/acknowledgement path.
-    private int DirectSize()
+    private bool CanBatch()
     {
-        if (_serial || Version != 6 || _endpoints.Count < 2 || _endpoints.Count > _group.Length) return 0;
+        if (_serial || Version != 6 || _endpoints.Count < 2 || _endpoints.Count > _group.Length) return false;
         int size = 0;
         foreach (var e in _endpoints)
         {
-            if (e.Failed || e.Writes is not [{ Once: true }, { Code: 1050, ColorStart: 6 }]) return 0;
+            if (e.Failed || e.Writes is not [{ Once: true }, { Code: 1050, ColorStart: 6 }]) return false;
             size += 16 + e.Writes[1].Body.Length;
-            if (size > _outgoing.Length) return 0;
+            if (size > _outgoing.Length) return false;
         }
-        return size;
+        return true;
     }
 
     internal void UseSerialWrites()
     {
         _serial = true;
-        _directBytes = 0;
+        _canBatch = false;
     }
 
     internal sealed class BatchTimeout(OperationCanceledException error)
         : OperationCanceledException(error.Message, error, error.CancellationToken);
 
-    private bool PrepareDirect(Rgb color)
+    // On the measured Aura firmware, a full update holds the USB device
+    // for about 4 ms per 20 LEDs (one packet minimum per lit zone). Keep
+    // other controllers moving while the last frame is still on the wire.
+    private static int AuraSpacing(LightSection[] sections)
+    {
+        int reports = 0;
+        foreach (var section in sections) reports += (section.Count + 19) / 20;
+        return reports >= 10 ? Math.Min(150, 4 * reports) : 0;
+    }
+
+    private readonly record struct Batch(int Size, int Slots, int Count, long Start, long Tick, bool Animation);
+
+    private Batch? PrepareDirect(Rgb color, Effect? effect)
     {
         foreach (var e in _endpoints)
-            if (!e.Last.HasValue || e.Last == color || e.Phase != HeaderPhase.None ||
-                e.LastExclusions is not { Length: 0 }) return false;
-        int offset = 0;
-        foreach (var e in _endpoints)
+            if (!e.Last.HasValue || e.Phase != HeaderPhase.None ||
+                e.LastExclusions is not { Length: 0 }) return null;
+        int offset = 0, slots = 0, count = 0;
+        long now = ModeClock();
+        for (int slot = 0; slot < _endpoints.Count; slot++)
         {
+            var e = _endpoints[slot];
+            if (e.Last == color) continue;
+            if (effect == Effect.Breathe && color != Rgb.Black && e.MinSpacing > 0 && now < e.AvailableAt)
+            {
+                if (_pendingDirect == 0 || e.AvailableAt < _pendingDirect) _pendingDirect = e.AvailableAt;
+                continue;
+            }
+            slots |= 1 << slot;
+            count++;
             var pixels = e.Writes[1];
             var packet = _outgoing.AsSpan(offset, 16 + pixels.Body.Length);
             WriteHeader(packet, e.Index, pixels.Code, pixels.Body.Length);
@@ -403,26 +493,27 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             SdkWrite.Fill(packet[22..], color);
             offset += packet.Length;
         }
-        return true;
+        return new Batch(offset, slots, count, System.Diagnostics.Stopwatch.GetTimestamp(), now, effect.HasValue);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendDirectAsync(Rgb color, string[] excluded, CancellationToken cancellation)
+    private async ValueTask SendDirectAsync(Rgb color, string[] excluded, CancellationToken cancellation, Batch plan)
     {
         try
         {
-            await _stream.WriteAsync(_outgoing.AsMemory(0, _directBytes), cancellation).ConfigureAwait(false);
+            BeginRequest(plan.Count);
+            await _stream.WriteAsync(_outgoing.AsMemory(0, plan.Size), cancellation).ConfigureAwait(false);
             _group[0] = await NextReplyAsync(cancellation).ConfigureAwait(false);
             // Different controllers may answer in any order. Require exactly one
             // acknowledgement per wire ID before publishing the new state.
             int seen = 0;
             bool changed = false;
-            for (int i = 0; i < _endpoints.Count; i++)
+            for (int i = 0; i < plan.Count; i++)
             {
                 var reply = _group[i];
                 int slot = 0;
                 while (slot < _endpoints.Count && _endpoints[slot].Index != reply.Id) slot++;
-                if (slot == _endpoints.Count || reply.Code != 1050 || (seen & (1 << slot)) != 0)
+                if ((plan.Slots & (1 << slot)) == 0 || reply.Code != 1050 || (seen & (1 << slot)) != 0)
                     throw new InvalidDataException("OpenRGB 应答与命令不符。");
                 if (reply.Status == 4) throw new IOException("设备编号已更改，正在重新连接。");
                 seen |= 1 << slot;
@@ -436,6 +527,9 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 {
                     e.Last = color;
                     e.LastExclusions = excluded;
+                    e.AvailableAt = plan.Tick + e.MinSpacing;
+                    // A late board response must not be counted as RAM or GPU latency.
+                    e.Info.Delivery?.Written(plan.Start, plan.Animation, reply.Received);
                 }
             }
             if (changed) Snapshot();
@@ -496,7 +590,8 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     private async ValueTask<Reply> ReadReplyAsync(int id, CancellationToken ct)
     {
         await ReadExactAsync(_ack, ct).ConfigureAwait(false);
-        return new(id, BinaryPrimitives.ReadInt32LittleEndian(_ack), BinaryPrimitives.ReadInt32LittleEndian(_ack.AsSpan(4)));
+        return new(id, BinaryPrimitives.ReadInt32LittleEndian(_ack), BinaryPrimitives.ReadInt32LittleEndian(_ack.AsSpan(4)),
+            System.Diagnostics.Stopwatch.GetTimestamp());
     }
 
     private void StartReader()

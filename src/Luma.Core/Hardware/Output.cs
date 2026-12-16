@@ -90,7 +90,7 @@ public interface IOutputFactory
 public sealed class OutputWorker : IAsyncDisposable
 {
     private readonly record struct Request(Preferences Settings, Rgb Color, long Generation, long Intent,
-        HeaderPhase Phase, bool Animation);
+        HeaderPhase Phase, Effect? Animation);
     private readonly Channel<Request> _frames = Channel.CreateBounded<Request>(new BoundedChannelOptions(1)
     {
         SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
@@ -118,7 +118,7 @@ public sealed class OutputWorker : IAsyncDisposable
     }
 
     public void Send(Preferences settings, Rgb color, bool refresh = false, long intent = 0,
-        HeaderPhase phase = HeaderPhase.None, bool animation = false)
+        HeaderPhase phase = HeaderPhase.None, Effect? animation = null)
     {
         var stamp = refresh ? Interlocked.Increment(ref _generation) : Interlocked.Read(ref _generation);
         _frames.Writer.TryWrite(new(settings, color, stamp, intent, phase, animation));
@@ -228,14 +228,14 @@ public sealed class OutputWorker : IAsyncDisposable
                 stage = OutputStage.Write;
                 var previousCount = output.Devices.Count;
                 long started = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (request.Animation && output is OpenRgbOutput streaming)
-                    await streaming.ApplyAnimationAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
+                if (request.Animation is { } effect && output is OpenRgbOutput streaming)
+                    await streaming.ApplyAnimationAsync(request.Color, settings.Excluded, request.Phase, write.Token, effect).ConfigureAwait(false);
                 else if (output is IHeaderOutput headers)
                     await headers.ApplyAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
                 else
                     await output.ApplyAsync(request.Color, settings.Excluded, write.Token).ConfigureAwait(false);
                 if (output is OpenRgbOutput server) Volatile.Write(ref _pendingAt, server.PendingAt);
-                _activity.Written(started, request.Animation);
+                _activity.Written(started, request.Animation.HasValue);
                 last = request.Color;
                 lastPhase = request.Phase;
                 exclusions = settings.Excluded;

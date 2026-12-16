@@ -30,6 +30,10 @@ internal static class HidWindowChecks
                !CoolerHid.RejectsQueuedWrites(109) && !CoolerHid.RejectsQueuedWrites(0),
             "only unsupported-queue and invalid-buffer codes latch the serial LCD fallback");
         using var writer = new CoolerHid.FrameWindow();
+        verify(CoolerHid.ReducedDepth(32, 1784) == 16 && CoolerHid.ReducedDepth(32, 87) == 16 &&
+               CoolerHid.ReducedDepth(16, 1784) == 1 && CoolerHid.ReducedDepth(32, 1) == 1 &&
+               CoolerHid.ReducedDepth(32, 996) == 32 && CoolerHid.ReducedDepth(16, 258) == 16,
+            "larger LCD buffers fall back to the original group size before serial transfers");
         var frame = new byte[TrccProtocol.FrameBytes];
         new Random(96).NextBytes(frame);
         using (var pipe = Connect(1024, out var client))
@@ -58,7 +62,7 @@ internal static class HidWindowChecks
                 new Random(pass).NextBytes(frame);
                 using var timeout = new CancellationTokenSource(3000);
                 var read = receiver.ReadExactlyAsync(received, timeout.Token).AsTask();
-                writer.Send(sender, frame, default);
+                writer.Send(sender, frame, default, pass == 1 ? 16 : CoolerHid.FrameWindow.Depth);
                 read.GetAwaiter().GetResult();
                 bool match = true;
                 for (int i = 0; i < Count; i++)
@@ -78,6 +82,18 @@ internal static class HidWindowChecks
             try { writer.Send(sender, frame, default); }
             catch (IOException e) { transient = !CoolerHid.RejectsQueuedWrites(e.HResult); }
             verify(transient, "a broken LCD pipe reports a transient error that never latches the fallback");
+        }
+        // All reusable slots have completed at least once. A signaled event left
+        // by the previous group must not satisfy the next pending USB-style write.
+        using var blocked = Connect(1024, out var pending);
+        using (pending)
+        {
+            long before = Environment.TickCount64;
+            bool timedOut = false;
+            try { writer.Send(pending, frame, default); }
+            catch (IOException e) when (e.HResult is 258 or 996) { timedOut = true; }
+            verify(timedOut && writer.Usable && Environment.TickCount64 - before >= 500,
+                "overlapped events wait for the new write after a successful group");
         }
     }
 

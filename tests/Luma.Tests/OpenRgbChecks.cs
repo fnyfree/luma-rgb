@@ -31,14 +31,14 @@ internal static partial class OpenRgbChecks
                 True(!router.NeedsRepeat);
                 Interlocked.Add(ref tick, 25);
                 var held = new Rgb(10, 20, 30);
-                router.Send(settings, held, animation: true);
+                router.Send(settings, held, animation: Effect.Breathe);
                 Equal(held.R, (await peer.Expect(2, 1050))[6]);
                 while (!router.NeedsRepeat) await Task.Delay(5, peer.Token);
                 Interlocked.Add(ref tick, 100);
-                router.Send(settings, held, animation: true);
+                router.Send(settings, held, animation: Effect.Breathe);
                 Equal(held.R, (await peer.Expect(1, 1101))[^4]);
                 while (router.NeedsRepeat) await Task.Delay(5, peer.Token);
-                router.Send(settings, held, animation: true);
+                router.Send(settings, held, animation: Effect.Breathe);
             }
             await peer.ExpectClosed();
         });

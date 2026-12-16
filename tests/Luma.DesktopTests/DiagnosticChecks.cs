@@ -86,7 +86,7 @@ internal static class DiagnosticChecks
                 log.Contains("灯口均未启用") && log.Contains("JARGB 1 = 0 颗") && log.Contains("JAF = 0 颗") &&
                 log.Contains("跳过 主板 × 1"), "five-plus-one shows the controller category, disabled ports and remedy");
             verify?.Invoke(log.Contains("内存 #2  ·  已单独关闭") && log.Contains("分区 1 已关闭") &&
-                log.Contains("亮度 33%") && log.Contains("目标采样间隔 30 ms") && log.Contains("速度 45%") &&
+                log.Contains("亮度 33%") && log.Contains("自适应采样 41–120 ms") && log.Contains("速度 45%") &&
                 log.Contains("统一调色（模式间隔 100 ms）") && log.Contains("已写入") && log.Contains("上次完成于") &&
                 log.Contains("OpenRGB 服务  运行中") && log.Contains("PawnIO  运行中"),
                 "snapshot distinguishes output, exclusions, sections, effective level and local services");
@@ -127,6 +127,11 @@ internal static class DiagnosticChecks
                Session.HardwareInterval(breathing, lights, ["a", "b"]) == TimeSpan.Zero &&
                Session.HardwareInterval(breathing with { Level = 0 }, lights, []) == TimeSpan.Zero,
                "full speed for active pixels, mode limit for uniform-only, no animation for all disabled lights");
+        LightDevice[] split = [new("a", "", "", 2)
+            { Sections = [new("s1", "", 0, 1), new("s2", "", 1, 1)] }];
+        verify(Session.HardwareInterval(breathing, split, ["s1", "s2"]) == TimeSpan.Zero &&
+            Session.HardwareInterval(breathing, split, ["s2"]) > TimeSpan.Zero,
+            "muting all child sections suspends pulses until a single section returns");
         var usb = new Inventory("", [], [], false).WithUsb(
             [@"\\?\hid#vid_1038&pid_1838&mi_00#private", @"\\?\hid#vid_1038&pid_1838&mi_03&col01#SerialABC",
              @"\\?\hid#vid_1038&pid_1838&mi_03&col02#SerialABC", @"\\?\hid#vid_1038&pid_1644&mi_01#SerialABC",

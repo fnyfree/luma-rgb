@@ -127,7 +127,7 @@ internal static class Worker
                 await Until(() => b.Reports.Any(r => r is { State: ConnectionState.Paused, Fault: null } &&
                     r.Skipped.Single().Cause == SkipCause.ReservedMsi));
                 b.Time.Advance(30);
-                worker.Send(reserved, new(1, 3, 5), animation: true);
+                worker.Send(reserved, new(1, 3, 5), animation: Effect.Breathe);
                 await Until(() => b.Conflicts == 2);
                 worker.Send(reserved, Rgb.Black);
             }
@@ -146,7 +146,7 @@ internal static class Worker
                 await Until(() => routes.Gpu.Colors.Count == 1);
                 for (byte i = 1; i <= 12; i++)
                 {
-                    router.Send(settings, new Rgb(i, 0, 12), animation: true);
+                    router.Send(settings, new Rgb(i, 0, 12), animation: Effect.Breathe);
                     await Until(() => routes.Gpu.Colors.Count == i + 1);
                 }
                 Equal(1, routes.Scans);
@@ -154,16 +154,16 @@ internal static class Worker
                 var previous = routes.Gpu.Colors.Count;
                 routes.Signal = true;
                 time.Advance(3);
-                router.Send(settings, Rgb.White, animation: true);
+                router.Send(settings, Rgb.White, animation: Effect.Breathe);
                 await Until(() => routes.Gpu.Disposals == 1);
                 Equal(previous, routes.Gpu.Colors.Count);
                 routes.Signal = false;
                 time.Advance(1);
-                router.Send(settings, Rgb.White, animation: true);
+                router.Send(settings, Rgb.White, animation: Effect.Breathe);
                 await Until(() => routes.Gpu.Colors.Count == previous + 1);
                 using (await router.PauseAsync("pause", default))
                 {
-                    router.Send(settings, new Rgb(15, 22, 33), animation: true);
+                    router.Send(settings, new Rgb(15, 22, 33), animation: Effect.Breathe);
                     Equal(previous + 1, routes.Gpu.Colors.Count);
                 }
                 await Until(() => routes.Gpu.Colors.Count == previous + 2);
@@ -172,12 +172,12 @@ internal static class Worker
                 await Until(() => routes.Gpu.Opens == 4 && routes.Gpu.Colors.Count == previous + 3);
                 var preview = settings with { Output = OutputKind.Preview };
                 router.Send(preview, Rgb.Black);
-                router.Send(preview, Rgb.White, animation: true);
+                router.Send(preview, Rgb.White, animation: Effect.Breathe);
                 await Until(() => routes.Gpu.Disposals == 4);
                 Equal(previous + 3, routes.Gpu.Colors.Count);
                 router.Send(settings, Rgb.White);
                 await Until(() => routes.Gpu.Colors.Count == previous + 4);
-                for (int i = 0; i < 5000; i++) router.Send(settings, new Rgb((byte)i, 123, 76), animation: true);
+                for (int i = 0; i < 5000; i++) router.Send(settings, new Rgb((byte)i, 123, 76), animation: Effect.Breathe);
                 router.Send(settings, Rgb.Black);
             }
             finally { await router.DisposeAsync(); }

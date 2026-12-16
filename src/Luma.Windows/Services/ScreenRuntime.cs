@@ -68,6 +68,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     private readonly IScreenBus _bus;
     private IScreenPanel? _panel;
     private ScreenClip? _clip;
+    private LoopPackets? _loop;
     private byte[]? _pixels, _frame;
     private ScreenPreview? _preview;
     private ScreenSettings? _last, _failedMedia;
@@ -82,6 +83,8 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     internal int Frames { get; private set; }
     internal int Renders { get; private set; }
     internal long TransferMilliseconds { get; private set; }
+    internal OutputActivity? Transfers => Volatile.Read(ref _transfers);
+    private OutputActivity? _transfers;
 
     internal ScreenRuntime(Action<ScreenReport> notify, IScreenBus? bus = null)
     {
@@ -105,19 +108,36 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     {
         Thread.CurrentThread.Name ??= "Luma LCD";
         int delay = Timeout.Infinite;
+        FrameAlarm? motion = null;
+        WaitHandle[]? signals = null;
+        bool armed = false;
         try
         {
             while (!_closing)
             {
-                _wake.WaitOne(delay);
+                if (armed)
+                {
+                    // A setting change or shutdown always wins over playback.
+                    if (WaitHandle.WaitAny(signals!) == 0) motion!.Stop();
+                    armed = false;
+                }
+                else _wake.WaitOne(delay);
                 var request = _pending;
                 if (_closing || request == null) continue;
                 long now = Environment.TickCount64;
                 try
                 {
                     _stage = LogArea.Display;
+                    long started = Stopwatch.GetTimestamp();
                     int interval = Process(request, now);
-                    delay = Math.Max(1, interval - (int)Math.Min(60000, Environment.TickCount64 - now));
+                    var remaining = TimeSpan.FromMilliseconds(interval) - Stopwatch.GetElapsedTime(started);
+                    delay = Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds));
+                    if (interval == ScreenRefresh.PlaybackPoll && _panel != null && remaining > TimeSpan.Zero)
+                    {
+                        motion ??= new FrameAlarm();
+                        signals ??= [_wake, motion];
+                        armed = motion.Start(remaining);
+                    }
                 }
                 catch (Exception e) when (!_closing && e is not (StackOverflowException or AccessViolationException))
                 {
@@ -149,6 +169,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         catch (Exception) when (_closing) { }
         finally
         {
+            motion?.Dispose();
             if (_blackOnExit && _panel != null)
             {
                 try { if (!_bus.Busy()) SendBlack(); }
@@ -200,6 +221,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         if (wants && _found && !_other && _panel == null && now >= _nextTry)
         {
             _panel = _bus.Connect(_stop.Token);
+            Volatile.Write(ref _transfers, new OutputActivity());
             _panelLabel = $"已连接  ·  320 × 240  ·  PM {_panel.Model}";
             _error = null;
         }
@@ -215,6 +237,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
 
         if (!view && (_panel == null || black))
         {
+            _loop = null;
             _background.Clear();
             _sensors.Dispose();
             _sample = default;
@@ -265,6 +288,37 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         else CloseClip();
 
         _pixels ??= new byte[TrccProtocol.PixelBytes];
+        if (!view && !black && !request.Paused && _panel != null && _clip != null &&
+            LoopPackets.Eligible(opt, _clip.Info.Count))
+        {
+            // The tray only needs the USB representation. Populate slots on
+            // demand, never decode ahead or change the media clock.
+            if (_loop?.Options != opt) _loop = new LoopPackets(opt, _clip.Info.Count);
+            if (_loop.Packets[index] is not { } packet)
+            {
+                ScreenRenderer.RenderPixels(opt, default, default, request.Folder, _clip, index, _background, _pixels);
+                packet = new byte[TrccProtocol.FrameBytes];
+                TrccProtocol.Encode(_pixels, packet, opt.Angle, opt.Brightness);
+                _loop.Packets[index] = packet;
+                Renders++;
+            }
+            // Cached USB frames never replace the editable preview's pixels.
+            // Returning to a preview, pause or overlay must rebuild that image.
+            _last = null;
+            _preview = null;
+            _failedMedia = null;
+            _brightness = -1;
+            if (request != _pending || _closing) return 1;
+            int hold = _refresh.HoldMilliseconds(now, _panel.Model, true, _loop.LastSent != index);
+            if (hold == 0)
+            {
+                Transfer(_panel, packet, now);
+                _loop.LastSent = index;
+            }
+            Report(label, clip: _clip.Info);
+            return hold == 0 ? ScreenRefresh.PlaybackPoll : hold;
+        }
+        _loop = null;
         bool showTime = opt.Face is ScreenFace.Monitor or ScreenFace.Clock || opt.Overlay;
         var clock = showTime ? DateTime.Now : default;
         long minute = showTime ? clock.Ticks / TimeSpan.TicksPerMinute : -1;
@@ -348,6 +402,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         _stage = LogArea.ScreenWrite;
         var start = Stopwatch.GetTimestamp();
         panel.Display(packet, _stop.Token);
+        _transfers?.Written(start, true);
         _refresh.Sent(tick);
         TransferMilliseconds += (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         Frames++;
@@ -355,15 +410,29 @@ internal sealed class ScreenRuntime : IAsyncDisposable
 
     private void CloseClip()
     {
+        _loop = null;
         _clip?.Dispose();
         _clip = null;
     }
 
     private void ReleasePanel()
     {
+        _loop = null;
+        Volatile.Write(ref _transfers, null);
         _panel?.Dispose();
         _panel = null;
         _brightness = -1;
+    }
+
+    internal sealed class LoopPackets(ScreenSettings options, int count)
+    {
+        internal const int Limit = 4 * 1024 * 1024 / TrccProtocol.FrameBytes;
+        internal static bool Eligible(ScreenSettings settings, int frames) =>
+            settings is { Face: ScreenFace.Motion, Loop: true, Overlay: false } && frames is > 1 and <= Limit;
+
+        internal readonly ScreenSettings Options = options;
+        internal readonly byte[]?[] Packets = new byte[count][];
+        internal int LastSent = -1;
     }
 
     public async ValueTask CloseAsync(bool blackout)
