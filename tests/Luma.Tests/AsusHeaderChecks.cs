@@ -2,8 +2,6 @@ namespace Luma.Tests;
 
 internal static partial class OpenRgbChecks
 {
-    private const string AsusProduct = "Fixture Board";
-
     private static void RegisterAsusHeaders(Action<string, Action> test, Action<string, Func<Task>> asyncTest)
     {
         const string firmware = "AULA3-AR32-0309";
@@ -14,6 +12,8 @@ internal static partial class OpenRgbChecks
             await peer.Accept(AsusPorts([3, 120, 120, 120], fixedFirst: true, firmware: firmware),
                 BoardOrRam(address: "0x71"));
             using var sdk = await join;
+            Equal(83, sdk.Devices[0].BreathWindowMs);
+            Equal(0, sdk.Devices[1].BreathWindowMs);
             long now = 1000;
             sdk.ModeClock = () => now;
             string[] enabled = [];
@@ -26,17 +26,17 @@ internal static partial class OpenRgbChecks
             await initial;
             var mint = new Rgb(11, 20, 13);
             now += 42;
-            var fast = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token);
+            var fast = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token, Effect.Breathe);
             Equal(mint.R, (await peer.Expect(2, 1050))[6]);
             await fast;
             True(sdk.NeedsWrite && sdk.PendingAt > now && sdk.PendingAt <= now + 42);
             now += 42;
-            var settle = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token);
+            var settle = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token, Effect.Breathe);
             Equal(mint.R, (await peer.Expect(1, 1050))[6]);
             await settle;
             True(!sdk.NeedsWrite && sdk.PendingAt == 0);
             now += 30;
-            var off = sdk.ApplyAnimationAsync(Rgb.Black, enabled, HeaderPhase.None, peer.Token);
+            var off = sdk.ApplyAnimationAsync(Rgb.Black, enabled, HeaderPhase.None, peer.Token, Effect.Breathe);
             Equal((byte)0, (await peer.Expect(1, 1050))[6]);
             Equal((byte)0, (await peer.Expect(2, 1050))[6]);
             await off;
@@ -55,6 +55,37 @@ internal static partial class OpenRgbChecks
                 await normal;
                 True(!sdk.NeedsWrite);
             }
+            // The primary sample stayed white at a turn. Even after the
+            // transport gate expires, its next subdivision is RAM-only.
+            now += 200;
+            var subframe = new AnimationSample(Effect.Breathe, Intermediate: true);
+            var between = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token, subframe);
+            Equal(mint.G, (await peer.Expect(2, 1050))[7]);
+            await between;
+            True(sdk.NeedsWrite);
+            now += 41;
+            var boundary = sdk.ApplyAnimationAsync(mint, enabled, HeaderPhase.None, peer.Token, Effect.Breathe);
+            Equal(mint.G, (await peer.Expect(1, 1050))[^3]);
+            await boundary;
+            True(!sdk.NeedsWrite);
+
+            // If a late send left too little room for the primary, the
+            // subsequent subdivision can finish that missed update.
+            now += 72;
+            var early = sdk.ApplyAnimationAsync(Rgb.White, enabled, HeaderPhase.None, peer.Token, Effect.Breathe);
+            Equal((byte)255, (await peer.Expect(2, 1050))[7]);
+            await early;
+            now += 21;
+            var recover = sdk.ApplyAnimationAsync(Rgb.White, enabled, HeaderPhase.None, peer.Token, subframe);
+            Equal((byte)255, (await peer.Expect(1, 1050))[^3]);
+            await recover;
+            True(!sdk.NeedsWrite);
+            var dark = sdk.ApplyAnimationAsync(Rgb.Black, enabled, HeaderPhase.None, peer.Token, subframe);
+            Equal((byte)0, (await peer.Expect(1, 1050))[^3]);
+            Equal((byte)0, (await peer.Expect(2, 1050))[^3]);
+            await dark;
+            sdk.UseSerialWrites();
+            True(sdk.Devices.All(d => d.BreathWindowMs == 0));
         });
         test("Selective updates require an exact, contiguous Aura layout", () =>
         {
@@ -85,7 +116,7 @@ internal static partial class OpenRgbChecks
             var pixels = await peer.Expect(1, 1050);
             await first;
             True(pixels.AsSpan(6 + 12, 240 * 4).IndexOfAnyExcept((byte)0) < 0);
-            var step = sdk.ApplyAnimationAsync(new Rgb(9, 11, 13), muted, HeaderPhase.None, peer.Token);
+            var step = sdk.ApplyAnimationAsync(new Rgb(9, 11, 13), muted, HeaderPhase.None, peer.Token, Effect.Breathe);
             foreach (int i in new[] { 0, 3 })
             {
                 var body = await peer.Expect(1, 1051);
@@ -99,7 +130,7 @@ internal static partial class OpenRgbChecks
             await step;
             async Task<byte[]> Whole(Rgb color, string[] mask, HeaderPhase phase = HeaderPhase.None)
             {
-                var send = sdk.ApplyAnimationAsync(color, mask, phase, peer.Token);
+                var send = sdk.ApplyAnimationAsync(color, mask, phase, peer.Token, Effect.Breathe);
                 var body = await peer.Expect(1, 1050);
                 await send;
                 return body;
@@ -112,7 +143,7 @@ internal static partial class OpenRgbChecks
             var black = await Whole(Rgb.Black, muted);
             True(black.AsSpan(6).IndexOfAnyExcept((byte)0) < 0);
             await Whole(Rgb.White, muted);
-            var reject = sdk.ApplyAnimationAsync(new Rgb(6, 7, 9), muted, HeaderPhase.None, peer.Token);
+            var reject = sdk.ApplyAnimationAsync(new Rgb(6, 7, 9), muted, HeaderPhase.None, peer.Token, Effect.Breathe);
             await peer.Expect(1, 1051);
             await peer.Expect(1, 1051, status: 2);
             var fallback = await peer.Expect(1, 1050);
@@ -195,56 +226,4 @@ internal static partial class OpenRgbChecks
     }
 
     // Independent SDK 6 fixture. Only Direct's mode data is relevant.
-    private static byte[] AsusPorts(int[] lengths, string pid = "19AF", bool legacy = false, string vid = "0B05",
-        string vendor = "ASUS", int modeCount = 19, int activeMode = 0, int directFlags = 32, int controllerFlags = 1,
-        string? lastName = null, int lastMaximum = 500, int lastFlags = 62, bool lastMatrix = false,
-        bool lastMode = false, bool extraColor = false, bool fixedFirst = false, string firmware = "")
-    {
-        using var buffer = new MemoryStream();
-        using var w = new BinaryWriter(buffer);
-        w.Write(0); w.Write(0);
-        Text(w, "ASUS " + AsusProduct + (legacy ? " Addressable" : ""));
-        Text(w, vendor);
-        Text(w, legacy ? "ASUS Aura USB Device" : "ASUS Aura USB Mainboard Device");
-        Text(w, firmware); Text(w, ""); Text(w, $@"HID: \\?\hid#vid_{vid}&pid_{pid}&mi_00#fixture");
-        w.Write((ushort)modeCount); w.Write(activeMode);
-        for (int i = 0; i < modeCount; i++)
-        {
-            Text(w, i == 0 ? "Direct" : $"Effect {i}");
-            w.Write(i == 0 ? directFlags : 0); w.Write(new byte[9 * 4]);
-            w.Write(i == 0 ? 1 : 0); w.Write((ushort)0);
-        }
-        w.Write((ushort)lengths.Length);
-        for (int i = 0; i < lengths.Length; i++)
-        {
-            if (i == 0 && fixedFirst)
-            {
-                Text(w, "Aura Mainboard");
-                w.Write(1); w.Write(lengths[i]); w.Write(lengths[i]); w.Write(lengths[i]);
-                w.Write((ushort)0); w.Write((ushort)0); w.Write(0);
-                w.Write(-1); w.Write((ushort)0); Text(w, "");
-                continue;
-            }
-            bool last = i == lengths.Length - 1;
-            int number = fixedFirst ? i : i + 1;
-            Text(w, last && lastName != null ? lastName : $"Addressable RGB Header {number}");
-            w.Write(1); w.Write(0); w.Write(last ? lastMaximum : 500); w.Write(lengths[i]);
-            if (last && lastMatrix) { w.Write((ushort)12); w.Write(1); w.Write(1); w.Write(0); }
-            else w.Write((ushort)0);
-            w.Write((ushort)0);
-            w.Write((last ? lastFlags : 62) | (lengths[i] > 0 ? 4096 : 0));
-            w.Write(-1); w.Write((ushort)(last && lastMode ? 1 : 0));
-            if (last && lastMode) w.Write(ModeBytes(6, "Fixed"));
-            Text(w, "");
-        }
-        int colors = lengths.Sum();
-        w.Write((ushort)colors);
-        for (int i = 0; i < colors; i++) Text(w, "LED");
-        if (extraColor) colors++;
-        w.Write((ushort)colors); w.Write(new byte[4 * colors]);
-        w.Write((ushort)0); w.Write(controllerFlags); Text(w, "Desk"); w.Write(0);
-        var bytes = buffer.ToArray();
-        BitConverter.GetBytes(bytes.Length).CopyTo(bytes, 0);
-        return bytes;
-    }
 }

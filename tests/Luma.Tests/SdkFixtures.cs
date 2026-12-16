@@ -70,4 +70,59 @@ internal static partial class OpenRgbChecks
         BitConverter.GetBytes(bytes.Length).CopyTo(bytes, 0);
         return bytes;
     }
+
+    private const string AsusProduct = "Fixture Board";
+
+    internal static byte[] AsusPorts(int[] lengths, string pid = "19AF", bool legacy = false, string vid = "0B05",
+        string vendor = "ASUS", int modeCount = 19, int activeMode = 0, int directFlags = 32, int controllerFlags = 1,
+        string? lastName = null, int lastMaximum = 500, int lastFlags = 62, bool lastMatrix = false,
+        bool lastMode = false, bool extraColor = false, bool fixedFirst = false, string firmware = "")
+    {
+        using var buffer = new MemoryStream();
+        using var w = new BinaryWriter(buffer);
+        w.Write(0); w.Write(0);
+        Text(w, "ASUS " + AsusProduct + (legacy ? " Addressable" : ""));
+        Text(w, vendor);
+        Text(w, legacy ? "ASUS Aura USB Device" : "ASUS Aura USB Mainboard Device");
+        Text(w, firmware); Text(w, ""); Text(w, $@"HID: \\?\hid#vid_{vid}&pid_{pid}&mi_00#fixture");
+        w.Write((ushort)modeCount); w.Write(activeMode);
+        for (int i = 0; i < modeCount; i++)
+        {
+            Text(w, i == 0 ? "Direct" : $"Effect {i}");
+            w.Write(i == 0 ? directFlags : 0); w.Write(new byte[9 * 4]);
+            w.Write(i == 0 ? 1 : 0); w.Write((ushort)0);
+        }
+        w.Write((ushort)lengths.Length);
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            if (i == 0 && fixedFirst)
+            {
+                Text(w, "Aura Mainboard");
+                w.Write(1); w.Write(lengths[i]); w.Write(lengths[i]); w.Write(lengths[i]);
+                w.Write((ushort)0); w.Write((ushort)0); w.Write(0);
+                w.Write(-1); w.Write((ushort)0); Text(w, "");
+                continue;
+            }
+            bool last = i == lengths.Length - 1;
+            int number = fixedFirst ? i : i + 1;
+            Text(w, last && lastName != null ? lastName : $"Addressable RGB Header {number}");
+            w.Write(1); w.Write(0); w.Write(last ? lastMaximum : 500); w.Write(lengths[i]);
+            if (last && lastMatrix) { w.Write((ushort)12); w.Write(1); w.Write(1); w.Write(0); }
+            else w.Write((ushort)0);
+            w.Write((ushort)0);
+            w.Write((last ? lastFlags : 62) | (lengths[i] > 0 ? 4096 : 0));
+            w.Write(-1); w.Write((ushort)(last && lastMode ? 1 : 0));
+            if (last && lastMode) w.Write(ModeBytes(6, "Fixed"));
+            Text(w, "");
+        }
+        int colors = lengths.Sum();
+        w.Write((ushort)colors);
+        for (int i = 0; i < colors; i++) Text(w, "LED");
+        if (extraColor) colors++;
+        w.Write((ushort)colors); w.Write(new byte[4 * colors]);
+        w.Write((ushort)0); w.Write(controllerFlags); Text(w, "Desk"); w.Write(0);
+        var bytes = buffer.ToArray();
+        BitConverter.GetBytes(bytes.Length).CopyTo(bytes, 0);
+        return bytes;
+    }
 }

@@ -69,6 +69,8 @@ $test = '.\tests\Luma.DesktopTests\bin\Release\net10.0-windows10.0.26100.0\Luma.
 dotnet $test --breath-profile
 # 在独立的回环端口模拟一台整机调色设备和一台逐灯设备，统计实际到达的 SDK 6 命令
 dotnet $test --breath-mixed-profile
+# 模拟三路长灯带、两条内存和显卡，记录 SDK 6 逐灯命令的到达时间
+dotnet $test --breath-board-profile
 # 仅读取已运行的本机默认 OpenRGB SDK 与服务状态，不发送颜色或调整长度
 dotnet $test --inspect-sdk
 pwsh -NoProfile -File .\scripts\compatibility.ps1 -Fetch
@@ -90,6 +92,8 @@ dotnet $test --verify-components .\.tools\official --no-detect-test
 `--breath-profile` 在真实会话中用内存输出替代灯具。每轮预热 5 秒、采集 12 秒，依次测试亮度与速度为 33% / 45%、52% / 38%（预览开启）、100% / 90% 的呼吸灯。在峰值的 20% 到 90% 区间统计连续变色间隔和蓝色通道最大步长，避开波峰和波谷的重复色。CPU 以单个逻辑处理器为分母。该结果不包含 USB、SDK、设备固件或灯珠自身的延迟。脱敏日志统计整个周期的接口写入，暗部相同颜色会合并，两组间隔的统计口径不同。
 
 `--breath-mixed-profile` 在相同的三个场景中运行生产版客户端，测试端返回一个 Static 控制器与一个三分区 Direct 控制器的模拟描述。按接收端实际收到的模式命令和逐灯命令分别计数、计算间隔和步长。此时 CPU 和分配量包含模拟服务端。测试不启动 OpenRGB、不接触默认端口或真实硬件。第一个场景的托盘日志写到 `artifacts/diagnostic-mixed.log`。
+
+`--breath-board-profile` 使用独立回环端口，模拟板载 3 个位置、3 路各 120 个位置、两条各 8 个位置的内存和 1 个位置的显卡。三组亮度与速度分别为 40% / 45%、52% / 38%、55% / 80%。在每组预热 5 秒后采集 12 秒，按第 3 路末端、两条内存和显卡的绿色通道分别统计明暗变化区间的中位数、P95、最长间隔、达到 100 毫秒的次数和最大步长。回环端只收发 SDK 报文。测得的时间不含主板 USB、内存总线和灯珠延迟。三个呼吸测试均不会唤醒实物灯光或水冷屏。
 
 记录实机资源占用时，注明 CPU 逻辑处理器数、场景、屏幕内容、采样时长和窗口状态。应用退回托盘后等待临时窗口退出，再计入稳定样本。整机 CPU 百分比取进程累计处理器时间增量除以实际经过时间和逻辑处理器数。区分私有提交和工作集，后者包括实际驻留物理内存中的共享页。
 

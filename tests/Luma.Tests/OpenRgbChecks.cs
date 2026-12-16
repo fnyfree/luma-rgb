@@ -16,7 +16,7 @@ internal static partial class OpenRgbChecks
         {
             using var peer = new HeaderPeer();
             var settings = new Preferences { Output = OutputKind.OpenRgb, SdkPort = peer.Port };
-            long tick = Environment.TickCount64 - 2000;
+            long tick = OpenRgbOutput.ClockMs - 2000;
             var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var factory = new SdkFixture { ModeClock = () => Volatile.Read(ref tick) };
             await using (var router = new OutputRouter(factory, report =>
@@ -60,7 +60,7 @@ internal static partial class OpenRgbChecks
             {
                 now += 25;
                 var color = new Rgb((byte)i, 34, 66);
-                var step = sdk.ApplyAnimationAsync(color, exclude, HeaderPhase.None, peer.Token);
+                var step = sdk.ApplyAnimationAsync(color, exclude, HeaderPhase.None, peer.Token, Effect.Breathe);
                 Equal((byte)i, (await peer.Expect(2, 1050))[6]);
                 if (i == 4) Equal((byte)i, (await peer.Expect(1, 1101))[^4]);
                 await step;
@@ -74,7 +74,7 @@ internal static partial class OpenRgbChecks
             await settle;
             True(!sdk.ModePending);
             now += 93;
-            var tail = sdk.ApplyAnimationAsync(new Rgb(6, 34, 66), exclude, HeaderPhase.None, peer.Token);
+            var tail = sdk.ApplyAnimationAsync(new Rgb(6, 34, 66), exclude, HeaderPhase.None, peer.Token, Effect.Breathe);
             Equal((byte)6, (await peer.Expect(2, 1050))[6]);
             Equal((byte)6, (await peer.Expect(1, 1101))[^4]);
             await tail;

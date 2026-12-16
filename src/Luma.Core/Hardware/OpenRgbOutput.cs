@@ -32,7 +32,10 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     private NetworkStream _stream = null!;
     private long _nextModeWrite;
     private long _pendingDirect;
-    internal Func<long> ModeClock { get; set; } = static () => Environment.TickCount64;
+    // Use the same monotonic source as the animation clock. A low-resolution
+    // tick counter can round a pair of short intervals below the board gate.
+    internal static long ClockMs => System.Diagnostics.Stopwatch.GetElapsedTime(0).Ticks / TimeSpan.TicksPerMillisecond;
+    internal Func<long> ModeClock { get; set; } = static () => ClockMs;
     private Endpoint[]? _mixedOrder;
     public const int ModeIntervalMs = 100;
     internal bool ModePending { get; private set; }
@@ -60,6 +63,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         internal SdkWrite[]? ZoneFrames;
         internal int MinSpacing;
         internal long AvailableAt;
+        internal bool LateWindow;
 
         internal SdkWrite[] BuildZones()
         {
@@ -242,13 +246,17 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
 
     private void Snapshot()
     {
-        Devices = _endpoints.Where(e => !e.Failed).Select(e => e.Info).ToArray();
+        _canBatch = CanBatch();
+        // Include the observed transfer overhead in the scheduling window,
+        // leaving a little tolerance above the minimum acceptance interval.
+        Devices = _endpoints.Where(e => !e.Failed).Select(e => _canBatch && e.MinSpacing > 0
+            ? e.Info with { BreathWindowMs = e.MinSpacing + Math.Max(5, e.MinSpacing / 10) }
+            : e.Info).ToArray();
         Skipped = _skipped.ToArray();
         // Only change command order for automatic ticks. Keep UI topology,
         // setup, explicit colors and shutdown in their original SDK order.
         _mixedOrder = Devices.Any(device => !device.UniformColor) && Devices.Any(device => device.UniformColor)
             ? _endpoints.OrderBy(endpoint => endpoint.Info.UniformColor).ToArray() : null;
-        _canBatch = CanBatch();
     }
 
     public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation) =>
@@ -260,8 +268,8 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     // Only automatic intermediate ticks may be coalesced. Explicit colors,
     // changes to excluded zones and shutdown still drain through the normal path.
     internal ValueTask ApplyAnimationAsync(Rgb color, string[] excluded, HeaderPhase phase,
-        CancellationToken cancellation, Effect effect = Effect.Breathe) =>
-        ApplyFrameAsync(color, excluded, phase, null, cancellation, effect);
+        CancellationToken cancellation, AnimationSample sample) =>
+        ApplyFrameAsync(color, excluded, phase, null, cancellation, sample);
 
     /// <summary>Address one known controller without sending a mode, color or blackout to its peers.</summary>
     public ValueTask ApplyDeviceAsync(string deviceId, Rgb color, CancellationToken cancellation)
@@ -272,9 +280,9 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ApplyFrameAsync(Rgb color, string[] excluded, HeaderPhase phase, string? deviceId,
-        CancellationToken cancellation, Effect? effect = null)
+        CancellationToken cancellation, AnimationSample? sample = null)
     {
-        bool animation = effect.HasValue;
+        bool animation = sample.HasValue;
         if (!IsAvailable) throw new IOException("OpenRGB 设备列表已变动，正在重新连接。");
         // One writer per whole frame, taken before any shared buffer is assembled: a
         // concurrent public call — global or targeted — fails here instead of
@@ -296,7 +304,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                         endpoint.Last = null;
             if (_canBatch && excluded.Length == 0 && phase == HeaderPhase.None && deviceId == null)
             {
-                var plan = PrepareDirect(color, effect);
+                var plan = PrepareDirect(color, sample);
                 if (plan.HasValue)
                 {
                     if (plan.Value.Count != 0)
@@ -381,6 +389,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                     endpoint.Info.Delivery?.Written(started, animation);
                     if (endpoint.MinSpacing != 0)
                         endpoint.AvailableAt = ModeClock() + endpoint.MinSpacing;
+                    endpoint.LateWindow = false;
                     endpoint.Last = current;
                     endpoint.Phase = test;
                     endpoint.LastExclusions = excluded;
@@ -450,7 +459,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     internal void UseSerialWrites()
     {
         _serial = true;
-        _canBatch = false;
+        Snapshot();
     }
 
     internal sealed class BatchTimeout(OperationCanceledException error)
@@ -468,7 +477,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
 
     private readonly record struct Batch(int Size, int Slots, int Count, long Start, long Tick, bool Animation);
 
-    private Batch? PrepareDirect(Rgb color, Effect? effect)
+    private Batch? PrepareDirect(Rgb color, AnimationSample? sample)
     {
         foreach (var e in _endpoints)
             if (!e.Last.HasValue || e.Phase != HeaderPhase.None ||
@@ -478,12 +487,25 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         for (int slot = 0; slot < _endpoints.Count; slot++)
         {
             var e = _endpoints[slot];
-            if (e.Last == color) continue;
-            if (effect == Effect.Breathe && color != Rgb.Black && e.MinSpacing > 0 && now < e.AvailableAt)
+            if (e.Last == color)
             {
-                if (_pendingDirect == 0 || e.AvailableAt < _pendingDirect) _pendingDirect = e.AvailableAt;
+                e.LateWindow = false;
                 continue;
             }
+            if (sample is { Effect: Effect.Breathe } pulse && color != Rgb.Black && e.MinSpacing > 0)
+            {
+                // A quantized plateau can suppress a whole window. Do not let
+                // its first fast sample shift the board half a window out of
+                // phase. A delayed primary may still settle on the next tick.
+                if (now < e.AvailableAt || pulse.Intermediate && !e.LateWindow)
+                {
+                    if (!pulse.Intermediate) e.LateWindow = true;
+                    long due = Math.Max(now, e.AvailableAt);
+                    if (_pendingDirect == 0 || due < _pendingDirect) _pendingDirect = due;
+                    continue;
+                }
+            }
+            e.LateWindow = false;
             slots |= 1 << slot;
             count++;
             var pixels = e.Writes[1];
@@ -493,7 +515,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
             SdkWrite.Fill(packet[22..], color);
             offset += packet.Length;
         }
-        return new Batch(offset, slots, count, System.Diagnostics.Stopwatch.GetTimestamp(), now, effect.HasValue);
+        return new Batch(offset, slots, count, System.Diagnostics.Stopwatch.GetTimestamp(), now, sample.HasValue);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

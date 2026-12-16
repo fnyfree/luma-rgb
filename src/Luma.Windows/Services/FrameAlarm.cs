@@ -8,13 +8,13 @@ namespace Luma.Windows.Services;
 internal sealed class FrameAlarm : WaitHandle
 {
     private readonly RegisteredWaitHandle? _registration;
-    internal FrameAlarm(WaitOrTimerCallback? pulse = null, object? target = null)
+    internal FrameAlarm(Action<FrameAlarm>? pulse = null)
     {
         const uint highResolution = 2, synchronizeAndModify = 0x100002;
         SafeWaitHandle = CreateWaitableTimerExW(0, 0, highResolution, synchronizeAndModify);
         if (!SafeWaitHandle.IsInvalid && pulse != null)
             _registration = ThreadPool.UnsafeRegisterWaitForSingleObject(this,
-                pulse, target, Timeout.Infinite, false);
+                (_, _) => pulse(this), null, Timeout.Infinite, false);
     }
 
     internal bool Start(TimeSpan delay)

@@ -11,6 +11,9 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
     private FrameAlarm? _precise;
     private bool _coarseOnly;
     private TimeSpan _interval;
+    private int _windowMs, _slicesLeft;
+    private long _windowStart;
+    private TimeSpan _slice;
     private Preferences? _animated, _lastSettings;
     private LightingState _state;
     private long _origin, _lastSend, _deadline = Never;
@@ -26,17 +29,20 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
     // itself must stop replaying a manual override or header-test diagnostic once its
     // window has passed. The next dispatcher tick reschedules a fresh, valid snapshot.
     internal void Schedule(Preferences settings, LightingState state, long origin, HeaderPhase phase,
-        TimeSpan interval, long? deadline = null)
+        TimeSpan interval, long? deadline = null, int windowMs = 0)
     {
         lock (_gate)
         {
             if (_closed) return;
+            if (_origin != origin || _state.Scene != state.Scene || _state.Level != state.Level ||
+                _windowMs != windowMs || interval != _interval) _slicesLeft = 0;
             _animated = interval == TimeSpan.Zero ? null : settings;
             _state = state;
             _origin = origin;
             _phase = phase;
             _deadline = deadline ?? Never;
-            if (interval == _interval) return;
+            if (interval == _interval && windowMs == _windowMs) return;
+            _windowMs = windowMs;
             _interval = interval;
             if (_animated == null)
             {
@@ -57,27 +63,54 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
         }
     }
 
-    private void Pulse(object? _)
+    private void Pulse(object? sender)
     {
         lock (_gate)
         {
-            if (_closed || _animated == null) return;
+            if (_closed || _animated == null || !ReferenceEquals(sender, _precise)) return;
             // Only the background pulse is bounded by the deadline. An explicit publish
             // from a user action must always go through, even in the instant its window
             // has just closed. A stale snapshot stays quiet but keeps the timer armed,
             // so a later schedule with an unchanged interval resumes without a gap.
             var delay = _interval;
-            bool stale = Stopwatch.GetTimestamp() >= _deadline;
+            long tick = Stopwatch.GetTimestamp();
+            bool stale = tick >= _deadline;
             if (!stale)
             {
-                double seconds = Stopwatch.GetElapsedTime(_origin).TotalSeconds;
+                double seconds = Stopwatch.GetElapsedTime(_origin, tick).TotalSeconds;
                 var color = _state.ColorAt(seconds);
-                Send(_animated, color, false, true);
-                delay = Effects.BreathDelay(_state.Scene, _state.Level, seconds, _interval);
+                delay = NextDelay(seconds, tick, out bool intermediate);
+                Send(_animated, color, false, new AnimationSample(_state.Scene.Effect, intermediate));
             }
+            else _slicesLeft = 0;
             // Never queue catch-up ticks. Skip to the current point in the effect.
             Arm(delay);
         }
+    }
+
+    private TimeSpan NextDelay(double seconds, long tick, out bool intermediate)
+    {
+        intermediate = false;
+        if (_windowMs == 0) return Effects.BreathDelay(_state.Scene, _state.Level, seconds, _interval);
+
+        // Keep each board window intact even if one intermediate tick wakes
+        // a little late. Never make up a long stall with a burst of old frames.
+        if (_slicesLeft > 0)
+        {
+            var remaining = TimeSpan.FromMilliseconds(_windowMs) - Stopwatch.GetElapsedTime(_windowStart, tick);
+            while (_slicesLeft > 0)
+            {
+                _slicesLeft--;
+                var delay = remaining - _slice * _slicesLeft;
+                if (delay < _slice * .60) continue;
+                intermediate = true;
+                return delay;
+            }
+        }
+        _windowStart = tick;
+        int count = Effects.BreathSlices(_state.Scene, _state.Level, seconds, _interval, _windowMs);
+        _slicesLeft = count - 1;
+        return _slice = TimeSpan.FromMilliseconds(_windowMs / (double)count);
     }
 
     private void Arm(TimeSpan delay)
@@ -87,13 +120,13 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
             if (_precise == null)
             {
                 _timer?.Change(Timeout.Infinite, Timeout.Infinite);
-                _precise = new FrameAlarm(static (target, _) => ((OutputClock)target!).Pulse(null), this);
+                _precise = new FrameAlarm(Pulse);
             }
             if (_precise.Start(delay)) return;
             _coarseOnly = true;
         }
         ReleaseAlarm();
-        (_timer ??= new Timer(Pulse)).Change(delay, Timeout.InfiniteTimeSpan);
+        (_timer ??= new Timer(Pulse, null, Timeout.Infinite, Timeout.Infinite)).Change(delay, Timeout.InfiniteTimeSpan);
     }
 
     private void ReleaseAlarm()
@@ -102,16 +135,16 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
         _precise = null;
     }
 
-    private void Send(Preferences settings, Rgb color, bool refresh, bool animation = false)
+    private void Send(Preferences settings, Rgb color, bool refresh, AnimationSample? sample = null)
     {
         // A quantized plateau can start before a slower device reaches the
         // last color. Complete its pending write on an existing timer tick.
         // Otherwise keep only the heartbeat for retries and conflict checks.
         long now = Environment.TickCount64;
         if (!refresh && ReferenceEquals(settings, _lastSettings) && _lastColor == color &&
-            _lastPhase == _phase && now - _lastSend < 950 && !(animation && output.NeedsRepeat)) return;
+            _lastPhase == _phase && now - _lastSend < 950 && !(sample.HasValue && output.NeedsRepeat)) return;
         // The active scene may come from a schedule rather than the manual preset.
-        output.Send(settings, color, refresh, _phase, animation ? _state.Scene.Effect : null);
+        output.Send(settings, color, refresh, _phase, sample);
         _lastSettings = settings;
         _lastColor = color;
         _lastPhase = _phase;

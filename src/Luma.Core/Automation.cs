@@ -18,6 +18,25 @@ public readonly record struct LightingState(Scene Scene, int Level, Reason Reaso
 public static class Effects
 {
     private static double Period(Scene scene) => 16 * Math.Pow(.1, (scene.Speed - 1) / 99d);
+    private const double BreathSlope = .92 * 8 / 3;
+    private static double Peak(Scene scene, int level) =>
+        Math.Max(scene.Color.R, Math.Max(scene.Color.G, scene.Color.B)) * level / 100d;
+
+    // A half cycle eases in and out over the outer quarters. The matched
+    // tangents keep velocity continuous, while the linear middle caps the
+    // largest brightness step on a slow strip. Same period, endpoints and mean.
+    private static double Ramp(double phase) => 1 - Math.Abs(2 * Math.Abs(phase) - 1);
+    private static double Envelope(double phase)
+    {
+        double x = Ramp(phase);
+        double brightness = x switch
+        {
+            < .25 => 8d / 3 * x * x,
+            > .75 => 1 - 8d / 3 * (1 - x) * (1 - x),
+            _ => (x - .125) * (4d / 3)
+        };
+        return .08 + .92 * brightness;
+    }
 
     // Whole-light luminance changes expose steps much more than hue shifts.
     // Windows can round a 50 ms one-shot up to ~62 ms. Sample fast ramps
@@ -28,7 +47,7 @@ public static class Effects
         var last = scene.Secondary;
         if (scene.Effect == Effect.Breathe)
         {
-            double slope = Math.Max(first.R, Math.Max(first.G, first.B)) * .92 * Math.PI * level / 100 / Period(scene);
+            double slope = Peak(scene, level) * BreathSlope / Period(scene);
             return TimeSpan.FromMilliseconds(slope switch
             {
                 < 18 => 45, < 95 => 30, _ => 20
@@ -45,7 +64,6 @@ public static class Effects
         return TimeSpan.FromMilliseconds(Math.Floor(1000 / rate));
     }
 
-    // The slope of a cosine envelope peaks at one quarter of the cycle.
     // Sample the ramp in roughly two-level steps, doubling or tripling
     // the delay around the turns. Keep at least 48 samples per period
     // unless the transport or the existing animation rate caps it.
@@ -56,15 +74,34 @@ public static class Effects
     {
         if (scene.Effect != Effect.Breathe || minimum.TotalMilliseconds >= 100 ||
             minimum <= TimeSpan.Zero || level <= 0) return minimum;
-        double peak = Math.Max(scene.Color.R, Math.Max(scene.Color.G, scene.Color.B)) * level / 100d;
-        double period = Period(scene), angle = Math.Tau * (seconds / period % 1);
-        double slope = peak * .92 * Math.PI / period;
+        double peak = Peak(scene, level), period = Period(scene);
+        double x = Ramp(seconds / period % 1);
+        double slope = peak * BreathSlope / period;
         double limit = Math.Min(125, period * 1000 / 48);
-        double step = Math.Clamp(peak / 48, 1, 2.15);
-        double change = Math.Abs(Math.Sin(angle));
+        double step = Math.Clamp(peak / 56.5, 1, 1.83);
+        double change = Math.Min(x, 1 - x) * 4;
         double stride = Math.Max(minimum.TotalMilliseconds, step * 1000 / Math.Max(1, slope));
-        double delay = Math.Min(limit, stride * (change >= .59 ? 1 : change >= .21 ? 2 : 3));
+        double delay = Math.Min(limit, stride * (change >= .72 ? 1 : change >= .28 ? 2 : 3));
         return TimeSpan.FromMilliseconds(Math.Max(minimum.TotalMilliseconds, delay));
+    }
+
+    // Fit a whole number of fast samples into each slow transport window.
+    // Otherwise a 38 ms tick just missing a 76 ms gate can cost another 38 ms.
+    public static int BreathSlices(Scene scene, int level, double seconds, TimeSpan minimum, int windowMs)
+    {
+        if (windowMs <= 0 || minimum <= TimeSpan.Zero || scene.Effect != Effect.Breathe) return 1;
+        double period = Period(scene);
+        double start = Envelope(seconds / period % 1);
+        double end = Envelope((seconds + windowMs / 1000d) / period % 1);
+        double peak = Peak(scene, level);
+        double distance = peak * Math.Abs(end - start);
+        int capacity = Math.Max(1, (int)(windowMs / minimum.TotalMilliseconds));
+        // At high speed the fastest part already needs every available
+        // slot. Let the shoulders ease off proportionally instead of sending
+        // at that maximum rate through almost the whole cycle.
+        double maxStep = peak * BreathSlope * windowMs / (period * 1000 * capacity);
+        int slices = (int)Math.Ceiling(distance / Math.Clamp(maxStep, 2, 3));
+        return Math.Clamp(slices, Math.Min(capacity, (windowMs + 124) / 125), capacity);
     }
 
     // All outputs use the same monotonic clock. Changing system time only affects the scheduler.
@@ -75,11 +112,10 @@ public static class Effects
         if (scene.Effect == Effect.Solid) return scene.Color.Scale(brightness);
         var period = Period(scene);
         var phase = (seconds / period) % 1;
-        var t = .5 - .5 * Math.Cos(phase * Math.Tau);
         return scene.Effect switch
         {
-            Effect.Breathe => scene.Color.Scale(brightness * (.08 + .92 * t)),
-            Effect.Fade => scene.Color.Mix(scene.Secondary, t).Scale(brightness),
+            Effect.Breathe => scene.Color.Scale(brightness * Envelope(phase)),
+            Effect.Fade => scene.Color.Mix(scene.Secondary, .5 - .5 * Math.Cos(phase * Math.Tau)).Scale(brightness),
             Effect.Spectrum => Rgb.FromHsv(scene.Color.ToHsv().Hue + phase * 360, .8, brightness),
             _ => scene.Color.Scale(brightness)
         };

@@ -105,6 +105,7 @@ internal static class Program
             if (args.Contains("--profile")) Performance.Run();
             if (args.Contains("--breath-profile")) BreathProfile.Run();
             if (args.Contains("--breath-mixed-profile")) BreathProfile.Run(mixed: true);
+            if (args.Contains("--breath-board-profile")) BreathProfile.Run(board: true);
             if (args.Contains("--tray-check")) Performance.TrayCheck();
             if (args.Contains("--draw-profile")) Performance.Draw();
             if (args.Contains("--icon")) GenerateIcon("src/Luma.Windows/Assets/Luma.ico");

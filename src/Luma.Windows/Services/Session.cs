@@ -161,6 +161,14 @@ internal sealed partial class Session : IAsyncDisposable
             ? TimeSpan.FromMilliseconds(OpenRgbOutput.ModeIntervalMs) : interval;
     }
 
+    internal static int BreathWindow(LightingState state, IReadOnlyList<LightDevice> lights, string[] excluded)
+    {
+        if (!state.Animated || state.Scene.Effect != Effect.Breathe || excluded.Length > 0) return 0;
+        int window = 0;
+        for (int i = 0; i < lights.Count; i++) window = Math.Max(window, lights[i].BreathWindowMs);
+        return window;
+    }
+
     private bool UpdateTimers()
     {
         bool show = _renderPreview && !Settings.ReduceMotion;
@@ -194,7 +202,9 @@ internal sealed partial class Session : IAsyncDisposable
         }
         // The dispatcher only paints the visible preview. Never move the hardware
         // clock onto the message loop or restart it as the panel opens and closes.
-        _clock?.Schedule(Settings, State, _phaseStart, HeaderTest, interval, deadline);
+        int window = interval == TimeSpan.Zero || HeaderTest != HeaderPhase.None ? 0 :
+            BreathWindow(State, Report.Devices, Settings.Excluded);
+        _clock?.Schedule(Settings, State, _phaseStart, HeaderTest, interval, deadline, window);
         _animation.IsEnabled = active && show;
         return interval != TimeSpan.Zero;
     }

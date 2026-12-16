@@ -107,6 +107,56 @@ internal static class Colors
                     True(steps is >= 95 and <= 115 && jump <= 3);
             }
         });
+        test("Breathing has smooth turns with the same endpoints, symmetry and average light", () =>
+        {
+            var breath = Scene.Default with { Effect = Effect.Breathe, Color = Rgb.White };
+            for (int speed = 1; speed <= 100; speed++)
+            {
+                var scene = breath with { Speed = speed };
+                double period = 16 * Math.Pow(.1, (speed - 1) / 99d);
+                int previous = 0;
+                for (int i = 0; i <= 128; i++)
+                {
+                    var seconds = period * i / 256;
+                    var color = Effects.Sample(scene, 100, seconds);
+                    True(color.G >= previous);
+                    True(Math.Abs(color.G - Effects.Sample(scene, 100, period - seconds).G) <= 1);
+                    Equal(color, Effects.Sample(scene, 100, -seconds));
+                    int opposite = Effects.Sample(scene, 100, period / 2 - seconds).G;
+                    True(Math.Abs(color.G + opposite - 255 * 1.08) <= 1);
+                    previous = color.G;
+                }
+                Equal(255, previous);
+            }
+        });
+        test("A long Aura transfer contains complete evenly spaced subframes without oversampling", () =>
+        {
+            const int window = 83;
+            var breath = Scene.Default with { Effect = Effect.Breathe, Color = new(137, 255, 202) };
+            foreach (var (level, speed) in new[] { (40, 45), (52, 38), (55, 80), (65, 31), (100, 90) })
+            {
+                var scene = breath with { Speed = speed };
+                var minimum = Effects.Interval(scene, level);
+                int biggest = 0, fastest = 0, count = 0;
+                for (int i = 0; i < 500; i++)
+                {
+                    double t = i * window / 1000d;
+                    int n = Effects.BreathSlices(scene, level, t, minimum, window);
+                    True(n >= 1 && window >= n * minimum.TotalMilliseconds);
+                    count += n;
+                    int start = Effects.Sample(scene, level, t).G, last = start;
+                    for (int j = 1; j <= n; j++)
+                    {
+                        int sample = Effects.Sample(scene, level, t + window * j / (1000d * n)).G;
+                        fastest = Math.Max(fastest, Math.Abs(sample - last));
+                        last = sample;
+                    }
+                    biggest = Math.Max(biggest, Math.Abs(last - start));
+                }
+                if (level == 40) True(biggest <= 4 && fastest <= 2 && count is >= 750 and <= 900);
+                if (level == 52) True(biggest <= 5 && fastest <= 3);
+            }
+        });
         test("Animation brightness never exceeds configured cap", () =>
         {
             foreach (var effect in Enum.GetValues<Effect>())

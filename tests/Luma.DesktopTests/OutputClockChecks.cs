@@ -64,6 +64,22 @@ internal static class OutputClockChecks
                 timer.Publish(animated, late, true, HeaderPhase.None);
                 verify(AwaitWrites(middle + 1, 2000) == middle + 1,
                     "an explicit user frame still passes an expired timer snapshot");
+
+                foreach (var effect in new[] { Effect.Spectrum, Effect.Breathe, Effect.Fade })
+                {
+                    var next = animated with { Current = animated.Current with
+                        { Effect = effect, Speed = 80, Secondary = new Rgb(5, 7, 9) } };
+                    var playing = Automation.Evaluate(next, DateTime.Now, TimeSpan.Zero, false);
+                    int initial = sink.Writes;
+                    timer.Schedule(next, playing, Stopwatch.GetTimestamp(), HeaderPhase.None,
+                        Effects.Interval(next.Current, playing.Level), windowMs: effect == Effect.Breathe ? 83 : 0);
+                    verify(AwaitWrites(initial + 4, 2500) >= initial + 4, $"clock resumes on {effect} after a timer handover");
+                }
+                timer.Schedule(settings, state, Stopwatch.GetTimestamp(), HeaderPhase.None, TimeSpan.Zero);
+                Thread.Sleep(120);
+                int paused = sink.Writes;
+                Thread.Sleep(200);
+                verify(sink.Writes == paused, "a released animation timer cannot publish into a paused scene");
             }
         }
         finally

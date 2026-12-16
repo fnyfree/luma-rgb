@@ -69,7 +69,11 @@ internal static class DiagnosticSnapshot
             var interval = Session.HardwareInterval(state, report.Devices, settings.Excluded);
             if (interval > TimeSpan.Zero)
             {
-                if (state.Scene.Effect == Effect.Breathe && interval.TotalMilliseconds < 100)
+                int window = session.HeaderTest == HeaderPhase.None
+                    ? Session.BreathWindow(state, report.Devices, settings.Excluded) : 0;
+                if (window > 0)
+                    text.Append($"  ·  主板更新周期 {window} ms  ·  其他逐灯设备自适应采样");
+                else if (state.Scene.Effect == Effect.Breathe && interval.TotalMilliseconds < 100)
                 {
                     var (fast, slow) = Effects.BreathRange(state.Scene, state.Level, interval);
                     text.Append(fast == slow ? $"  ·  目标采样间隔 {fast.TotalMilliseconds:0} ms" :

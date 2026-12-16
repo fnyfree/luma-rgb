@@ -25,7 +25,7 @@ public interface IOutputPlanner
 public sealed class OutputRouter : IAsyncDisposable
 {
     private readonly record struct Frame(Preferences Settings, Rgb Color, long Generation, long Intent, HeaderPhase Phase,
-        Effect? Animation);
+        AnimationSample? Animation);
     private readonly Channel<Frame> _frames = Channel.CreateBounded<Frame>(new BoundedChannelOptions(1)
     {
         SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
@@ -61,7 +61,7 @@ public sealed class OutputRouter : IAsyncDisposable
     }
 
     public void Send(Preferences settings, Rgb color, bool refresh = false, HeaderPhase phase = HeaderPhase.None,
-        Effect? animation = null)
+        AnimationSample? animation = null)
     {
         lock (_input)
         {

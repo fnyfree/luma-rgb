@@ -31,6 +31,8 @@ public sealed record LightDevice(string Id, string Name, string Detail, int LedC
     // No per-frame status messages or counters are sent to the panel.
     [System.Text.Json.Serialization.JsonIgnore]
     public OutputActivity? Delivery { get; internal init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int BreathWindowMs { get; internal init; }
     public static string Key(string prefix, string identity) =>
         prefix + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)).AsSpan(0, 12));
 }
@@ -47,6 +49,13 @@ public interface ILightOutput : IDisposable
 // A transient diagnostic belongs to the live frame. It cannot be imported, saved,
 // resumed on the next launch or sent to a different controller during a handover.
 public enum HeaderPhase { None, Colors, Dark }
+
+// Only fast controllers receive the intermediate samples in a board window.
+// Manual colors, diagnostics and shutdown carry no animation sample.
+public readonly record struct AnimationSample(Effect Effect, bool Intermediate = false)
+{
+    public static implicit operator AnimationSample(Effect effect) => new(effect);
+}
 
 public interface IHeaderOutput : ILightOutput
 {
@@ -90,7 +99,7 @@ public interface IOutputFactory
 public sealed class OutputWorker : IAsyncDisposable
 {
     private readonly record struct Request(Preferences Settings, Rgb Color, long Generation, long Intent,
-        HeaderPhase Phase, Effect? Animation);
+        HeaderPhase Phase, AnimationSample? Animation);
     private readonly Channel<Request> _frames = Channel.CreateBounded<Request>(new BoundedChannelOptions(1)
     {
         SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
@@ -103,7 +112,7 @@ public sealed class OutputWorker : IAsyncDisposable
     private readonly Func<long, bool>? _isCurrent;
     private readonly OutputActivity _activity = new();
     private long _pendingAt;
-    internal bool ModeDue => Volatile.Read(ref _pendingAt) is > 0 and var at && Environment.TickCount64 >= at;
+    internal bool ModeDue => Volatile.Read(ref _pendingAt) is > 0 and var at && OpenRgbOutput.ClockMs >= at;
     private long _generation;
     private int _discard;
 
@@ -118,7 +127,7 @@ public sealed class OutputWorker : IAsyncDisposable
     }
 
     public void Send(Preferences settings, Rgb color, bool refresh = false, long intent = 0,
-        HeaderPhase phase = HeaderPhase.None, Effect? animation = null)
+        HeaderPhase phase = HeaderPhase.None, AnimationSample? animation = null)
     {
         var stamp = refresh ? Interlocked.Increment(ref _generation) : Interlocked.Read(ref _generation);
         _frames.Writer.TryWrite(new(settings, color, stamp, intent, phase, animation));
@@ -228,8 +237,8 @@ public sealed class OutputWorker : IAsyncDisposable
                 stage = OutputStage.Write;
                 var previousCount = output.Devices.Count;
                 long started = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (request.Animation is { } effect && output is OpenRgbOutput streaming)
-                    await streaming.ApplyAnimationAsync(request.Color, settings.Excluded, request.Phase, write.Token, effect).ConfigureAwait(false);
+                if (request.Animation is { } sample && output is OpenRgbOutput streaming)
+                    await streaming.ApplyAnimationAsync(request.Color, settings.Excluded, request.Phase, write.Token, sample).ConfigureAwait(false);
                 else if (output is IHeaderOutput headers)
                     await headers.ApplyAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
                 else
