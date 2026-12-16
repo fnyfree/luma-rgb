@@ -286,16 +286,20 @@ internal static class Files
             }
             finally { Directory.Delete(fallback); }
         }));
-        test("The no-Replace fallback keeps the backup older than the fresh main file", () => WithTemp(folder =>
+        test("The no-Replace fallback stages the backup with its original timestamp before publishing", () => WithTemp(folder =>
         {
             var path = Path.Combine(folder, "settings.json");
             JsonFormat.WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(
                 new Preferences { Power = true, SdkPort = 6001 }, JsonFormat.Options));
-            var replaced = File.GetLastWriteTimeUtc(path);
+            // An unambiguous, explicit past time: the backup must carry it exactly, so a
+            // crash after the save can never promote the old file over a newer valid copy.
+            var replaced = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(path, replaced);
             JsonFormat.WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(
                 new Preferences { Power = false, SdkPort = 6002 }, JsonFormat.Options),
                 path + ".bak", (_, _, _) => throw NotSupportedReplace());
-            True(File.GetLastWriteTimeUtc(path + ".bak") <= File.GetLastWriteTimeUtc(path));
+            Equal(replaced, File.GetLastWriteTimeUtc(path + ".bak"));
+            True(File.GetLastWriteTimeUtc(path + ".bak") < File.GetLastWriteTimeUtc(path));
             var loaded = new SettingsStore(folder).Load();
             True(!loaded.Settings.Power);
             Equal(6002, loaded.Settings.SdkPort);

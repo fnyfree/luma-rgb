@@ -138,14 +138,18 @@ public sealed class OutputRouter : IAsyncDisposable
         // teardown error stays isolated to that worker.
         if (removed.Length != 0)
         {
-            await Task.WhenAll(removed.Select(async key =>
+            // Snapshot the retiring workers before any teardown starts: a synchronously
+            // completing disconnect would otherwise remove entries from _active while
+            // later lookups still read the dictionary without the lock.
+            var retiring = removed.Select(key => (key, worker: _active[key])).ToArray();
+            await Task.WhenAll(retiring.Select(async leaving =>
             {
-                try { await _active[key].DisconnectAsync().AsTask().ConfigureAwait(false); }
+                try { await leaving.worker.DisconnectAsync().AsTask().ConfigureAwait(false); }
                 catch (Exception e) when (e is OperationCanceledException or IOException or InvalidDataException
                     or InvalidOperationException or ObjectDisposedException or UnauthorizedAccessException
                     or System.Net.Sockets.SocketException or System.Runtime.InteropServices.COMException
                     or DeviceBusyException) { }
-                finally { lock (_sync) _active.Remove(key); }
+                finally { lock (_sync) _active.Remove(leaving.key); }
             })).ConfigureAwait(false);
         }
         if (_factory is IOutputPlanner planner) planner.Activate(plan);

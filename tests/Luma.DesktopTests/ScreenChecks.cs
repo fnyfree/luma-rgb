@@ -87,9 +87,12 @@ internal static class ScreenChecks
                 try { ScreenClip.Import(video, folder.FullName, default); throw new Exception($"Remote clip accepted: {candidate}"); }
                 catch (InvalidDataException e) when (e.Message == "请选择本地文件。") { }
             }
+            // Derive the drive letter from the real temp volume instead of naming a fixed
+            // one: a machine without that letter would turn the check into a mapped-drive query.
+            char drive = Path.GetPathRoot(Path.GetTempPath())![0];
             verify(ScreenRenderer.IsLocalFile(Path.Combine(folder.FullName, "a~1.png")) &&
-                ScreenRenderer.IsLocalFile("D:/pics/sub/a~1.png") &&
-                ScreenRenderer.IsLocalFile(@"e:\single.png"),
+                ScreenRenderer.IsLocalFile($"{drive}:/pics/sub/a~1.png") &&
+                ScreenRenderer.IsLocalFile($"{drive}:\\single.png"),
                 "local drive paths with ~ and either separator are accepted");
             verify(true, "UNC paths in any form are refused by the string check before any network IO");
             File.AppendAllText(Path.Combine(folder.FullName, "screen.png"), "altered");

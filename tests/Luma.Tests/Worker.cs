@@ -276,6 +276,28 @@ internal static class Worker
             Equal(1, routes.Gpu.Opens);
             Equal(Rgb.Black, routes.Gpu.Colors.Last());
         });
+        test("Removing several outputs at once tears every one down and the route continues", async () =>
+        {
+            var routes = new Routes();
+            routes.Board.Block = true;
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            router.Send(settings, Rgb.White);
+            await routes.Board.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Until(() => routes.Gpu.Colors.Count == 1);
+            router.Send(settings with { Output = OutputKind.Preview }, Rgb.Black);
+            await Until(() => routes.Board.Disposals == 1 && routes.Gpu.Disposals == 1);
+            routes.Board.Wait.SetResult();
+            routes.SkipBoard = false;
+            time.Advance(3);
+            var fresh = new Rgb(30, 200, 90);
+            router.Send(settings, fresh);
+            // The board's blocked first frame was cancelled by the teardown, so only the
+            // fresh frame reaches it after the whole route was rebuilt.
+            await Until(() => routes.Board.Colors.Count == 1 && routes.Gpu.Colors.Count == 2);
+            Equal(fresh, routes.Board.Colors.Last());
+            Equal(fresh, routes.Gpu.Colors.Last());
+        });
         test("Preview releases all active outputs and shutdown drains the last blackout", async () =>
         {
             var routes = new Routes();

@@ -198,12 +198,32 @@ internal static class PanelChecks
                 await SyncUntil(() => !view.Settings.Power && view.Settings.Current.Brightness == 33);
 
                 // 3. A panel edit that merges into exactly the authoritative settings must still
-                //    resync the view instead of leaving it on its stale fields.
-                model.Set(model.Settings with { Current = model.Settings.Current with { Brightness = 77 } });
+                //    resync the view. The panel has refused the tray's older acknowledgement
+                //    (its own edit is newer), so only the no-op merge's forced push-back can
+                //    still deliver the second, unseen tray field.
+                if (remote.Version != 5) throw new Exception("The panel did not confirm the merged state.");
+                model.Set(model.Settings with
+                {
+                    IdleMinutes = 22, Current = model.Settings.Current with { Brightness = 77 }
+                });
                 view.Edit(view.Settings.Current with { Brightness = 77 });
-                await SyncUntil(() => view.Settings.Current.Brightness == 77);
-                if (model.Settings.Current.Brightness != 77)
+                await Until(() => model.Settings.Current.Brightness == 77 && model.Settings.IdleMinutes == 22, ct);
+                await SyncUntil(() => view.Settings.IdleMinutes == 22);
+                if (remote.Version != 7 || view.Settings.Current.Brightness != 77)
                     throw new Exception("A no-op merge never resynced the panel view.");
+
+                // 4. An edit built on a confirmation that has been evicted from the snapshot
+                //    ring is refused whole: applying the stale view would resurrect fields the
+                //    tray has since moved. The authoritative state is pushed back instead.
+                for (int i = 0; i < PanelHost.KeptSnapshots + 2; i++)
+                    model.Set(model.Settings with { IdleBrightness = 40 + i });
+                view.Edit(view.Settings.Current with { Brightness = 11 });
+                await Until(() => model.Settings.IdleBrightness == 40 + PanelHost.KeptSnapshots + 1, ct);
+                await SyncUntil(() => view.Settings.Current.Brightness == 77 &&
+                    view.Settings.IdleBrightness == 40 + PanelHost.KeptSnapshots + 1);
+                if (model.Settings.Current.Brightness != 77 ||
+                    remote.Version != 7 + PanelHost.KeptSnapshots + 3)
+                    throw new Exception("An evicted merge base must refuse the edit and push the tray state back.");
             }
             finally
             {

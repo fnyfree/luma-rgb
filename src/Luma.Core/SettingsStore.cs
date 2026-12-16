@@ -60,10 +60,24 @@ public static class JsonFormat
                     // Removable volumes may support rename but not ReplaceFile. The backup
                     // keeps the replaced file's timestamp: recovery picks the newest valid
                     // copy by write time, so it must never outrank the fresh main file.
+                    // Stage and stamp the backup first; only when it is safely in place is
+                    // the fresh main file published. A crash in between leaves the previous
+                    // ranking intact instead of promoting the old backup.
                     var replaced = File.GetLastWriteTimeUtc(full);
-                    WriteAtomic(backup, ReadLimited(full));
+                    var stale = Path.Combine(folder, $".luma-{Guid.NewGuid():N}.tmp");
+                    try
+                    {
+                        using (var copy = new FileStream(stale, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            copy.Write(ReadLimited(full));
+                        File.SetLastWriteTimeUtc(stale, replaced);
+                        File.Move(stale, backup, overwrite: true);
+                    }
+                    finally
+                    {
+                        try { File.Delete(stale); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    }
                     File.Move(temp, full, overwrite: true);
-                    File.SetLastWriteTimeUtc(backup, replaced);
                 }
             }
             else

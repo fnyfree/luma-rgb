@@ -17,10 +17,12 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     private bool _stopping, _show, _hidden;
     private string? _message;
     private int _revision;
+    // Observed during Serve, so an exception after the panel was ready cannot lose it.
+    private bool _panelReady, _panelRetired;
     // Server state versions let the owner learn which state the view has really seen.
     // Every settings-bearing Welcome/State bumps _version and stores its snapshot; an
     // edit echoes the last accepted version, so the merge base is exact instead of guessed.
-    private const int KeptSnapshots = 8;
+    internal const int KeptSnapshots = 8;
     private readonly Dictionary<int, Preferences> _snapshots = [];
     private int _version;
     private int _lastEditVersion;
@@ -45,7 +47,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     {
         // Yield once before any possible launch failure so Show always records this task.
         await Task.Yield();
-        bool ready = false, retired = false;
+        _panelReady = false;
         try
         {
             if (_stopping) return;
@@ -61,7 +63,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             _child = Process.Start(command) ?? throw new IOException("无法启动面板。");
             using var setup = _starting = new CancellationTokenSource(14000);
             using var wire = await PanelWire.Accept(pipe, _child.Id, setup.Token);
-            (ready, retired) = await Serve(wire, setup);
+            await Serve(wire, setup);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -97,7 +99,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             _lifetime = null;
             if (!_stopping)
             {
-                if (!ready || !retired && !_hidden) fallback();
+                if (!_panelReady || !_panelRetired && !_hidden) fallback();
                 else if (_show) Show(_message);
             }
         }
@@ -105,10 +107,17 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
 
     // The connected phase of a panel lifetime. Split from Run so desktop checks can drive
     // the real serving loop over an accepted pipe without spawning a window process.
+    // The outcome is recorded in fields as it happens: an exception after the panel was
+    // ready (or hid itself) must not lose that and force the single-process fallback.
     internal async Task<(bool Ready, bool Retired)> Serve(PanelWire wire, CancellationTokenSource setup)
     {
         bool ready = false, retired = false;
         _wire = wire;
+        _panelReady = _panelRetired = false;
+        // A fresh connection starts a new edit chain; a version echoed from the previous
+        // panel must never ride on that panel's last accepted edit.
+        _lastEditVersion = 0;
+        _lastEdited = null;
         _revision = 0;
         _hidden = false;
         _sent = model.Settings;
@@ -129,7 +138,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             if (_stopping) break;
             if (packet.Op == PanelOp.Ready)
             {
-                ready = true;
+                ready = _panelReady = true;
                 setup.CancelAfter(Timeout.Infinite);
                 _starting = null;
                 _show = false;
@@ -137,7 +146,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             }
             if (packet.Op == PanelOp.Close)
             {
-                retired = true;
+                retired = _panelRetired = true;
                 _wire = null;
                 break;
             }
@@ -298,15 +307,25 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             case PanelOp.Edit when packet.Settings != null && packet.Number > _revision:
                 var edited = packet.Settings.Validate();
                 // The merge base is the state the panel confirms having seen. Two edits on
-                // the same confirmation ride on the panel's own previous edit instead; an
-                // unknown version falls back to the authoritative state, tray-first.
+                // the same confirmation ride on the panel's own previous edit instead.
                 var known = packet.Version != 0 && packet.Version == _lastEditVersion && _lastEdited is { } prior
                     ? prior
-                    : _snapshots.TryGetValue(packet.Version, out var snap) ? snap : model.Settings;
+                    : _snapshots.TryGetValue(packet.Version, out var snap) ? snap : null;
+                _revision = packet.Number;
+                if (known == null)
+                {
+                    // The confirmation is too old to still be remembered. Applying the whole
+                    // stale view would resurrect fields the tray has since moved, so the edit
+                    // is refused: the authoritative state is pushed back for a fresh base.
+                    _lastEditVersion = 0;
+                    _lastEdited = null;
+                    _sent = edited;
+                    StateChanged();
+                    break;
+                }
                 var settings = Merge(model.Settings, known, edited);
                 var before = model.Settings;
                 model.UserActivity();
-                _revision = packet.Number;
                 _lastEditVersion = packet.Version;
                 _lastEdited = edited;
                 // The panel still holds its own stale view; sending it as _sent forces the
