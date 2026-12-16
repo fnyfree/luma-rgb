@@ -85,7 +85,7 @@ internal static class HardwareSummary
             "已匹配 OpenRGB 1.1 接收器。请唤醒外设，在「硬件扩展」检查接口。";
     }
 
-    private static string PackageLabel(PackageState? package) => package switch
+    internal static string PackageLabel(PackageState? package) => package switch
     {
         PackageState.Bundled => "  ·  随附离线包",
         PackageState.Downloaded => "  ·  本机缓存",
@@ -94,16 +94,18 @@ internal static class HardwareSummary
         _ => ""
     };
 
+    internal static string Edition(Background? background) =>
+        background is { Engine: PackageState.Bundled, Driver: PackageState.Bundled }
+            ? OutputFactory.Compact ? "精简离线版" : "完整离线版"
+            : OutputFactory.Compact ? "精简版" : "便携版";
+
     // Explicitly compose the fields to share. Device paths, serials, SDK-provided names, free-form
     // errors and user settings can contain identifying data and are never copied into the report.
     internal static string Describe(Inventory? machine, DeviceReport report, OutputKind output,
         Background? background = null, bool companion = false)
     {
         var version = typeof(App).Assembly.GetName().Version?.ToString(3);
-        var edition = OutputFactory.Compact ? "精简版" : "便携版";
-        if (background is { Engine: PackageState.Bundled, Driver: PackageState.Bundled })
-            edition = OutputFactory.Compact ? "精简离线版" : "完整离线版";
-        var text = new StringBuilder().AppendLine($"Luma RGB {version}  ·  {edition}")
+        var text = new StringBuilder().AppendLine($"Luma RGB {version}  ·  {Edition(background)}")
             .AppendLine($"Windows {Environment.OSVersion.Version.Build}  ·  x64")
             .AppendLine($"模式  {Mode(output)}  ·  {State(report.State)}  ·  {report.Devices.Count} 个已连接灯区");
         if (machine != null)

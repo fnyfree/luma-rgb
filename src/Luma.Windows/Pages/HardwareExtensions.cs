@@ -290,6 +290,8 @@ internal sealed partial class DevicesPage
         }
         catch (Exception e) when (e is TimeoutException or IOException or UnauthorizedAccessException
             or System.ComponentModel.Win32Exception or System.Security.SecurityException) { }
+        if (background != null && !_checking && _components is { } checkedFiles)
+            background = background with { Engine = checkedFiles.Engine, Driver = checkedFiles.Driver };
         return DiagnosticSnapshot.WithEnvironment(await Model.ReadLogAsync(), machine, background, Model.Report);
     }
 

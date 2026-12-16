@@ -56,8 +56,11 @@ internal static class DiagnosticSnapshot
         var settings = session.Settings;
         var state = session.State;
         var report = session.Report;
-        var edition = session.IsPackaged ? "商店版" : OutputFactory.Compact ? "精简版" : "便携版";
-        text.AppendLine().AppendLine($"当前状态  ·  +{age / 1000}s  ·  {edition}  ·  {HardwareSummary.Mode(settings.Output)}");
+        // Offline and online ZIPs deliberately share the same executable.
+        // Only the panel has the results of the component check.
+        text.AppendLine().Append($"当前状态  ·  +{age / 1000}s  ·  ");
+        if (session.IsPackaged) text.Append("商店版  ·  ");
+        text.AppendLine(HardwareSummary.Mode(settings.Output));
         DiagnosticLog.Append(text, LogEvent.Connection(report));
         text.AppendLine().Append($"灯效  {Labels.EffectName(state.Scene.Effect)}  ·  亮度 {state.Level}%  ·  {Decision(state.Reason)}");
         if (state.Animated)
@@ -184,10 +187,15 @@ internal static class DiagnosticSnapshot
         DeviceReport? report = null)
     {
         var text = new StringBuilder(log).AppendLine().AppendLine().AppendLine("系统检测");
+        if (background is { Engine: not null, Driver: not null })
+            text.AppendLine($"最近组件检查  ·  {HardwareSummary.Edition(background)}")
+                .AppendLine("  OpenRGB" + HardwareSummary.PackageLabel(background.Engine))
+                .AppendLine("  PawnIO" + HardwareSummary.PackageLabel(background.Driver));
         if (machine != null)
         {
-            text.AppendLine($"内存 {machine.Memory.Length} 条  ·  显卡 {machine.Adapters.Length} 张" +
-                (machine.Aura ? "  ·  已发现 Aura USB" : ""));
+            if (machine.Memory.Length != 0 || machine.Adapters.Length != 0 || machine.Board.Length != 0)
+                text.AppendLine($"内存 {machine.Memory.Length} 条  ·  显卡 {machine.Adapters.Length} 张");
+            if (machine.Aura) text.AppendLine("主板  ·  已发现 Aura USB");
             if (machine.CommonMystic) text.AppendLine("主板  ·  已发现微星 Mystic Light USB 接口");
             foreach (var port in machine.SteelSeries)
             {

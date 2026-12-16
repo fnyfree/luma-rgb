@@ -76,9 +76,12 @@ internal static class DiagnosticChecks
                 .WithUsb([@"\\?\HID#VID_1038&PID_1830&MI_03#SerialABC", @"\\?\HID#VID_0DB0&PID_0076#private"], []);
             var environment = new HardwareSummary.Background(new(false, true, false, false, false)
                 { OpenRgbService = true, SoleEnginePid = 12345678, SteelSeries = true, MysticLight = true },
-                Service.Absent, false, Service.Running, Service.Running);
+                Service.Absent, false, Service.Running, Service.Running, PackageState.Bundled, PackageState.Bundled);
             string log = DiagnosticSnapshot.WithEnvironment(session.ReadLogAsync().GetAwaiter().GetResult(), machine,
                 environment, session.Report);
+            verify?.Invoke(log.Contains(OutputFactory.Compact ? "精简离线版" : "完整离线版") &&
+                log.Contains("OpenRGB  ·  随附离线包") && log.Contains("PawnIO  ·  随附离线包") &&
+                !log.Contains("便携版"), "offline diagnostic uses the component check rather than guessing from the executable");
             verify?.Invoke(log.Contains("部分连接  灯区 5  跳过 1") && log.Contains("主板 #1  ·  跳过") &&
                 log.Contains("灯口均未启用") && log.Contains("JARGB 1 = 0 颗") && log.Contains("JAF = 0 颗") &&
                 log.Contains("跳过 主板 × 1"), "five-plus-one shows the controller category, disabled ports and remedy");
@@ -135,6 +138,8 @@ internal static class DiagnosticChecks
             { Interface3: true, Receiver: "Aerox 3 Wireless", LampArray: false },
             "receiver collections deduplicate by product and malformed or unrelated paths are ignored");
         var usbLog = DiagnosticSnapshot.WithEnvironment("", usb, null, noMouse);
+        verify(!usbLog.Contains("内存 0 条") && !usbLog.Contains("离线版") && !usbLog.Contains("便携版"),
+            "a USB-only inventory never invents zero memory or an unverified package type");
         verify(usbLog.Contains("未发现接收器的灯控接口") && usbLog.Contains("OpenRGB 未返回匹配灯区") &&
             usbLog.Contains("可用 Windows 动态照明") && !usbLog.Contains("1038:") && !usbLog.Contains("SerialABC") &&
             !usbLog.Contains("private") && !usbLog.Contains("Apex"),
