@@ -134,6 +134,8 @@ OpenRGB SDK v6  已写入  灯区 5  跳过 1
 | [ENE 内存](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/ENESMBusController/ENESMBusController.cpp#L460-L487)和[七彩虹显卡](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/ColorfulGPUController/RGBController_ColorfulGPU.cpp#L70-L88) | ENE 的逐灯数据按总线允许的块长发送。该显卡控制器只取第一个颜色 | 两次主板更新之间按明暗变化速度补采样，颜色没变的控制器无需重发 |
 | [OpenRGB Effects 呼吸](https://gitlab.com/OpenRGBDevelopers/OpenRGBEffectsPlugin/-/blob/master/Effects/Breathing/Breathing.cpp#L48-81) | 使用正弦的三次方计算亮度，再向各分区应用颜色 | Luma 使用实际经过的时间，保留原周期与亮度范围，两端缓起缓落。中段匀速变化，限制慢设备相邻两帧的亮度跳变 |
 
+[RGB.NET 的默认更新间隔](https://github.com/DarthAffe/RGB.NET/blob/master/RGB.NET.Core/Update/TimerUpdateTrigger.cs#L36-L43)和 [Artemis 的默认渲染设置](https://github.com/Artemis-RGB/Artemis/blob/master/src/Artemis.Core/Services/RenderService.cs#L40-L51)都对应每秒 30 次。Luma 用它作为快速设备的参考值。以 83 毫秒的主板周期为例，明暗变化较快时可均分成 3 段，每段约 28 毫秒。如果平均每段仍需变化超过 4 级颜色值，传输间隔允许时再分成 4 段。明暗转折处会减少采样，周期与亮度上下限保持不变。
+
 [华硕固件呼吸模式](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/AsusAuraUSBController/AsusAuraUSBController/RGBController_AsusAuraUSB.cpp#L63-L71)在这个版本的引擎里只暴露一种颜色，没有速度参数。[liquidctl 的实现](https://github.com/liquidctl/liquidctl/blob/main/liquidctl/driver/aura_led.py#L19-L36)也列出了硬件预设的分区限制。为保持软件中的速度和多设备同步，Luma 没有自动切换到主板预设。
 
 ### 设备表怎么读

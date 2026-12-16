@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using Luma.Core;
 using Luma.Core.Hardware;
@@ -10,6 +11,14 @@ namespace Luma.DesktopTests;
 // Opt-in measurement. Exercise the real clock, route and queue without touching hardware.
 internal sealed class BreathProfile : IOutputFactory, ILightOutput
 {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool QueryProcessCycleTime(nint process, out ulong cycles);
+
+    // Short, low-load measurements can span very few processor-time ticks.
+    // Compare cycles on one machine and include the loopback server's work.
+    private static ulong Cycles(Process process) => QueryProcessCycleTime(process.Handle, out ulong value)
+        ? value : throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
     private readonly List<(long At, byte Value)> _frames = new(1024);
     public IReadOnlyList<LightDevice> Devices { get; } = [new("sink", "Sink", "", 1)];
     public string Description => "Memory sink";
@@ -51,7 +60,7 @@ internal sealed class BreathProfile : IOutputFactory, ILightOutput
 
     internal static void Run(bool mixed = false, bool board = false)
     {
-        var cases = board ? new[] { (40, 45, false), (52, 38, false), (55, 80, false) } :
+        var cases = board ? new[] { (40, 45, false), (52, 38, false), (40, 16, false), (55, 80, false) } :
             [(33, 45, false), (52, 38, true), (100, 90, false)];
         foreach (var (level, speed, visible) in cases)
         {
@@ -71,6 +80,7 @@ internal sealed class BreathProfile : IOutputFactory, ILightOutput
             TimeSpan cpu = default;
             long start = 0, end = 0;
             long allocations = 0;
+            ulong cycles = 0;
             timer.Tick += (_, _) =>
             {
                 process.Refresh();
@@ -79,10 +89,12 @@ internal sealed class BreathProfile : IOutputFactory, ILightOutput
                     timer.Interval = TimeSpan.FromSeconds(12);
                     cpu = process.TotalProcessorTime;
                     allocations = GC.GetTotalAllocatedBytes();
+                    cycles = Cycles(process);
                     start = Stopwatch.GetTimestamp();
                     return;
                 }
                 end = Stopwatch.GetTimestamp();
+                cycles = Cycles(process) - cycles;
                 allocations = GC.GetTotalAllocatedBytes() - allocations;
                 cpu = process.TotalProcessorTime - cpu;
                 loop.Continue = false;
@@ -131,7 +143,7 @@ internal sealed class BreathProfile : IOutputFactory, ILightOutput
             }
             else if (peer != null) Console.WriteLine($"SDK 6 loopback {level}% static {Summary(peer.Modes)}");
             Console.WriteLine($"Breathe {level}% speed {speed} visible={visible}, {Summary(sink._frames)}, " +
-                $"CPU {load:P2} of one core, {allocations / elapsed / 1024:F1} KiB/s.");
+                $"CPU {load:P2} of one core, {cycles / elapsed / 1e6:F2} MCycles/s, {allocations / elapsed / 1024:F1} KiB/s.");
         }
     }
 }

@@ -96,11 +96,15 @@ public static class Effects
         double peak = Peak(scene, level);
         double distance = peak * Math.Abs(end - start);
         int capacity = Math.Max(1, (int)(windowMs / minimum.TotalMilliseconds));
-        // At high speed the fastest part already needs every available
-        // slot. Let the shoulders ease off proportionally instead of sending
-        // at that maximum rate through almost the whole cycle.
+        // Slow down near each turn. Use whole subdivisions of the board's
+        // interval so a fast sample never shifts the next board boundary.
         double maxStep = peak * BreathSlope * windowMs / (period * 1000 * capacity);
         int slices = (int)Math.Ceiling(distance / Math.Clamp(maxStep, 2, 3));
+        // Above a 30 Hz target, add more samples only if the average change
+        // would exceed four channel levels. A steep ramp can use every slot.
+        int baseline = (int)Math.Ceiling(windowMs * 30d / 1000);
+        if (slices > baseline)
+            slices = Math.Min(slices, Math.Max(baseline, (int)Math.Ceiling(distance / 4)));
         return Math.Clamp(slices, Math.Min(capacity, (windowMs + 124) / 125), capacity);
     }
 

@@ -137,6 +137,7 @@ public sealed class OutputWorker : IAsyncDisposable
     private async Task PumpAsync()
     {
         ILightOutput? output = null;
+        CancellationTokenSource? sdkDeadline = null;
         Request? prior = null;
         int? serialPort = null;
         var retryAt = DateTimeOffset.MinValue;
@@ -160,6 +161,8 @@ public sealed class OutputWorker : IAsyncDisposable
             // error or make the next frame reuse a half-closed transport.
             var previous = output;
             output = null;
+            sdkDeadline?.Dispose();
+            sdkDeadline = null;
             Volatile.Write(ref _pendingAt, 0);
             last = lastBoard = null;
             lastPhase = HeaderPhase.None;
@@ -235,7 +238,11 @@ public sealed class OutputWorker : IAsyncDisposable
                 // The router may still be validating a newer request while a vendor
                 // handshake finishes. Don't flash an old color before its first frame.
                 if (firstWrite && _isCurrent?.Invoke(request.Intent) == false) return;
-                using var write = CancellationTokenSource.CreateLinkedTokenSource(token);
+                // The SDK writer completes each request and releases its token
+                // before returning. Reuse the timer on this connection only.
+                // A failed request always goes through Reset, never a token reset.
+                using var isolated = output is OpenRgbOutput ? null : CancellationTokenSource.CreateLinkedTokenSource(token);
+                var write = isolated ?? (sdkDeadline ??= CancellationTokenSource.CreateLinkedTokenSource(token));
                 write.CancelAfter(TimeSpan.FromSeconds(2));
                 stage = OutputStage.Write;
                 var previousCount = output.Devices.Count;
@@ -246,7 +253,11 @@ public sealed class OutputWorker : IAsyncDisposable
                     await headers.ApplyAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
                 else
                     await output.ApplyAsync(request.Color, settings.Excluded, write.Token).ConfigureAwait(false);
-                if (output is OpenRgbOutput server) Volatile.Write(ref _pendingAt, server.PendingAt);
+                if (output is OpenRgbOutput server)
+                {
+                    write.CancelAfter(Timeout.Infinite);
+                    Volatile.Write(ref _pendingAt, server.PendingAt);
+                }
                 _activity.Written(started, request.Animation.HasValue);
                 last = request.Color;
                 lastBoard = request.Animation?.BoardColor;
@@ -285,9 +296,12 @@ public sealed class OutputWorker : IAsyncDisposable
 
         try
         {
-            await foreach (var request in _frames.Reader.ReadAllAsync(token).ConfigureAwait(false))
+            // Shutdown always completes the channel. That wakes an idle
+            // reader and lets it reuse its waiter between frames. In-flight
+            // connection and output calls still observe the stop token.
+            await foreach (var request in _frames.Reader.ReadAllAsync().ConfigureAwait(false))
             {
-                if (Volatile.Read(ref _discard) != 0) break;
+                if (token.IsCancellationRequested || Volatile.Read(ref _discard) != 0) break;
                 var settings = request.Settings;
                 if (prior is not Request old || !ConnectedTo(old, request))
                 {

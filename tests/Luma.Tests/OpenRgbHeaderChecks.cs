@@ -524,13 +524,17 @@ internal static partial class OpenRgbChecks
     private sealed class HeaderPeer : IDisposable
     {
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
-        private readonly CancellationTokenSource _timeout = new(4000);
+        private readonly CancellationTokenSource _timeout;
         private TcpClient? _socket;
         private NetworkStream Stream => _socket!.GetStream();
         internal bool Selected { get; private set; }
         internal int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
         internal CancellationToken Token => _timeout.Token;
-        internal HeaderPeer() => _listener.Start();
+        internal HeaderPeer(int timeoutMs = 4000)
+        {
+            _timeout = new(timeoutMs);
+            _listener.Start();
+        }
 
         private static byte[] Fields(params int[] fields) => fields.SelectMany(BitConverter.GetBytes).ToArray();
 

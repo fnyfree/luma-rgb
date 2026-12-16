@@ -155,6 +155,17 @@ internal static class Colors
                 }
                 if (level == 40) True(biggest <= 4 && fastest <= 2 && count is >= 750 and <= 900);
                 if (level == 52) True(biggest <= 5 && fastest <= 3);
+                if (level == 55) True(biggest <= 12 && fastest <= 4 && count is >= 1200 and <= 1400);
+            }
+        });
+        test("Fast samples fit the measured Aura window and expand for large brightness changes", () =>
+        {
+            var breath = Scene.Default with { Effect = Effect.Breathe, Color = new(137, 255, 202) };
+            foreach (var (level, speed, expected) in new[] { (40, 16, 1), (40, 45, 2), (55, 80, 3), (100, 90, 4) })
+            {
+                var scene = breath with { Speed = speed };
+                double middle = 4 * Math.Pow(.1, (speed - 1) / 99d);
+                Equal(expected, Effects.BreathSlices(scene, level, middle, Effects.Interval(scene, level), 83));
             }
         });
         test("Animation brightness never exceeds configured cap", () =>

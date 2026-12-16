@@ -5,6 +5,66 @@ internal static partial class OpenRgbChecks
     private static void RegisterAsusHeaders(Action<string, Action> test, Action<string, Func<Task>> asyncTest)
     {
         const string firmware = "AULA3-AR32-0309";
+        asyncTest("An expired SDK write deadline cannot poison a replacement connection's blackout", async () =>
+        {
+            using var peer = new HeaderPeer(timeoutMs: 9000);
+            var settings = new Preferences { Output = OutputKind.OpenRgb, SdkPort = peer.Port };
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var failed = new TaskCompletionSource<DeviceReport>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var worker = new OutputWorker(new SdkFixture(), report =>
+            {
+                if (report.State == ConnectionState.Ready) ready.TrySetResult();
+                if (report.State == ConnectionState.Unavailable) failed.TrySetResult(report);
+            });
+            async Task EstablishBlack()
+            {
+                await peer.Accept(BoardOrRam(address: "0x71"), BoardOrRam(address: "0x73"));
+                foreach (int id in new[] { 1, 2 })
+                {
+                    await peer.Expect(id, 1100);
+                    True((await peer.Expect(id, 1050)).Skip(6).All(value => value == 0));
+                }
+            }
+            worker.Send(settings, Rgb.Black);
+            await EstablishBlack();
+            await ready.Task.WaitAsync(peer.Token);
+            worker.Send(settings, Rgb.White, animation: Effect.Breathe);
+            await peer.Hold(1, 1050);
+            await peer.Expect(2, 1050);
+            var timeout = await failed.Task.WaitAsync(peer.Token);
+            True(timeout.Fault is { Stage: OutputStage.Write, Problem: OutputProblem.BatchTimeout });
+            await peer.ExpectClosed();
+            worker.Send(settings, Rgb.Black, refresh: true);
+            await EstablishBlack();
+        });
+        asyncTest("SDK write deadline sleeps while idle and disconnect interrupts a missing reply", async () =>
+        {
+            using var peer = new HeaderPeer(timeoutMs: 8000);
+            var settings = new Preferences { Output = OutputKind.OpenRgb, SdkPort = peer.Port };
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var worker = new OutputWorker(new SdkFixture(), report =>
+                { if (report.State == ConnectionState.Ready) ready.TrySetResult(); });
+            try
+            {
+                worker.Send(settings, Rgb.Black);
+                await peer.Accept(AsusPorts([3, 120, 120, 120], fixedFirst: true, firmware: firmware),
+                    BoardOrRam(address: "0x71"));
+                foreach (int id in new[] { 1, 2 })
+                {
+                    await peer.Expect(id, 1100);
+                    await peer.Expect(id, 1050);
+                }
+                await ready.Task.WaitAsync(peer.Token);
+                // Idle for longer than a write deadline, then leave the
+                // new board request unanswered while RAM replies first.
+                await Task.Delay(2200, peer.Token);
+                worker.Send(settings, Rgb.White, animation: Effect.Breathe);
+                Equal((byte)255, (await peer.Hold(1, 1050))[^3]);
+                Equal((byte)255, (await peer.Expect(2, 1050))[7]);
+            }
+            finally { await worker.DisconnectAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1)); }
+            await peer.ExpectClosed();
+        });
         asyncTest("An intermediate RAM frame cannot erase a queued board target while a reply is late", async () =>
         {
             using var peer = new HeaderPeer();
