@@ -122,10 +122,12 @@ public sealed class SettingsStore
     private readonly record struct Candidate(string Folder, string Path, bool Backup, DateTime Written);
 
     // Reads one file. An absent file returns no candidate and stays silent; a damaged
-    // or unreadable one marks its directory and lets the caller try the next copy.
-    // Only a provably absent file counts as missing: a directory we cannot see may
-    // still hold a real configuration, so an access failure is never a first launch.
-    private (Candidate? Found, Preferences? Settings) Resolve(string folder, string path, bool backup)
+    // or unreadable one marks its directory, records its write time and lets the caller
+    // try the next copy. Only a provably absent file counts as missing: a directory we
+    // cannot see may still hold a real configuration, so an access failure is never a
+    // first launch.
+    private (Candidate? Found, Preferences? Settings) Resolve(string folder, string path, bool backup,
+        List<DateTime> damaged)
     {
         DateTime written;
         try { written = File.GetLastWriteTimeUtc(path); }
@@ -138,6 +140,7 @@ public sealed class SettingsStore
         {
             HasData = true;
             _invalid.Add(folder);
+            damaged.Add(written);
             return (null, null);
         }
         HasData = true;
@@ -150,6 +153,7 @@ public sealed class SettingsStore
         catch (Exception e) when (e is JsonException or InvalidDataException)
         {
             _invalid.Add(folder);
+            damaged.Add(written);
             return (null, null);
         }
     }
@@ -165,11 +169,12 @@ public sealed class SettingsStore
         // Between directories the surviving candidates still compete by their own times.
         Candidate? best = null;
         Preferences? loaded = null;
+        var damaged = new List<DateTime>();
         foreach (var folder in _folders)
         {
             var main = Path.Combine(folder, "settings.json");
-            var (found, settings) = Resolve(folder, main, false);
-            if (found == null) (found, settings) = Resolve(folder, main + ".bak", true);
+            var (found, settings) = Resolve(folder, main, false, damaged);
+            if (found == null) (found, settings) = Resolve(folder, main + ".bak", true, damaged);
             if (found is not { } candidate || best is { } prior && candidate.Written <= prior.Written) continue;
             best = candidate;
             loaded = settings;
@@ -178,8 +183,11 @@ public sealed class SettingsStore
         {
             Folder = winner.Folder;
             if (winner.Backup) _invalid.Add(winner.Folder);
+            // Announce a recovery only when a fallback really happened: a file that would
+            // have outranked the winner is damaged. A stale broken copy beside a healthy,
+            // newer main file must not raise the recovery notice at all.
             return new(restored, winner.Backup ? "设置文件不可用，已从上一次备份恢复。" :
-                _invalid.Count != 0 ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
+                damaged.Any(time => time > winner.Written) ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
         }
         return new(HasData ? new Preferences { Output = OutputKind.Preview } : new Preferences(),
             HasData ? "未能读取设置，已安全切换到仅预览。原文件会保留。" : null);

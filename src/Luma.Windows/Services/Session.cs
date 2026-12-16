@@ -140,8 +140,12 @@ internal sealed partial class Session : IAsyncDisposable
         // header test, so the clock itself must stop replaying them once the earliest
         // window closes. The schedule is refreshed on every call, including phase changes.
         long? deadline = null;
-        if (State.Reason == Reason.ManualOverride && Settings.OverrideUntil is { } until)
-            deadline = DeadlineStamp(until - DateTime.Now);
+        // An override holds while a rule is actually held back — even when the state
+        // reports Idle, whose non-zero brightness keeps animating the overridden scene.
+        var localNow = DateTime.Now;
+        if (Settings.OverrideUntil is { } until && until > localNow &&
+            Automation.ActiveRule(Settings, localNow) != null)
+            deadline = DeadlineStamp(until - localNow);
         if (Settings.Power && Settings.SleepAt is { } sleep)
         {
             var stamp = DeadlineStamp(sleep - DateTimeOffset.Now);

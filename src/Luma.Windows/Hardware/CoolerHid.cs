@@ -137,7 +137,7 @@ internal sealed class CoolerHid : IScreenPanel
         if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2 || frame[12] != 2)
             throw new InvalidDataException("屏幕画面长度或类型不匹配。");
         if (_window is { Usable: false }) _window = null;
-        if (!_sequential && SupportsWindow(Model, Variant))
+        if (!_sequential && SupportsWindow(Model, Variant) && FrameWindow.CanOpen())
         {
             try
             {
@@ -155,6 +155,9 @@ internal sealed class CoolerHid : IScreenPanel
                 throw;
             }
         }
+        // The serial path also serves frames while retired windows still drain: that is
+        // local throttling, not a device refusal, so grouping resumes on its own once
+        // the stuck operations complete and the retire limit frees up again.
         var deadline = Environment.TickCount64 + 3500;
         for (int offset = 0; offset < frame.Length; offset += TrccProtocol.Block)
         {
@@ -195,12 +198,6 @@ internal sealed class CoolerHid : IScreenPanel
 
         internal FrameWindow()
         {
-            Reclaim();
-            lock (_retired)
-            {
-                if (_retired.Count >= PendingLimit)
-                    throw new IOException("水冷屏驱动多次未完成取消，已改用逐份发送。", 50);
-            }
             _start = Marshal.UnsafeAddrOfPinnedArrayElement(_data, 0);
             try
             {
@@ -213,21 +210,30 @@ internal sealed class CoolerHid : IScreenPanel
             catch { Dispose(); throw; }
         }
 
-        // Each stuck operation signals its event as the driver finally completes it.
-        // Once every event of a retired window has fired, its resources are released.
-        private static void Reclaim()
+        // A queued window may open when the retire limit has room. This is local
+        // throttling, never a device verdict: while it fails, Display simply uses the
+        // serial path and retries grouping on a later frame.
+        internal static bool CanOpen()
         {
             lock (_retired)
             {
-                for (int i = _retired.Count - 1; i >= 0; i--)
-                {
-                    var window = _retired[i];
-                    bool done = true;
-                    for (int j = 0; done && j < window._issued; j++) done = window._events[j].WaitOne(0);
-                    if (!done) continue;
-                    _retired.RemoveAt(i);
-                    window.Release();
-                }
+                ReclaimCore();
+                return _retired.Count < PendingLimit;
+            }
+        }
+
+        // Each stuck operation signals its event as the driver finally completes it.
+        // Once every event of a retired window has fired, its resources are released.
+        private static void ReclaimCore()
+        {
+            for (int i = _retired.Count - 1; i >= 0; i--)
+            {
+                var window = _retired[i];
+                bool done = true;
+                for (int j = 0; done && j < window._issued; j++) done = window._events[j].WaitOne(0);
+                if (!done) continue;
+                _retired.RemoveAt(i);
+                window.Release();
             }
         }
 
@@ -265,7 +271,9 @@ internal sealed class CoolerHid : IScreenPanel
                             int error = Marshal.GetLastWin32Error();
                             throw new IOException($"水冷屏未完成传输（{error}）。", error);
                         }
-                        if (length != Size) throw new IOException("水冷屏 USB 数据长度不匹配。", 1);
+                        // A short write is an incomplete transfer, not a refusal of queued
+                        // reports: reconnect serially for this frame but never latch.
+                        if (length != Size) throw new IOException("水冷屏 USB 数据长度不匹配。", 996);
                     }
                     posted = 0;
                 }

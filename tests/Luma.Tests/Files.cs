@@ -350,6 +350,28 @@ internal static class Files
             // The newer-stamped backup still holds the older lights-on state untouched.
             True(File.ReadAllText(store.FilePath + ".bak").Contains("\"power\": true"));
         }));
+        test("A stale broken copy in another directory never raises the recovery notice", () => WithTemp(folder =>
+        {
+            var other = Directory.CreateTempSubdirectory("luma-test-");
+            try
+            {
+                var primary = new SettingsStore(folder);
+                primary.Save(new Preferences { Power = false });
+                File.WriteAllText(Path.Combine(other.FullName, "settings.json"), "{bad");
+                File.SetLastWriteTimeUtc(Path.Combine(other.FullName, "settings.json"),
+                    DateTime.UtcNow.AddHours(-5));
+                var reopened = new SettingsStore(folder, other.FullName);
+                var loaded = reopened.Load();
+                True(!loaded.Settings.Power);
+                Equal(null, loaded.Notice);
+                Equal(folder, reopened.Folder);
+            }
+            finally
+            {
+                foreach (var file in other.GetFiles()) file.Delete();
+                other.Delete();
+            }
+        }));
         test("All paths blocked surfaces a real error and allows retry", () => WithTemp(folder =>
         {
             var file = Path.Combine(folder, "blocked");

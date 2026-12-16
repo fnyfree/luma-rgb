@@ -146,9 +146,61 @@ internal static class OutputClockChecks
             verify(session.Report.State == ConnectionState.Ready, "the fan test session connected");
 
             session.TestHeaders(true);
-            verify(sink.AwaitPhase(HeaderPhase.Colors, 3000), "starting the fan test publishes the diagnostic phase");
+            verify(sink.AwaitSequence(HeaderPhase.None, HeaderPhase.Colors, 3000),
+                "starting the fan test publishes the diagnostic phase");
             session.TestHeaders(false);
-            verify(sink.AwaitPhase(HeaderPhase.None, 3000), "stopping the fan test restores the normal phase");
+            verify(sink.AwaitSequence(HeaderPhase.Colors, HeaderPhase.None, 3000),
+                "stopping the fan test restores the normal phase");
+        }
+        finally
+        {
+            session?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            foreach (var file in folder.GetFiles("settings.json*")) file.Delete();
+            folder.Delete();
+        }
+    }
+
+    // A manual override dimmed to a non-zero idle brightness keeps animating with
+    // Reason Idle; the override deadline must still bound that snapshot.
+    internal static void IdleOverride(Action<bool, string> verify)
+    {
+        var folder = Directory.CreateTempSubdirectory("luma-idle-");
+        Session? session = null;
+        try
+        {
+            var sink = new Performance();
+            var settings = new Preferences
+            {
+                Current = Scene.Default with { Effect = Effect.Spectrum, Brightness = 50, Speed = 16 },
+                ScheduleEnabled = true,
+                Rules = [new ScheduleRule(Guid.NewGuid(), "白天", true, 127, new(0, 0), new(23, 59), null)],
+                OverrideUntil = DateTime.Now.AddMilliseconds(2000),
+                IdleEnabled = true,
+                IdleBrightness = 30
+            };
+            session = new Session(settings, new SettingsStore(folder.FullName), sink,
+                idle: () => TimeSpan.FromMinutes(30));
+            var loop = new DispatcherFrame();
+            var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            timeout.Tick += (_, _) => loop.Continue = false;
+            session.DevicesChanged += () =>
+            {
+                if (session.Report.State == ConnectionState.Ready) loop.Continue = false;
+            };
+            var watch = Stopwatch.StartNew();
+            session.Start();
+            timeout.Start();
+            Dispatcher.PushFrame(loop);
+            timeout.Stop();
+            verify(session.State is { Reason: Reason.Idle, Animated: true } && sink.Writes >= 1,
+                "idle dimming keeps the overridden scene animated");
+
+            // The dispatcher is deliberately never pumped again, so nothing expires the
+            // override: only the clock's own deadline can stop the replay.
+            while (watch.ElapsedMilliseconds < 2600) Thread.Sleep(25);
+            int middle = sink.Writes;
+            Thread.Sleep(600);
+            verify(sink.Writes == middle, "an idle override stops replaying once its window closes");
         }
         finally
         {
@@ -178,12 +230,22 @@ internal static class OutputClockChecks
         public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation) =>
             ApplyAsync(color, excluded, HeaderPhase.None, cancellation);
 
-        internal bool AwaitPhase(HeaderPhase phase, int milliseconds)
+        // Startup frames already carry None, so a later phase must be matched as a
+        // sequence: only a sample observed after the earlier one counts.
+        internal bool AwaitSequence(HeaderPhase earlier, HeaderPhase later, int milliseconds)
         {
             var watch = Stopwatch.StartNew();
             while (watch.ElapsedMilliseconds < milliseconds)
             {
-                lock (_gate) if (_phases.Contains(phase)) return true;
+                lock (_gate)
+                {
+                    int seen = -1;
+                    for (int i = 0; i < _phases.Count; i++)
+                    {
+                        if (_phases[i] == earlier) seen = i;
+                        else if (seen >= 0 && _phases[i] == later) return true;
+                    }
+                }
                 Thread.Sleep(10);
             }
             return false;

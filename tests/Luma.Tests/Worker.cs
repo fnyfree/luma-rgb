@@ -7,7 +7,12 @@ internal static class Worker
     private sealed class FakeTime : TimeProvider
     {
         private long _seconds;
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddSeconds(Interlocked.Read(ref _seconds));
+        internal int Reads;
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Increment(ref Reads);
+            return DateTimeOffset.UnixEpoch.AddSeconds(Interlocked.Read(ref _seconds));
+        }
         public void Advance(int seconds) => Interlocked.Add(ref _seconds, seconds);
     }
 
@@ -538,13 +543,33 @@ internal static class Worker
             worker.Send(settings, Rgb.White);
             await Until(() => b.Reports.Any(r => r.State == ConnectionState.Unavailable));
             b.Fail = false;
-            // This frame is parked by the cooldown; the preview switch must drop it.
+            // This frame is parked by the cooldown. Wait until the pump has consumed it
+            // before switching: the bounded queue would otherwise drop it outright and
+            // the check below would pass without ever exercising the parking path.
+            int consumed = b.Time.Reads;
             worker.Send(settings, new Rgb(60, 120, 180));
+            await Until(() => b.Time.Reads > consumed);
             worker.Send(settings with { Output = OutputKind.Preview }, Rgb.Black);
             await Until(() => b.Reports.Any(r => r.State == ConnectionState.Preview));
             await worker.DisposeAsync();
             Equal(0, b.Colors.Count);
             Equal(1, b.Opens);
+        });
+        test("A shutdown revive never connects while a conflicting app owns the device", async () =>
+        {
+            var b = new Backend { Busy = true };
+            var worker = new OutputWorker(b, b.Reports.Enqueue, b.Time);
+            worker.Send(settings, Rgb.White);
+            await Until(() => b.Reports.Any(r => r.State == ConnectionState.Paused));
+            // The parked blackout must be refused by the conflict check on exit, not
+            // delivered through a side door that skips it.
+            int consumed = b.Time.Reads;
+            worker.Send(settings, Rgb.Black);
+            await Until(() => b.Time.Reads > consumed);
+            await worker.DisposeAsync();
+            Equal(0, b.Opens);
+            Equal(0, b.Colors.Count);
+            True(b.Reports.Any(r => r.State == ConnectionState.Paused));
         });
     }
 }

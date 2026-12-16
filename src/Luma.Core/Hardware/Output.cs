@@ -133,6 +133,83 @@ public sealed class OutputWorker : IAsyncDisposable
             exclusions = null;
         }
 
+        // Delivery shared by queued frames and the shutdown revive: the conflict check,
+        // the superseded-intent gate, deduplication and the ready report all apply
+        // equally to both. Only the retry cooldown is bypassed, and only by the revive.
+        async Task Deliver(Request request)
+        {
+            var settings = request.Settings;
+            var now = _time.GetUtcNow();
+            try
+            {
+                if (now >= checkAt || output == null || lastPhase != request.Phase)
+                {
+                    if (_factory.Conflict(settings.Output) is string reason)
+                        throw new DeviceBusyException(reason);
+                    checkAt = now.AddSeconds(4);
+                    if (output is { IsAvailable: false }) Reset();
+                }
+                if (output == null)
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    // Some ASUS HALs take more than 50 s to enumerate even in a normal desktop
+                    // session. Only this worker waits. Switching devices and shutdown still cancel it.
+                    timeout.CancelAfter(TimeSpan.FromSeconds(settings.Output == OutputKind.AuraSdk ? 85 : 6));
+                    output = await _factory.ConnectAsync(settings, timeout.Token).ConfigureAwait(false);
+                    if (output is OpenRgbOutput sdk && serialPort == settings.SdkPort) sdk.UseSerialWrites();
+                    if (output.Devices.Count == 0)
+                        throw new IOException(output.Skipped.Count == 0 ? "没有找到可用的灯光设备。" :
+                            "已发现控制器，暂时没有能实时调色的灯区。请查看下方说明。");
+                    // A slow connection can finish after the user has switched devices, selected
+                    // preview mode or turned the lights off. Only the newest intent may be sent.
+                    if (_frames.Reader.TryPeek(out var newest) && (!ConnectedTo(request, newest)
+                        || request.Color != newest.Color || settings.Excluded != newest.Settings.Excluded
+                        || request.Phase != newest.Phase))
+                        return;
+                }
+                if (last == request.Color && lastPhase == request.Phase && ReferenceEquals(exclusions, settings.Excluded)) return;
+                if (Volatile.Read(ref _discard) != 0) return;
+                var firstWrite = last == null;
+                // The router may still be validating a newer request while a vendor
+                // handshake finishes. Don't flash an old color before its first frame.
+                if (firstWrite && _isCurrent?.Invoke(request.Intent) == false) return;
+                using var write = CancellationTokenSource.CreateLinkedTokenSource(token);
+                write.CancelAfter(TimeSpan.FromSeconds(2));
+                var previousCount = output.Devices.Count;
+                if (output is IHeaderOutput headers)
+                    await headers.ApplyAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
+                else
+                    await output.ApplyAsync(request.Color, settings.Excluded, write.Token).ConfigureAwait(false);
+                last = request.Color;
+                lastPhase = request.Phase;
+                exclusions = settings.Excluded;
+                if (firstWrite || previousCount != output.Devices.Count) _report(new(ConnectionState.Ready, output.Description, output.Devices)
+                    { Skipped = output.Skipped });
+            }
+            catch (Exception error) when (!token.IsCancellationRequested)
+            {
+                var skipped = output?.Skipped ?? [];
+                Reset();
+                var reason = error switch
+                {
+                    OperationCanceledException when settings.Output == OutputKind.AuraSdk => "华硕灯效服务响应超时，请重新连接。",
+                    OperationCanceledException => "设备响应超时，请检查连接。",
+                    UnauthorizedAccessException => "设备访问受限，请先退出其他灯控软件。",
+                    _ => error.Message
+                };
+                // Discard an interrupted SDK batch, including all pending ACKs.
+                // Retry the latest intent once on a fresh serial connection.
+                // Subsequent failures retain the usual backoff.
+                bool fallback = error is OpenRgbOutput.BatchTimeout && settings.Output == OutputKind.OpenRgb &&
+                    serialPort != settings.SdkPort;
+                if (fallback) serialPort = settings.SdkPort;
+                retryAt = _time.GetUtcNow().AddSeconds(fallback ? 1 : error is DeviceBusyException ? 2 :
+                    settings.Output is OutputKind.AuraSdk or OutputKind.Nvidia ? 90 : 8);
+                _report(new(error is DeviceBusyException ? ConnectionState.Paused : ConnectionState.Unavailable,
+                    reason, []) { Skipped = skipped });
+            }
+        }
+
         try
         {
             await foreach (var request in _frames.Reader.ReadAllAsync(token).ConfigureAwait(false))
@@ -162,110 +239,15 @@ public sealed class OutputWorker : IAsyncDisposable
                     continue;
                 }
                 stashed = null;
-                try
-                {
-                    if (now >= checkAt || output == null || lastPhase != request.Phase)
-                    {
-                        if (_factory.Conflict(settings.Output) is string reason)
-                            throw new DeviceBusyException(reason);
-                        checkAt = now.AddSeconds(4);
-                        if (output is { IsAvailable: false }) Reset();
-                    }
-                    if (output == null)
-                    {
-                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                        // Some ASUS HALs take more than 50 s to enumerate even in a normal desktop
-                        // session. Only this worker waits. Switching devices and shutdown still cancel it.
-                        timeout.CancelAfter(TimeSpan.FromSeconds(settings.Output == OutputKind.AuraSdk ? 85 : 6));
-                        output = await _factory.ConnectAsync(settings, timeout.Token).ConfigureAwait(false);
-                        if (output is OpenRgbOutput sdk && serialPort == settings.SdkPort) sdk.UseSerialWrites();
-                        if (output.Devices.Count == 0)
-                            throw new IOException(output.Skipped.Count == 0 ? "没有找到可用的灯光设备。" :
-                                "已发现控制器，暂时没有能实时调色的灯区。请查看下方说明。");
-                        // A slow connection can finish after the user has switched devices, selected
-                        // preview mode or turned the lights off. Only the newest intent may be sent.
-                        if (_frames.Reader.TryPeek(out var newest) && (!ConnectedTo(request, newest)
-                            || request.Color != newest.Color || settings.Excluded != newest.Settings.Excluded
-                            || request.Phase != newest.Phase))
-                            continue;
-                    }
-                    if (last == request.Color && lastPhase == request.Phase && ReferenceEquals(exclusions, settings.Excluded)) continue;
-                    if (Volatile.Read(ref _discard) != 0) break;
-                    var firstWrite = last == null;
-                    // The router may still be validating a newer request while a vendor
-                    // handshake finishes. Don't flash an old color before its first frame.
-                    if (firstWrite && _isCurrent?.Invoke(request.Intent) == false) continue;
-                    using var write = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    write.CancelAfter(TimeSpan.FromSeconds(2));
-                    var previousCount = output.Devices.Count;
-                    if (output is IHeaderOutput headers)
-                        await headers.ApplyAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
-                    else
-                        await output.ApplyAsync(request.Color, settings.Excluded, write.Token).ConfigureAwait(false);
-                    last = request.Color;
-                    lastPhase = request.Phase;
-                    exclusions = settings.Excluded;
-                    if (firstWrite || previousCount != output.Devices.Count) _report(new(ConnectionState.Ready, output.Description, output.Devices)
-                        { Skipped = output.Skipped });
-                }
-                catch (Exception error) when (!token.IsCancellationRequested)
-                {
-                    var skipped = output?.Skipped ?? [];
-                    Reset();
-                    var reason = error switch
-                    {
-                        OperationCanceledException when settings.Output == OutputKind.AuraSdk => "华硕灯效服务响应超时，请重新连接。",
-                        OperationCanceledException => "设备响应超时，请检查连接。",
-                        UnauthorizedAccessException => "设备访问受限，请先退出其他灯控软件。",
-                        _ => error.Message
-                    };
-                    // Discard an interrupted SDK batch, including all pending ACKs.
-                    // Retry the latest intent once on a fresh serial connection.
-                    // Subsequent failures retain the usual backoff.
-                    bool fallback = error is OpenRgbOutput.BatchTimeout && settings.Output == OutputKind.OpenRgb &&
-                        serialPort != settings.SdkPort;
-                    if (fallback) serialPort = settings.SdkPort;
-                    retryAt = _time.GetUtcNow().AddSeconds(fallback ? 1 : error is DeviceBusyException ? 2 :
-                        settings.Output is OutputKind.AuraSdk or OutputKind.Nvidia ? 90 : 8);
-                    _report(new(error is DeviceBusyException ? ConnectionState.Paused : ConnectionState.Unavailable,
-                        reason, []) { Skipped = skipped });
-                }
+                await Deliver(request).ConfigureAwait(false);
             }
             // The queue drained on its own (a shutdown completed the writer). One frame may
             // still be parked by the retry cooldown — normally the final blackout. Give
-            // exactly that one a bounded attempt, ignoring the cooldown: skipping it would
-            // leave the hardware lit after the process has gone. A discarded worker, an
-            // already cancelled pump or a matching on-device state skips the attempt.
-            if (stashed is { } pending && Volatile.Read(ref _discard) == 0 && !token.IsCancellationRequested &&
-                (last != pending.Color || lastPhase != pending.Phase ||
-                    !ReferenceEquals(exclusions, pending.Settings.Excluded)))
-            {
-                try
-                {
-                    var settings = pending.Settings;
-                    if (output is { IsAvailable: false }) Reset();
-                    if (output == null)
-                    {
-                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                        timeout.CancelAfter(TimeSpan.FromSeconds(settings.Output == OutputKind.AuraSdk ? 85 : 6));
-                        output = await _factory.ConnectAsync(settings, timeout.Token).ConfigureAwait(false);
-                        if (output is OpenRgbOutput sdk && serialPort == settings.SdkPort) sdk.UseSerialWrites();
-                        if (output.Devices.Count == 0)
-                            throw new IOException("没有找到可用的灯光设备。");
-                    }
-                    using var write = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    write.CancelAfter(TimeSpan.FromSeconds(2));
-                    if (output is IHeaderOutput headers)
-                        await headers.ApplyAsync(pending.Color, settings.Excluded, pending.Phase, write.Token).ConfigureAwait(false);
-                    else
-                        await output.ApplyAsync(pending.Color, settings.Excluded, write.Token).ConfigureAwait(false);
-                }
-                catch (Exception) when (!token.IsCancellationRequested)
-                {
-                    // Best effort on shutdown: the device simply keeps its last frame.
-                    Reset();
-                }
-            }
+            // exactly that one a bounded attempt through the normal delivery path with the
+            // cooldown alone exempted: the conflict check still refuses to write while
+            // another app owns the device, and a superseded or stale intent stays dropped.
+            if (stashed is { } pending && Volatile.Read(ref _discard) == 0 && !token.IsCancellationRequested)
+                await Deliver(pending).ConfigureAwait(false);
         }
         // Native drivers and network providers can map aborted IO to an IOException instead of
         // OperationCanceledException. InvalidDataException and InvalidOperationException come
