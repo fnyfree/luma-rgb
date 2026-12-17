@@ -22,6 +22,11 @@ internal sealed class HidWriteWindow : IDisposable
     private const uint GroupMilliseconds = 650;
     private const int DrainMilliseconds = 2000, PendingLimit = 3;
     private static readonly List<HidWriteWindow> _retiredDisplays = [], _retiredHeaders = [];
+    // Groups handed to a transport since the process started. Report-by-report writes
+    // put the same bytes on the wire as a group, so desktop checks count submissions
+    // to tell which path a connection really took.
+    internal static int Groups;
+    private readonly ITransport _transport;
     private readonly byte[] _data;
     private readonly NativeOverlapped[] _ops;
     private readonly EventWaitHandle[] _events;
@@ -45,8 +50,11 @@ internal sealed class HidWriteWindow : IDisposable
     internal static bool IncompleteTransfer(int hresult) => hresult is 258 or 24;
     internal static bool ReplaysSerially(int hresult) => RejectsQueuedWrites(hresult) || IncompleteTransfer(hresult);
 
-    internal HidWriteWindow(bool header = false)
+    internal HidWriteWindow(bool header = false) : this(new Kernel(), header) { }
+
+    internal HidWriteWindow(ITransport transport, bool header = false)
     {
+        _transport = transport;
         _header = header;
         _size = header ? AuraProtocol.Size : TrccProtocol.Block + 1;
         int slots = header ? 5 : Depth;
@@ -150,6 +158,7 @@ internal sealed class HidWriteWindow : IDisposable
     // caller's token ends a wait at once.
     private void WriteGroup(SafeFileHandle file, int count, CancellationToken cancellation)
     {
+        Interlocked.Increment(ref Groups);
         int posted = 0;
         try
         {
@@ -160,8 +169,7 @@ internal sealed class HidWriteWindow : IDisposable
                 // WriteFile resets OVERLAPPED.hEvent on submission. Each slot
                 // has a distinct manual event and its prior write has drained.
                 // Avoid a second kernel transition for every report.
-                if (!WriteFile(file, _start + pos, (uint)_size, 0, ref _ops[posted]) &&
-                    Marshal.GetLastWin32Error() is int code and not 997)
+                if (!_transport.Submit(file, _start + pos, (uint)_size, ref _ops[posted], out int code))
                     throw new IOException("USB 传输中断。", code);
                 posted++;
             }
@@ -174,13 +182,12 @@ internal sealed class HidWriteWindow : IDisposable
             // CancelIoEx is only a request. Drain every issued operation with a
             // bounded wait before the slots may be reused; one that never
             // completes retires this window instead of hanging shutdown.
-            for (int i = 0; i < posted; i++) CancelIoEx(file, ref _ops[i]);
+            for (int i = 0; i < posted; i++) _transport.Cancel(file, ref _ops[i]);
             long budget = Environment.TickCount64 + DrainMilliseconds;
             for (int i = 0; i < posted && Usable; i++)
             {
                 int left = (int)Math.Max(0, budget - Environment.TickCount64);
-                if (!GetOverlappedResultEx(file, ref _ops[i], out _, (uint)left, false) &&
-                    Marshal.GetLastWin32Error() is 258 or 996)
+                if (!_transport.Result(file, ref _ops[i], out _, (uint)left, out int error) && error is 258 or 996)
                 {
                     Usable = false;
                     _issued = posted;
@@ -210,8 +217,7 @@ internal sealed class HidWriteWindow : IDisposable
     {
         while (true)
         {
-            if (GetOverlappedResultEx(file, ref _ops[slot], out uint length, 0, false)) return length;
-            int error = Marshal.GetLastWin32Error();
+            if (_transport.Result(file, ref _ops[slot], out uint length, 0, out int error)) return length;
             // ERROR_IO_INCOMPLETE is the only code that still means pending here.
             if (error != 996) throw new IOException($"USB 未完成传输（{error}）。", error);
             cancellation.ThrowIfCancellationRequested();
@@ -241,6 +247,39 @@ internal sealed class HidWriteWindow : IDisposable
         if (!Usable) return;
         Usable = false;
         Release();
+    }
+
+    // The kernel side of a group. Desktop checks substitute a controller whose reports
+    // complete, stay pending or are refused on script: no byte pipe leaves a cancelled
+    // report pending, which is the only thing that retires a window.
+    internal interface ITransport
+    {
+        // False carries the error of a report the controller would not take.
+        bool Submit(SafeFileHandle file, nint buffer, uint size, ref NativeOverlapped io, out int error);
+        // True once a report completed, with the bytes it transferred. False carries
+        // 996 while it is still pending after the wait, or the error it failed with.
+        bool Result(SafeFileHandle file, ref NativeOverlapped io, out uint bytes, uint milliseconds, out int error);
+        void Cancel(SafeFileHandle file, ref NativeOverlapped io);
+    }
+
+    private sealed class Kernel : ITransport
+    {
+        public bool Submit(SafeFileHandle file, nint buffer, uint size, ref NativeOverlapped io, out int error)
+        {
+            if (WriteFile(file, buffer, size, 0, ref io)) { error = 0; return true; }
+            // ERROR_IO_PENDING is a submission the driver completes later.
+            error = Marshal.GetLastWin32Error();
+            return error == 997;
+        }
+
+        public bool Result(SafeFileHandle file, ref NativeOverlapped io, out uint bytes, uint milliseconds, out int error)
+        {
+            if (GetOverlappedResultEx(file, ref io, out bytes, milliseconds, false)) { error = 0; return true; }
+            error = Marshal.GetLastWin32Error();
+            return false;
+        }
+
+        public void Cancel(SafeFileHandle file, ref NativeOverlapped io) => CancelIoEx(file, ref io);
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

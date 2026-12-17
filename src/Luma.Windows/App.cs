@@ -94,7 +94,9 @@ public sealed partial class App
             _tray.Unavailable += TrayUnavailable;
         }
         if (!_preview && PanelHost.CanLaunch(Environment.ProcessPath, PawnBus.Elevated, out _panelImage))
-            _panels = new PanelHost(_session, _tray!.NotifyMinimized, ExitApp, LocalFallback);
+            _panels = new PanelHost(_session, _tray!.NotifyMinimized, ExitApp, LocalFallback,
+                // Judged again before every view, not only here: the tray may run for days.
+                () => PanelHost.RemainsLaunchable(Environment.ProcessPath, PawnBus.Elevated));
         _retire.Tick += (_, _) => ReleaseHiddenPanel();
         if (!_preview && !DesktopPackage.Installed)
             _updates = UpdateGate.Listen(owner, RequestRetirementAsync);

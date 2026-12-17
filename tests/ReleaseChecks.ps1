@@ -107,6 +107,16 @@ try {
     Assert-Rejected { & $release -Mode Plan } 'Missing download link for Luma-RGB-win-x64-full.zip'
     [File]::WriteAllText($notesFile, (& $page -tag 'v1.2.9'))
     Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    # Only what the release page shows counts: a title or an HTML comment is not a
+    # download section. One stale link among the right ones is stopped before a build.
+    $listed = ((& $page) -split "`n`n")[-1]
+    [File]::WriteAllText($notesFile, "# Luma RGB 1.3.0 · 测试 $listed`n`n测试发布")
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    [File]::WriteAllText($notesFile, "# Luma RGB 1.3.0 · 测试`n`n<!--`n$listed`n-->`n`n测试发布")
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    [File]::WriteAllText($notesFile, (& $page) +
+        ' https://github.com/fnyfree/luma-rgb/releases/download/v1.2.9/SHA256SUMS.txt')
+    Assert-Rejected { & $release -Mode Plan } 'Outdated download'
     [File]::WriteAllText($notesFile, (& $page))
     Assert-Plan 'true'
 

@@ -482,6 +482,8 @@ internal static class Checks
         Require(true, "wrong window process and invalid frame sizes are rejected");
         PanelChecks.Location();
         Require(true, "an elevated view starts only from a location a standard user can neither own nor alter");
+        Task.Run(PanelChecks.Launch).GetAwaiter().GetResult();
+        Require(true, "every elevated view re-judges its location and stays in-process when that can no longer be confirmed");
         Task.Run(PanelPreviewChecks.Run).GetAwaiter().GetResult();
         Require(true, "preview reuse, legacy peers, progress, rotation, clearing and backpressure");
         ScreenChecks.Offline(Require);
@@ -494,7 +496,7 @@ internal static class Checks
         Task.Run(ScreenBusChecks.WedgedExit).GetAwaiter().GetResult();
         Require(true, "a wedged LCD transfer cannot hang the bounded shutdown wait");
         Task.Run(ScreenBusChecks.HiddenBlackout).GetAwaiter().GetResult();
-        Require(true, "a hidden, unchanged blackout keeps its keep-alive deadline across early wakes");
+        Require(true, "a hidden, unchanged blackout keeps the deadline of its own keep-alive interval across early wakes");
         Theme.Apply(Appearance.Dark);
         Program.WithConnectedDevices(Appearance.Dark, CheckConnectedPanel);
         var settings = new Preferences { Theme = Appearance.Dark, Output = OutputKind.Preview, IdleEnabled = false };

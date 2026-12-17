@@ -50,10 +50,16 @@ internal struct ScreenRefresh
     internal static int StaticInterval(ScreenTransfer? transfer) =>
         transfer is { Model: 51, Variant: 0, GroupSize: > 1 } ? 500 : KeepAlive;
 
-    internal readonly int HoldStill(long now, ScreenTransfer? transfer, bool changed)
+    // A visible still on a 250 ms path is sent on every wake: each wake is its
+    // keep-alive. A hidden blackout is woken by every differing request as well, each
+    // power toggle included, so it keeps the deadline of its real interval, 250 or 500 ms.
+    internal readonly int HoldStill(long now, ScreenTransfer? transfer, bool changed) =>
+        StaticInterval(transfer) == KeepAlive ? 0 : HoldBlackout(now, transfer, changed);
+
+    internal readonly int HoldBlackout(long now, ScreenTransfer? transfer, bool changed)
     {
         int interval = StaticInterval(transfer);
-        if (changed || interval == KeepAlive || _due == 0) return 0;
+        if (changed || _due == 0) return 0;
         return (int)Math.Clamp(_due - KeepAlive + interval - now, 0, interval);
     }
 
@@ -259,9 +265,9 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             if (_panel != null)
             {
                 // A blackout goes out at once when it is new. A hidden one that has not
-                // changed keeps its own keep-alive deadline instead of resending the whole
-                // frame on every early wake, such as each power toggle.
-                int hold = _refresh.HoldStill(now, _panel.LastTransfer, _brightness != 0);
+                // changed keeps the deadline of its own interval, 250 or 500 ms, instead
+                // of being resent on every early wake, such as each power toggle.
+                int hold = _refresh.HoldBlackout(now, _panel.LastTransfer, _brightness != 0);
                 if (hold == 0) SendBlack();
                 else wait = hold;
             }

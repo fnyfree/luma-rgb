@@ -24,6 +24,7 @@ internal static class HidWindowChecks
         CheckAura(verify);
         CheckReplay(verify).GetAwaiter().GetResult();
         CheckBlackout(verify).GetAwaiter().GetResult();
+        CheckUndrained(verify).GetAwaiter().GetResult();
         verify(CoolerHid.SupportsWindow(51, 0) && !CoolerHid.SupportsWindow(51, 1) &&
                !CoolerHid.SupportsWindow(53, 0) && !CoolerHid.SupportsWindow(58, 0),
             "only PM51 variant 0 uses the measured USB submission window");
@@ -190,6 +191,17 @@ internal static class HidWindowChecks
                 HidWriteWindow.ReplaysSerially(1784) && !HidWriteWindow.ReplaysSerially(995) &&
                 !HidWriteWindow.ReplaysSerially(109) && !HidWriteWindow.ReplaysSerially(31),
             "a report completed after a later one is awaited, and short, pending and refused transfers are told apart");
+        // One budget covers the group: the time an earlier report takes is taken out of
+        // what a later one is still given. Sleep never returns early, so the later
+        // report is bound to have less; the wide budget keeps a collector pause harmless.
+        int later = 0;
+        HidWriteWindow.Settle(2, 65, Environment.TickCount64 + 5000, (slot, wait) =>
+        {
+            if (slot == 0) Thread.Sleep(100);
+            else later = wait;
+            return 65;
+        });
+        verify(later is > 0 and <= 4900, "a later report only receives the budget left by an earlier one");
         // Both stalled groups were drained. A full group must still match the protocol byte for byte.
         using var again = Connect(65536, out var fresh);
         using (fresh)
@@ -231,9 +243,8 @@ internal static class HidWindowChecks
         return (server, new FileStream(handle, FileAccess.ReadWrite, 1, isAsync: true));
     }
 
-    // Answers the two queries for a board with one 120-LED header and no initialization
-    // packet, then stays silent.
-    private static Task<byte[]> Answer(NamedPipeServerStream server) => Task.Run(async () =>
+    // The two replies for a board with one 120-LED header and no initialization packet.
+    private static (byte[] Firmware, byte[] Layout) Replies()
     {
         static byte[] Reply(byte response)
         {
@@ -247,22 +258,31 @@ internal static class HidWindowChecks
         var layout = Reply(0x30);
         layout[6] = 1;
         layout[31] = 0;
+        return (firmware, layout);
+    }
+
+    // Answers the two queries, then stays silent. The reads end with the caller's token.
+    private static Task<byte[]> Answer(NamedPipeServerStream server, CancellationToken token) => Task.Run(async () =>
+    {
+        var (firmware, layout) = Replies();
         var query = new byte[AuraProtocol.Size * 2];
-        await server.ReadExactlyAsync(query.AsMemory(0, AuraProtocol.Size));
-        await server.WriteAsync(firmware);
-        await server.ReadExactlyAsync(query.AsMemory(AuraProtocol.Size));
-        await server.WriteAsync(layout);
+        await server.ReadExactlyAsync(query.AsMemory(0, AuraProtocol.Size), token);
+        await server.WriteAsync(firmware, token);
+        await server.ReadExactlyAsync(query.AsMemory(AuraProtocol.Size), token);
+        await server.WriteAsync(layout, token);
         return query;
     });
 
-    // Reads `bytes` from the output, but only after `hold` milliseconds.
-    private static Task<byte[]> Drain(NamedPipeServerStream server, int hold, int bytes) => Task.Run(async () =>
-    {
-        await Task.Delay(hold);
-        var buffer = new byte[bytes];
-        await server.ReadExactlyAsync(buffer);
-        return buffer;
-    });
+    // Reads `bytes` from the output, but only after `hold` milliseconds. A frame that
+    // delivers less ends here with the token instead of waiting for the suite's timeout.
+    private static Task<byte[]> Drain(NamedPipeServerStream server, int hold, int bytes, CancellationToken token) =>
+        Task.Run(async () =>
+        {
+            await Task.Delay(hold, token);
+            var buffer = new byte[bytes];
+            await server.ReadExactlyAsync(buffer, token);
+            return buffer;
+        });
 
     // The first `packets` reports of a color on the strip, the last one applying it.
     private static byte[] Reports(Rgb color, int packets)
@@ -282,13 +302,14 @@ internal static class HidWindowChecks
         var (server, stream) = HeldPipe(325);
         using var close = server;
         using var closeStream = stream;
-        var answer = Answer(server);
         using var timeout = new CancellationTokenSource(6000);
         var token = timeout.Token;
+        var answer = Answer(server, token);
         using var output = await AuraOutput.HandshakeAsync(Board, "Test", stream, new Preferences { HeaderLeds = 120 }, token);
         var color = new Rgb(13, 96, 32);
+        int groups = HidWriteWindow.Groups;
         // The receiver leaves the group pending past its budget, then drains the serial replay.
-        var drained = Drain(server, 800, 11 * AuraProtocol.Size);
+        var drained = Drain(server, 800, 11 * AuraProtocol.Size, token);
         await output.ApplyAsync(color, [], token);
         var (query, tail) = (await answer, await drained);
         bool ok = query[1] == 0x82 && query[65] == 0xEC && query[66] == 0xB0;
@@ -296,11 +317,20 @@ internal static class HidWindowChecks
         ok &= tail.AsSpan(0, AuraProtocol.Size).SequenceEqual(AuraProtocol.DirectMode(Strip));
         ok &= tail.AsSpan(AuraProtocol.Size, 4 * AuraProtocol.Size).SequenceEqual(Reports(color, 4));
         ok &= tail.AsSpan(5 * AuraProtocol.Size).SequenceEqual(Reports(color, 6));
-        verify(ok, "a cut-off Aura group is replayed report by report in the same frame");
-        var next = Drain(server, 0, 6 * AuraProtocol.Size);
+        verify(ok && HidWriteWindow.Groups == groups + 1, "a cut-off Aura group is replayed report by report in the same frame");
+        var next = Drain(server, 0, 6 * AuraProtocol.Size, token);
         await output.ApplyAsync(new(250, 20, 90), [], token);
-        verify((await next).AsSpan().SequenceEqual(Reports(new(250, 20, 90), 6)),
+        // The same bytes could come from a second group. One submission in total proves the
+        // connection stayed on the report-by-report path.
+        verify((await next).AsSpan().SequenceEqual(Reports(new(250, 20, 90), 6)) && HidWriteWindow.Groups == groups + 1,
             "an Aura connection that replayed a cut-off group keeps sending report by report");
+        // A receiver that asks for one report more than was sent must stop at its deadline.
+        using var brief = new CancellationTokenSource(300);
+        var watch = Stopwatch.StartNew();
+        bool stopped = false;
+        try { await Drain(server, 0, AuraProtocol.Size, brief.Token); }
+        catch (OperationCanceledException) { stopped = true; }
+        verify(stopped && watch.ElapsedMilliseconds < 2500, "a frame one report short stops the receiver at its deadline");
     }
 
     // A token cancelled inside a group hands the connection back at once. The blackout that
@@ -312,17 +342,18 @@ internal static class HidWindowChecks
         var (server, stream) = HeldPipe(260);
         using var close = server;
         using var closeStream = stream;
-        var answer = Answer(server);
         using var timeout = new CancellationTokenSource(6000);
         var token = timeout.Token;
+        var answer = Answer(server, token);
         using var output = await AuraOutput.HandshakeAsync(Board, "Test", stream, new Preferences { HeaderLeds = 120 }, token);
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         cancel.CancelAfter(85);
         var watch = Stopwatch.StartNew();
         bool canceled = false;
+        int groups = HidWriteWindow.Groups;
         try { await output.ApplyAsync(new(13, 96, 32), [], cancel.Token); }
         catch (OperationCanceledException) { canceled = true; }
-        var drained = Drain(server, 400, 11 * AuraProtocol.Size);
+        var drained = Drain(server, 400, 11 * AuraProtocol.Size, token);
         await output.ApplyAsync(Rgb.Black, [], token);
         var bytes = await drained;
         await answer;
@@ -333,7 +364,116 @@ internal static class HidWindowChecks
         ok &= bytes.AsSpan(AuraProtocol.Size, 3 * AuraProtocol.Size).SequenceEqual(Reports(new(13, 96, 32), 3));
         ok &= bytes.AsSpan(4 * AuraProtocol.Size, AuraProtocol.Size).SequenceEqual(AuraProtocol.DirectMode(Strip));
         ok &= bytes.AsSpan(5 * AuraProtocol.Size).SequenceEqual(Reports(Rgb.Black, 6));
-        verify(ok, "a blackout queued behind a cancelled Aura group goes out at once on the same connection");
+        // A cancellation is not a verdict on grouping: the blackout is one more group.
+        verify(ok && HidWriteWindow.Groups == groups + 2,
+            "a blackout queued behind a cancelled Aura group goes out at once on the same connection");
+    }
+
+    // What one report of a scripted controller does.
+    private enum Outcome { Complete, Short, TimedOut, Stuck, Refused }
+
+    // A controller whose reports complete, stay pending or are refused on script. Its
+    // windows keep the real events, so a check can complete the reports afterwards and
+    // let Reclaim free the window.
+    private sealed class Controller(Func<int, Outcome> script) : HidWriteWindow.ITransport
+    {
+        private readonly List<nint> _events = [];
+        internal IReadOnlyList<nint> Events => _events;
+        internal int Cancels { get; private set; }
+
+        public bool Submit(SafeFileHandle file, nint buffer, uint size, ref NativeOverlapped io, out int error)
+        {
+            _events.Add(io.EventHandle);
+            error = 87;
+            return script(_events.Count - 1) != Outcome.Refused;
+        }
+
+        public bool Result(SafeFileHandle file, ref NativeOverlapped io, out uint bytes, uint milliseconds, out int error)
+        {
+            bytes = 0;
+            error = 996;
+            switch (script(_events.IndexOf(io.EventHandle)))
+            {
+                case Outcome.Complete: bytes = AuraProtocol.Size; return true;
+                case Outcome.Short: bytes = AuraProtocol.Size - 1; return true;
+                case Outcome.TimedOut: error = 258; return false;
+                default: return false;
+            }
+        }
+
+        public void Cancel(SafeFileHandle file, ref NativeOverlapped io) => Cancels++;
+    }
+
+    // A group whose reports could not all be drained leaves the connection to its reset.
+    // Nothing of the frame is replayed, no applying report follows and the caller sees
+    // the original failure instead of a completed color.
+    private static async Task CheckUndrained(Action<bool, string> verify)
+    {
+        var (firmware, layout) = Replies();
+        var scripts = new (Func<int, Outcome> Script, int Error, string Name)[]
+        {
+            (slot => slot switch { 0 => Outcome.Short, 1 => Outcome.Complete, _ => Outcome.Stuck },
+                24, "short"),
+            (slot => slot == 0 ? Outcome.TimedOut : Outcome.Stuck, 258, "pending"),
+            (slot => slot == 0 ? Outcome.Stuck : Outcome.Refused, 87, "refused")
+        };
+        foreach (var (script, error, name) in scripts)
+        {
+            var area = Directory.CreateTempSubdirectory("luma-undrained-");
+            Controller? controller = null;
+            try
+            {
+                // An asynchronous file stream takes the two handshake writes and reads in
+                // order, then records every managed write. No second thread is involved.
+                string path = Path.Combine(area.FullName, "bus");
+                var record = new byte[4 * AuraProtocol.Size];
+                firmware.CopyTo(record, AuraProtocol.Size);
+                layout.CopyTo(record, 3 * AuraProtocol.Size);
+                await File.WriteAllBytesAsync(path, record);
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.Asynchronous);
+                using var timeout = new CancellationTokenSource(6000);
+                var scripted = controller = new(script);
+                using var output = await AuraOutput.HandshakeAsync(Board, "Test", stream,
+                    new Preferences { HeaderLeds = 120 }, timeout.Token, () => new HidWriteWindow(scripted, header: true));
+                int groups = HidWriteWindow.Groups, failed = 0;
+                try { await output.ApplyAsync(new(13, 96, 32), [], timeout.Token); }
+                catch (IOException e) when (e.HResult == error) { failed = 1; }
+                stream.Flush();
+                // The mode packet alone is on record: no report of the frame and no applying
+                // packet. The group was submitted once and its reports were cancelled.
+                verify(failed == 1 && stream.Length == 5 * AuraProtocol.Size && HidWriteWindow.Groups == groups + 1 && controller.Cancels > 0,
+                    $"an Aura group that could not be drained after a {name} report resets the connection without a replay");
+            }
+            finally
+            {
+                // The stuck reports complete only now, which lets Reclaim free the window.
+                if (controller != null)
+                    foreach (nint signal in controller.Events) SetEvent(signal & ~1);
+                HidWriteWindow.Reclaim();
+                area.Delete(true);
+            }
+        }
+        // Three retired windows spend the whole Aura limit while their reports stay
+        // pending. The LCD keeps its own. Completed reports give the room back.
+        using var handle = File.OpenHandle(Path.Combine(Path.GetTempPath(), "luma-" + Guid.NewGuid().ToString("N")),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+        var pending = new List<Controller>();
+        for (int i = 0; i < 3; i++)
+        {
+            var controller = new Controller(slot => slot == 0 ? Outcome.TimedOut : Outcome.Stuck);
+            pending.Add(controller);
+            using var window = new HidWriteWindow(controller, header: true);
+            int error = 0;
+            try { window.StageHeader(handle, Strip, new(1, 2, 3), default); }
+            catch (IOException e) { error = e.HResult; }
+            verify(error == 258 && !window.Usable, "a group with a report that never completes retires its window");
+        }
+        verify(!HidWriteWindow.HasRoom(header: true) && HidWriteWindow.HasRoom(),
+            "three retired Aura windows spend only the Aura limit");
+        foreach (var controller in pending)
+            foreach (nint signal in controller.Events) SetEvent(signal & ~1);
+        HidWriteWindow.Reclaim();
+        verify(HidWriteWindow.HasRoom(header: true), "completed reports free a retired Aura window");
     }
 
     private static NamedPipeServerStream Connect(int capacity, out SafeFileHandle sender)
@@ -355,4 +495,6 @@ internal static class HidWindowChecks
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share, nint security,
         FileMode mode, uint flags, nint template);
+    [DllImport("kernel32.dll")]
+    private static extern bool SetEvent(nint handle);
 }

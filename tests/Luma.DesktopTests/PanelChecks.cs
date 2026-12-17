@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.AccessControl;
@@ -317,6 +318,10 @@ internal static class PanelChecks
             PanelHost.CanLaunch(executable, true, out _) ||
             !PanelHost.CanLaunch(executable, false, out var pin) || pin != null)
             throw new Exception("A privileged view must be pinned to the running Luma image.");
+        // The verdict before every later view is the same one, without a second pin.
+        if (!PanelHost.RemainsLaunchable(executable, false) || PanelHost.RemainsLaunchable("Luma.exe", true) ||
+            PanelHost.RemainsLaunchable(Path.Combine(Path.GetTempPath(), "Luma.exe"), true))
+            throw new Exception("Re-judging the panel location gave a different verdict.");
         using var deadline = new CancellationTokenSource(5000);
         var id = Guid.NewGuid();
         using var listener = PanelWire.Listen(id);
@@ -387,6 +392,9 @@ internal static class PanelChecks
             Guarded(Folder(Owned("BA", Allow("FA", "CG")))) ||
             !Guarded(Folder(Owned("BA", Allow("GA", standard[0], "OICIIO"), Allow("FA", "CO"), Allow("GA", "S-1-3-4")))))
             throw new Exception("The owner or CREATOR GROUP must decide; an inherit-only or owner-only grant must not.");
+        // An entry the rules cannot represent, such as one bound to an object GUID, is not skipped.
+        if (Guarded(Folder(Owned("BA", Allow("FA", "SY"), Allow("FA", "BA"), "(OA;;GA;bf967aa8-0de6-11d0-a285-00aa003049e2;;BU)"))))
+            throw new Exception("An access entry bound to an object GUID must leave the location unjudged.");
 
         // Real permissions, read without elevation. The reference location is a protected
         // system folder that every supported Windows has; its walk also covers the ancestors.
@@ -439,5 +447,90 @@ internal static class PanelChecks
                 throw new Exception("The walk for the elevated view judged an entry by the wrong rule.");
         }
         finally { area.Delete(true); }
+    }
+
+    // The location is judged again before every view. A folder or a library that is no
+    // longer protected, and permissions that cannot be read at all, keep the view
+    // in-process: every verdict after the first starts nothing.
+    internal static async Task Launch()
+    {
+        var area = Directory.CreateTempSubdirectory("luma-launch-");
+        var model = new Session(new Preferences { Output = OutputKind.Preview, IdleEnabled = false },
+            new SettingsStore(area.FullName), new NoHardware());
+        PanelWire? peer = null;
+        try
+        {
+            string folder = area.FullName;
+            string image = Path.Combine(folder, "Luma.exe"), library = Path.Combine(folder, "wpfgfx_cor3.dll");
+            File.WriteAllBytes(image, [1]);
+            File.WriteAllBytes(library, [2]);
+            int verdicts = 0, launches = 0, fallbacks = 0;
+            string? altered = null;
+            bool unreadable = false;
+            using var deadline = new CancellationTokenSource(15000);
+            var ct = deadline.Token;
+            bool Judge()
+            {
+                Interlocked.Increment(ref verdicts);
+                if (unreadable) throw new InvalidOperationException("The permissions of the location cannot be read.");
+                // The real walk over the real tree, with the one entry whose state changed.
+                return PanelHost.Unprotected(image, (entry, _) => entry.FullName == altered) == null;
+            }
+            async Task<PanelWire> Start(Guid id, CancellationToken token)
+            {
+                // Nothing starts before the verdict of this view is in.
+                if (Volatile.Read(ref verdicts) != Volatile.Read(ref launches) + 1)
+                    throw new InvalidOperationException("A view was started before its location was judged.");
+                launches++;
+                // A real authenticated pair stands in for the view process.
+                var server = PanelWire.Listen(id);
+                var accepting = PanelWire.Accept(server, Environment.ProcessId, token);
+                peer = await PanelWire.Connect(id, Environment.ProcessId, token);
+                return await accepting;
+            }
+            var host = new PanelHost(model, () => { }, () => throw new Exception("unexpected exit"),
+                () => Interlocked.Increment(ref fallbacks), Judge, Start);
+            async Task Until(int count)
+            {
+                var watch = Stopwatch.StartNew();
+                while (Volatile.Read(ref fallbacks) < count)
+                {
+                    if (watch.ElapsedMilliseconds > 5000) throw new Exception($"The view did not settle after verdict {count}.");
+                    await Task.Delay(5, ct);
+                }
+            }
+
+            // 1. Protected: the view starts, is greeted and then lost, like a view process
+            //    that went away. The in-process view takes over.
+            host.Show(null);
+            while (peer == null) await Task.Delay(5, ct);
+            if ((await peer.Receive(ct)).Op != PanelOp.Welcome) throw new Exception("The view was not greeted.");
+            peer.Send(new(PanelOp.Ready));
+            await Task.Delay(50, ct);
+            peer.Dispose();
+            await Until(1);
+            // 2. The folder itself has become alterable. Nothing starts.
+            altered = folder;
+            host.Show(null);
+            await Until(2);
+            // 3. One library beside the image has. The same.
+            altered = library;
+            host.Show(null);
+            await Until(3);
+            // 4. The permissions can no longer be read. The same.
+            altered = null;
+            unreadable = true;
+            host.Show(null);
+            await Until(4);
+            await host.StopAsync();
+            if (verdicts != 4 || launches != 1 || fallbacks != 4)
+                throw new Exception($"{verdicts} verdicts, {launches} launches and {fallbacks} fallbacks.");
+        }
+        finally
+        {
+            peer?.Dispose();
+            await model.DisposeAsync();
+            area.Delete(true);
+        }
     }
 }

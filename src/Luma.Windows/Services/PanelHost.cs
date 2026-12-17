@@ -6,7 +6,8 @@ using Luma.Windows.Hardware;
 namespace Luma.Windows.Services;
 
 /// <summary>The tray is the sole hardware owner. There is at most one local view.</summary>
-internal sealed class PanelHost(Session model, Action notifyTray, Action exit, Action fallback)
+internal sealed class PanelHost(Session model, Action notifyTray, Action exit, Action fallback,
+    Func<bool>? verify = null, Func<Guid, CancellationToken, Task<PanelWire>>? launch = null)
 {
     private PanelWire? _wire;
     private Process? _child;
@@ -53,8 +54,20 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             pin = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
             return true;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        // Reading a security descriptor can also fail with argument, not-supported
+        // or invalid-operation errors. Each leaves the location unconfirmed, which
+        // keeps the view in-process; none may break the start of the tray.
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         { return false; }
+    }
+
+    // The same verdict for a location whose image the owner already keeps pinned. The
+    // short-lived pin of this check is released at once.
+    internal static bool RemainsLaunchable(string? executable, bool elevated)
+    {
+        if (!CanLaunch(executable, elevated, out var probe)) return false;
+        probe?.Dispose();
+        return true;
     }
 
     // Only an administrator, SYSTEM or TrustedInstaller may own or change the image,
@@ -83,6 +96,12 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     internal static bool Alterable(FileSystemSecurity entry, FileSystemRights risky)
     {
         if (entry.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !Privileged.Contains(owner)) return true;
+        // GetAccessRules leaves out an entry it cannot represent, such as one bound to
+        // an object GUID. A grant this rule cannot read leaves the entry unjudged.
+        var stored = new RawSecurityDescriptor(entry.GetSecurityDescriptorBinaryForm(), 0);
+        if (stored.DiscretionaryAcl is { } raw)
+            foreach (var ace in raw)
+                if (ace.AceType is not (AceType.AccessAllowed or AceType.AccessDenied)) return true;
         foreach (FileSystemAccessRule rule in entry.GetAccessRules(true, true, typeof(SecurityIdentifier)))
         {
             if (rule.AccessControlType != AccessControlType.Allow || (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0 ||
@@ -148,18 +167,13 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
         try
         {
             if (_stopping) return;
+            // The verdict reads every entry of the location, so it stays off the
+            // dispatcher. Returning here leaves the panel not ready, and the cleanup
+            // below keeps this and the following views in-process.
+            if (!await Task.Run(Permitted) || _stopping) return;
             var id = Guid.NewGuid();
-            using var pipe = PanelWire.Listen(id);
-            var command = new ProcessStartInfo(Environment.ProcessPath!)
-            {
-                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppContext.BaseDirectory
-            };
-            command.ArgumentList.Add("--panel");
-            command.ArgumentList.Add(id.ToString("N"));
-            command.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            _child = Process.Start(command) ?? throw new IOException("无法启动面板。");
             using var setup = _starting = new CancellationTokenSource(14000);
-            using var wire = await PanelWire.Accept(pipe, _child.Id, setup.Token);
+            using var wire = await (launch ?? Launch)(id, setup.Token);
             await Serve(wire, setup);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -203,6 +217,35 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
                 else if (_show) Show(_message);
             }
         }
+    }
+
+    // The location was judged when the tray started. Judge it again right before
+    // another elevated view would load from it. A refusal, and a state that cannot
+    // be read at all, both keep the view in-process.
+    private bool Permitted()
+    {
+        try { return verify?.Invoke() ?? true; }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+    }
+
+    // Another view of this executable, authenticated over a pipe named for this launch.
+    private async Task<PanelWire> Launch(Guid id, CancellationToken token)
+    {
+        var pipe = PanelWire.Listen(id);
+        try
+        {
+            var command = new ProcessStartInfo(Environment.ProcessPath!)
+            {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppContext.BaseDirectory
+            };
+            command.ArgumentList.Add("--panel");
+            command.ArgumentList.Add(id.ToString("N"));
+            command.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            _child = Process.Start(command) ?? throw new IOException("无法启动面板。");
+            // The accepted wire owns the stream from here on.
+            return await PanelWire.Accept(pipe, _child.Id, token);
+        }
+        catch { pipe.Dispose(); throw; }
     }
 
     // The connected phase of a panel lifetime. Split from Run so desktop checks can drive
