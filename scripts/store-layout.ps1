@@ -19,7 +19,8 @@ $layout = Join-Path $dir 'files'
 $msix = Join-Path $dir 'Luma-RGB.msix'
 $files = @('Luma.exe', 'D3DCompiler_47_cor3.dll', 'PenImc_cor3.dll', 'PresentationNative_cor3.dll',
     'vcruntime140_cor3.dll', 'wpfgfx_cor3.dll', 'LICENSE', 'NOTICE.md', 'licenses/dotnet-LICENSE.txt',
-    'licenses/dotnet-THIRD-PARTY-NOTICES.txt', 'licenses/windowsdesktop-LICENSE.txt')
+    'licenses/dotnet-THIRD-PARTY-NOTICES.txt', 'licenses/windowsdesktop-LICENSE.txt',
+    'licenses/Hardware.txt', 'licenses/PawnIO-GPL-2.0.txt', 'licenses/PawnIO.Modules-LGPL-2.1.txt')
 $logos = @{ 'Square44x44Logo' = 44; 'Square150x150Logo' = 150; 'StoreLogo' = 50 }
 
 function Get-StoreDigest([string] $Path) {

@@ -9,29 +9,49 @@ namespace Luma.Windows.Hardware;
 internal sealed record AuraInterface(string Path, ushort Product, ushort UsagePage, ushort Usage,
     ushort InputSize, ushort OutputSize, int Error)
 {
-    internal bool Compatible => Error == 0 && UsagePage == AuraProtocol.UsagePage && Usage == AuraProtocol.Usage
-        && InputSize == AuraProtocol.Size && OutputSize == AuraProtocol.Size;
+    internal bool Compatible => (AuraProtocol.Supported(Product) || AuraProtocol.Addressable(Product)) &&
+        HidProfile.Aura.Matches(new HidShape(UsagePage, Usage, InputSize, OutputSize, Error: Error));
 }
 
 internal static class AuraHid
 {
-    [StructLayout(LayoutKind.Sequential, Size = 64)]
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
     private struct Caps
     {
-        internal ushort Usage, Page, InputLength, OutputLength;
+        [FieldOffset(0)] internal ushort Usage;
+        [FieldOffset(2)] internal ushort Page;
+        [FieldOffset(4)] internal ushort InputLength;
+        [FieldOffset(6)] internal ushort OutputLength;
+        [FieldOffset(8)] internal ushort FeatureLength;
+        [FieldOffset(60)] internal ushort FeatureValues;
+    }
+
+    // HIDP_VALUE_CAPS from hidpi.h. These are fixed-width descriptor fields.
+    [StructLayout(LayoutKind.Explicit, Size = 72)]
+    private struct ValueCaps
+    {
+        [FieldOffset(2)] internal byte ReportId;
+        [FieldOffset(3)] internal byte Alias;
+        [FieldOffset(18)] internal ushort Bits;
+        [FieldOffset(20)] internal ushort Count;
     }
 
     [DllImport("hid.dll")]
     private static extern void HidD_GetHidGuid(out Guid guid);
 
     [DllImport("hid.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private static extern bool HidD_GetPreparsedData(SafeFileHandle handle, out IntPtr data);
 
     [DllImport("hid.dll")]
+    [return: MarshalAs(UnmanagedType.U1)]
     private static extern bool HidD_FreePreparsedData(IntPtr data);
 
     [DllImport("hid.dll")]
     private static extern int HidP_GetCaps(IntPtr data, out Caps caps);
+
+    [DllImport("hid.dll")]
+    private static extern int HidP_GetValueCaps(int type, [Out] ValueCaps[] values, ref ushort length, nint data);
 
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
     private static extern int CM_Get_Device_Interface_List_SizeW(out int size, ref Guid type, IntPtr device, uint flags);
@@ -59,28 +79,58 @@ internal static class AuraHid
         return new string(buffer).Split('\0', StringSplitOptions.RemoveEmptyEntries);
     }
 
-    internal static AuraInterface[] Enumerate()
+    // Metadata only. No read/write access, feature report, input event or serial number.
+    internal static HidShape Shape(string path) => Shape(path, false);
+
+    private static HidShape Shape(string path, bool features)
+    {
+        using var handle = CreateFileW(path, 0, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0, IntPtr.Zero);
+        return Metadata(handle, features);
+    }
+
+    internal static HidShape Metadata(SafeFileHandle handle, bool features = false)
+    {
+        if (handle.IsInvalid || !HidD_GetPreparsedData(handle, out var data))
+            return new(Error: Math.Max(1, Marshal.GetLastWin32Error()));
+        try
+        {
+            if (HidP_GetCaps(data, out var caps) < 0) return new(Error: 13);
+            var shape = new HidShape(caps.Page, caps.Usage, caps.InputLength, caps.OutputLength, caps.FeatureLength);
+            ushort count = caps.FeatureValues;
+            if (!features || caps.Page < 0xFF00 || caps.FeatureLength <= 1 || count is 0 or > 128) return shape;
+            const int hidFeature = 2;
+            var fields = new ValueCaps[count];
+            if (HidP_GetValueCaps(hidFeature, fields, ref count, data) < 0 || count > fields.Length) return shape;
+            return shape with { Fields = HidFields.From(caps.FeatureLength, fields.Take(count)
+                .Where(f => f.Alias == 0).Select(f => (f.ReportId, f.Bits, f.Count))) };
+        }
+        finally { HidD_FreePreparsedData(data); }
+    }
+
+    internal static UsbInterface[] LightingMetadata(CancellationToken token, HidShape? active = null) =>
+        LightingMetadata(PresentPaths(), path => Shape(path, true), token, active);
+
+    internal static UsbInterface[] LightingMetadata(string[] paths, Func<string, HidShape> read,
+        CancellationToken token, HidShape? active)
+    {
+        // The display owns an exclusive handle. Reopening it to read the
+        // descriptor would report our own lock as a sharing violation.
+        if (active is not { } shape || !HidProfile.Screen.Matches(shape) || paths.Count(CoolerHid.MatchesPath) != 1)
+            return UsbInterface.Inspect(paths, read, token);
+        return UsbInterface.Inspect(paths, path => CoolerHid.MatchesPath(path)
+            ? shape with { FromScreen = true } : read(path), token);
+    }
+
+    internal static AuraInterface[] Enumerate(bool addressable = false)
     {
         var interfaces = new List<AuraInterface>();
-        const string prefix = @"\\?\hid#vid_0b05&pid_";
         foreach (var path in PresentPaths())
         {
             // Filter paths before opening even a metadata-only handle. Never open unrelated HID collections.
-            if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || path.Length < prefix.Length + 4 ||
-                !ushort.TryParse(path.AsSpan(prefix.Length, 4), System.Globalization.NumberStyles.HexNumber,
-                    null, out var product) || !AuraProtocol.Supported(product)) continue;
-            using var handle = CreateFileW(path, 0, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0, IntPtr.Zero);
-            if (handle.IsInvalid || !HidD_GetPreparsedData(handle, out var data))
-            {
-                interfaces.Add(new(path, product, 0, 0, 0, 0, Marshal.GetLastWin32Error()));
-                continue;
-            }
-            try
-            {
-                if (HidP_GetCaps(data, out var caps) >= 0)
-                    interfaces.Add(new(path, product, caps.Page, caps.Usage, caps.InputLength, caps.OutputLength, 0));
-            }
-            finally { HidD_FreePreparsedData(data); }
+            if (UsbModel.Parse(path) is not { Vendor: AuraProtocol.Vendor, Product: var product } ||
+                AuraProtocol.Addressable(product) != addressable) continue;
+            var caps = Shape(path);
+            interfaces.Add(new(path, product, caps.Page, caps.Usage, caps.Input, caps.Output, caps.Error));
         }
         return interfaces.ToArray();
     }
@@ -97,7 +147,12 @@ internal static class AuraHid
             if (code is 5 or 32) throw new DeviceBusyException("Aura 接口被占用，请先退出其他灯控软件。");
             throw new IOException(new Win32Exception(code).Message);
         }
-        try { return new FileStream(handle, FileAccess.ReadWrite, bufferSize: 1, isAsync: true); }
+        try
+        {
+            if (!HidProfile.Aura.Matches(Metadata(handle)))
+                throw new InvalidDataException("Aura 接口描述已变化，请重新连接。");
+            return new FileStream(handle, FileAccess.ReadWrite, bufferSize: 1, isAsync: true);
+        }
         catch { handle.Dispose(); throw; }
     }
 }

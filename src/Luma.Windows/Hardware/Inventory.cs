@@ -20,28 +20,31 @@ internal sealed record Inventory(string Board, MemoryModule[] Memory, DisplayAda
     internal bool CommonMystic { get; init; }
     internal bool IsMsi => CommonMystic || Board.Contains("(MS-", StringComparison.OrdinalIgnoreCase);
     internal SteelSeriesPort[] SteelSeries { get; init; } = [];
+    internal UsbModel[] LightingUsb { get; init; } = [];
+    internal bool HasAddressable => LightingUsb.Any(p => p.Vendor == AuraProtocol.Vendor &&
+        AuraProtocol.Addressable(p.Product));
 
     // Used only on the devices page or an explicit log refresh. Reading the
     // PnP collection names requires no device handles or reports to a receiver.
     internal Inventory WithUsb(string[] paths, ushort[]? lampProducts)
     {
         var products = new Dictionary<ushort, bool>();
+        var models = new HashSet<UsbModel>();
         bool common = false;
         const string prefix = @"\\?\hid#vid_0db0&pid_0076";
         foreach (var path in paths)
         {
+            if (models.Count < 32 && UsbModel.Parse(path) is { } usb) models.Add(usb);
             if (path.Length > prefix.Length && path[prefix.Length] is '#' or '&' &&
                 path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) common = true;
             if (SteelSeriesUsb.Product(path) is not ushort pid) continue;
-            var hardware = path.AsSpan(8);
-            int end = hardware.IndexOf('#');
-            if (end > 0) hardware = hardware[..end];
             products[pid] = products.GetValueOrDefault(pid) ||
-                hardware.Contains("&mi_03", StringComparison.OrdinalIgnoreCase);
+                UsbInterface.InterfaceNumber(path) == HidProfile.Aerox.Interface;
         }
         return this with
         {
             CommonMystic = common,
+            LightingUsb = models.OrderBy(m => m.Vendor).ThenBy(m => m.Product).ToArray(),
             SteelSeries = products.OrderBy(p => p.Key).Take(24)
                 .Select(p => new SteelSeriesPort(p.Key, p.Value, lampProducts?.Contains(p.Key))).ToArray()
         };
@@ -126,7 +129,7 @@ internal sealed record Inventory(string Board, MemoryModule[] Memory, DisplayAda
                 CultureInfo.InvariantCulture, out var number) ? number : 0;
     }
 
-    private static MemoryModule[] Modules()
+    internal static MemoryModule[] Modules()
     {
         const uint rawSmbios = 0x52534D42;
         var size = GetSystemFirmwareTable(rawSmbios, 0, null, 0);

@@ -87,7 +87,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
         summary.IsEnabled = !Model.IsPreviewSession && _machine != null;
         var extension = Button("硬件扩展", "Plug", OpenHardware, "Quiet");
         _stack.Children.Add(Header("设备", extension, summary, retry));
-        var outputs = OutputOptions();
+        var outputs = OutputOptions(Model.IsPackaged);
         var combo = Combo("输出方式", outputs.Select(OptionName), Array.IndexOf(outputs, Settings.Output), 192);
         combo.IsEnabled = !Model.IsPreviewSession && !Model.ChangingHeaders &&
             Model.Engine is not ({ Running: true } or { Busy: true });
@@ -117,7 +117,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
                 .Select(s => HardwareSummary.Mode(s.Kind)))
             : report.Message;
         _stack.Children.Add(Card(Row(report.State == ConnectionState.Ready ? "Check" : "Info", title, subtitle, combo)));
-        AddMsiControl();
+        AddDeviceOptions();
 
         if (_machine is { Aura: true, SavedAura: AuraPreset.Dark })
         {
@@ -199,12 +199,46 @@ internal sealed partial class DevicesPage : UserControl, IPage
         Model.Report.Sources.Any(s => s.Kind == OutputKind.OpenRgb && s.SdkVersion > 0) ||
         _components is { OtherEngine: true } or { Service: OutputFactory.ServiceState.Running };
 
-    private bool KeepMystic => Settings.PreserveMsiBoard ?? (_machine is { } machine &&
+    private bool KeepMystic => Model.Engine?.PreservingMsi == true || (Settings.PreserveMsiBoard ?? (_machine is { } machine &&
         (machine.CommonMystic || OpenRgbOutput.HasCommonMsiLayout(machine.Board)) &&
-        (Model.Engine?.Running == true || !Model.IsPackaged && !UsesExternalSdk));
+        (Model.Engine?.Running == true || !Model.IsPackaged && !UsesExternalSdk)));
 
-    private void AddMsiControl()
+    private void AddDeviceOptions()
     {
+        if (Settings.Output == OutputKind.Auto && _machine is { Aura: false, HasAddressable: true })
+        {
+            const string option = "华硕独立 ARGB 直连（实验）";
+            var direct = Switch(option, Settings.DirectAddressable,
+                on => Model.Set(Settings with { DirectAddressable = on }));
+            direct.IsEnabled = !Model.IsPreviewSession && !Model.ChangingHeaders && !Working &&
+                Model.Engine?.Running != true;
+            _stack.Children.Add(Card(Row("Strip", option, UsesExternalSdk ? "退出 OpenRGB 后才能直连。" :
+                "仅限独立灯口控制器。请先在连接选项核对灯珠数和色序。", direct)));
+        }
+        if (Settings.Output == OutputKind.Auto && _machine?.SteelSeries.Any(p =>
+                p.Interface3 && SteelSeriesUsb.Direct(p.Product)) == true)
+        {
+            const string option = "赛睿 Aerox 2.4 GHz 直连（实验）";
+            var direct = Switch(option, Settings.DirectSteelSeries,
+                on => Model.Set(Settings with { DirectSteelSeries = on }));
+            direct.IsEnabled = !Model.IsPreviewSession && !Model.ChangingHeaders && !Working &&
+                Model.Engine?.Running != true;
+            _stack.Children.Add(Card(Row("Plug", option,
+                UsesExternalSdk ? "退出 OpenRGB 后才能直连。" :
+                "请先退出 GG，唤醒鼠标。保留鼠标的亮度和节能设置。", direct)));
+        }
+        if (Settings.Output == OutputKind.Auto && _machine is { } machine &&
+            GigabyteHeaders.Product(machine.Board) != 0)
+        {
+            const string option = "技嘉 RGB Fusion USB 直连（实验）";
+            var direct = Switch(option, Settings.DirectFusion,
+                on => Model.Set(Settings with { DirectFusion = on }));
+            direct.IsEnabled = !Model.IsPreviewSession && !Model.ChangingHeaders && !Working &&
+                Model.Engine?.Running != true;
+            _stack.Children.Add(Card(Row("Chip", option,
+                UsesExternalSdk ? "退出 OpenRGB 后才能直连。" :
+                "主板和灯带整板同步。请先退出技嘉灯控，保留原有灯珠配置。", direct)));
+        }
         if (!MysticPresent || Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb)) return;
         bool owned = Model.Engine?.Running == true;
         bool keep = KeepMystic;
@@ -224,17 +258,16 @@ internal sealed partial class DevicesPage : UserControl, IPage
     private Border Zone(LightDevice device)
     {
         var title = HardwareSummary.DisplayName(device, _machine, Model.Report);
-        var toggle = Switch(title, !Settings.Excluded.Contains(device.Id), on =>
+        var toggle = Switch(title, !ZoneSelection.Muted(device.Id, Settings.Excluded), on =>
         {
-            var ids = Settings.Excluded.Where(id => id != device.Id).ToList();
-            if (!on && ids.Count >= 512)
+            var ids = ZoneSelection.SetEnabled(device.Id, Settings.Excluded, on);
+            if (ids.Length > 512)
             {
                 Model.Inform("已达到可关闭的灯区数量上限。");
                 Refresh();
                 return;
             }
-            if (!on) ids.Add(device.Id);
-            Model.Set(Settings with { Excluded = ids.ToArray() });
+            Model.Set(Settings with { Excluded = ids });
         });
         var icon = DeviceIcon(device.Category);
         string detail = device.Detail;
@@ -341,7 +374,9 @@ internal sealed partial class DevicesPage : UserControl, IPage
                 if (brand.Equals("Gloway", StringComparison.OrdinalIgnoreCase)) brand = "光威 Gloway";
                 var identity = string.Join(" ", new[] { brand, type }.Where(x => x.Length > 0));
                 var size = string.IsNullOrWhiteSpace(capacity) ? $"{group.Count()} 条" : $"{group.Count()} × {capacity}";
-                Add("Dimm", $"内存  ·  {identity}  ·  {size}", (part.Length > 0 ? part + "  ·  " : "") + "尚未取得内存灯控");
+                Add("Dimm", $"内存  ·  {identity}  ·  {size}", (part.Length > 0 ? part + "  ·  " : "") + (Settings.Output == OutputKind.Auto && !Model.IsPackaged &&
+                    OutputFactory.UseMemory(machine.Memory, Settings.DirectMemory) && !PawnBus.Elevated
+                    ? "直连需以管理员身份启动" : "未连接内存灯光"));
             }
         }
         if ((machine.Aura || machine.Board.Length > 0) &&
@@ -353,7 +388,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
         foreach (var gpu in machine.Adapters.Where(g => !g.IsIntegrated).OrderByDescending(a => a.IsColorful))
         {
             if (report.Devices.Any(d => d.PciDevice == gpu.Device) || indirect-- > 0) continue;
-            Add("Gpu", "显卡  ·  " + gpu.Name, gpu.IsColorful ? "可尝试七彩虹 iGame 直连。" : "驱动未提供可用灯区，可检查 OpenRGB。");
+            Add("Gpu", "显卡  ·  " + gpu.Name, AdapterReport.GpuHint(gpu));
         }
         if (rows.Children.Count == 0 && (report.Devices.Count != 0 || report.Skipped.Count != 0)) return;
         var heading = new DockPanel { Margin = new(0, 4, 0, 10) };
@@ -438,7 +473,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
             _stack.Children.Add(expand);
             if (!_expanded) return;
         }
-        if (automatic || Settings.Output == OutputKind.Aura)
+        if (automatic || Settings.Output is OutputKind.Aura or OutputKind.AuraAddressable)
         {
             advanced.Children.Add(Row("Strip", "每个 ARGB 接口的灯珠数", "华硕 USB 直连  ·  1–240 颗", Number(
                 "灯珠数", Settings.HeaderLeds, 240, n => Model.Set(Settings with { HeaderLeds = n }))));
@@ -483,7 +518,8 @@ internal sealed partial class DevicesPage : UserControl, IPage
             _stack.Children.Add(Text("关闭预览窗口后，正常启动 Luma RGB 即可设置设备。", "Hint"));
     }
 
-    internal static OutputKind[] OutputOptions() => Enum.GetValues<OutputKind>();
+    internal static OutputKind[] OutputOptions(bool packaged = false) =>
+        Enum.GetValues<OutputKind>().Where(kind => !packaged || kind != OutputKind.Ene).ToArray();
 
     internal static string OptionName(OutputKind kind) =>
         kind == OutputKind.Auto ? "自动连接（推荐）" : HardwareSummary.Mode(kind);

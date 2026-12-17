@@ -39,7 +39,17 @@ internal sealed partial class Session : IAsyncDisposable
     public bool IsPackaged { get; }
     public IHardwareEngine? Engine => IsPackaged ? null : _client as IHardwareEngine ?? _engine;
     public string? DataFolder => _store?.Folder ?? _client?.Folder;
+    internal bool LegacyEngineRequested => _store?.LegacyEngineRequested == true;
+    internal OutputHistory History { get; } = new();
     public bool KeepPanel => _import != null || Downloading;
+    internal bool CanRetire => !_disposed && !KeepPanel && !ChangingHeaders && HeaderTest == HeaderPhase.None &&
+        Engine?.Busy != true && !System.Windows.Interop.ComponentDispatcher.IsThreadModal;
+    internal bool SaveForHandoff()
+    {
+        if (!CanRetire) return false;
+        Flush();
+        return SaveProblem == null;
+    }
     public bool Downloading { get; set; }
     public string? SaveProblem { get; private set; }
     internal string? TrayWarning { get; private set; }
@@ -65,6 +75,8 @@ internal sealed partial class Session : IAsyncDisposable
         _store = store;
         _idle = idle ?? Native.GetIdle;
         Settings = Automation.Expire(preferences.Validate(), DateTimeOffset.Now);
+        if (IsPackaged && Settings.Output == OutputKind.Ene)
+            Settings = Settings with { Output = OutputKind.Preview };
         _dirty = Settings != preferences || store is { HasData: false };
         State = Automation.Evaluate(Settings, DateTime.Now, TimeSpan.Zero, false);
         _stateOverrideEnds = HeldOverride(DateTime.Now);
@@ -76,7 +88,7 @@ internal sealed partial class Session : IAsyncDisposable
         {
             Record(new(LogArea.Session, LogState.Start));
             Record(new(LogArea.Mode, LogState.Applied, Source: Settings.Output));
-            var transport = factory ?? new OutputFactory();
+            var transport = factory ?? new OutputFactory(allowDirectMemory: !IsPackaged);
             _hardware = transport as OutputFactory;
             _output = new OutputRouter(transport, report =>
             {
@@ -117,8 +129,6 @@ internal sealed partial class Session : IAsyncDisposable
         SystemEvents.TimeChanged += TimeChanged;
         _heartbeat.Start();
         Tick(true);
-        if (Settings.StartHardwareEngine && Settings.Output is OutputKind.Auto or OutputKind.OpenRgb && Engine != null)
-            _ = Engine.StartAsync();
     }
 
     public void SetPreviewVisible(bool visible)
@@ -141,11 +151,11 @@ internal sealed partial class Session : IAsyncDisposable
     {
         if (!state.Animated || lights.Count == 0) return TimeSpan.Zero;
         var interval = Effects.Interval(state.Scene, state.Level);
-        bool uniform = false;
+        int fastest = int.MaxValue;
         for (int i = 0; i < lights.Count; i++)
         {
             var light = lights[i];
-            if (excluded.Length > 0 && excluded.Contains(light.Id)) continue;
+            if (ZoneSelection.Muted(light.Id, excluded)) continue;
             if (light.Sections.Length > 0 && excluded.Length >= light.Sections.Length)
             {
                 bool enabled = false;
@@ -153,19 +163,29 @@ internal sealed partial class Session : IAsyncDisposable
                     if (!excluded.Contains(section.Id)) { enabled = true; break; }
                 if (!enabled) continue;
             }
-            if (!light.UniformColor) return interval;
-            uniform = true;
+            // Keep the fastest enabled writer fed. Each slower writer has
+            // its own latest-only channel and cannot block another device.
+            int cost = light.UniformColor ? OpenRgbOutput.ModeIntervalMs : light.Cadence?.PeriodMs ?? 0;
+            if (light.WindowsLamp?.IntervalMs is int minimum) cost = Math.Max(cost, minimum);
+            if (cost <= interval.TotalMilliseconds) return interval;
+            fastest = Math.Min(fastest, cost);
         }
-        if (!uniform) return TimeSpan.Zero;
-        return interval.TotalMilliseconds < OpenRgbOutput.ModeIntervalMs
-            ? TimeSpan.FromMilliseconds(OpenRgbOutput.ModeIntervalMs) : interval;
+        return fastest == int.MaxValue ? TimeSpan.Zero : TimeSpan.FromMilliseconds(fastest);
     }
 
     internal static int BreathWindow(LightingState state, IReadOnlyList<LightDevice> lights, string[] excluded)
     {
-        if (!state.Animated || state.Scene.Effect != Effect.Breathe || excluded.Length > 0) return 0;
+        if (!state.Animated || state.Scene.Effect != Effect.Breathe) return 0;
         int window = 0;
-        for (int i = 0; i < lights.Count; i++) window = Math.Max(window, lights[i].BreathWindowMs);
+        var minimum = Effects.Interval(state.Scene, state.Level);
+        for (int i = 0; i < lights.Count; i++)
+        {
+            var light = lights[i];
+            if (excluded.Length == 0) window = Math.Max(window, light.BreathWindowMs);
+            if (light.Cadence is { Board: true, PeriodMs: var measured } &&
+                measured > minimum.TotalMilliseconds && !excluded.Contains(light.Id))
+                window = Math.Max(window, measured);
+        }
         return window;
     }
 
@@ -217,6 +237,7 @@ internal sealed partial class Session : IAsyncDisposable
             Report.Sources.SequenceEqual(report.Sources)) return;
         _log.Connection(Report, report);
         Report = report;
+        History.Observe(report);
         UpdateTimers();
         if (HeaderTest != HeaderPhase.None && !CanTestHeaders) TestHeaders(false);
         else DevicesChanged?.Invoke();
@@ -253,7 +274,9 @@ internal sealed partial class Session : IAsyncDisposable
         }
         if (next.Rules != previous.Rules || previous.ScheduleEnabled != next.ScheduleEnabled)
             NextChange = Automation.NextChange(next, DateTime.Now);
-        Update(true, next.OpenRgbMemoryOnly != previous.OpenRgbMemoryOnly || next.PreserveMsiBoard != previous.PreserveMsiBoard ||
+        Update(true, next.DirectMemory != previous.DirectMemory || next.DirectFusion != previous.DirectFusion ||
+            next.DirectSteelSeries != previous.DirectSteelSeries || next.DirectAddressable != previous.DirectAddressable ||
+            next.OpenRgbMemoryOnly != previous.OpenRgbMemoryOnly || next.PreserveMsiBoard != previous.PreserveMsiBoard ||
             next.SdkPort != previous.SdkPort && next.Output == OutputKind.Auto);
     }
 
@@ -288,7 +311,8 @@ internal sealed partial class Session : IAsyncDisposable
 
     internal void RefreshReceiver()
     {
-        if (_disposed || _locked || IsPreviewSession || Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb) ||
+        if (_disposed || _locked || IsPreviewSession ||
+            Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb or OutputKind.SteelSeries) ||
             !State.IsLit || ChangingHeaders || HeaderTest != HeaderPhase.None || Engine?.Busy == true ||
             !Report.Devices.Any(d => SteelSeriesUsb.CanResend(d) && !Settings.Excluded.Contains(d.Id))) return;
         if (_client != null) { _client.Send(new(PanelOp.RefreshReceiver)); return; }
@@ -451,6 +475,7 @@ internal sealed partial class Session : IAsyncDisposable
         {
             if (_engine != null) await _engine.ReleaseAsync().ConfigureAwait(false);
             if (screen != null) await screen.ConfigureAwait(false);
+            if (_started && _hardware != null) History.Save(DataFolder);
         }
     }
 }

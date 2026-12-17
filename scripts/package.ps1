@@ -101,35 +101,34 @@ function Get-LumaRuntimePack([string] $Package) {
 $runtime = Get-LumaRuntimePack 'Microsoft.NETCore.App.Runtime.win-x64'
 $desktop = Get-LumaRuntimePack 'Microsoft.WindowsDesktop.App.Runtime.win-x64'
 
+$manifest = [File]::ReadAllText((Join-Path $root 'src/Luma.Windows/Hardware/Native.json')) | ConvertFrom-Json
+$notices = @{}
+foreach ($license in 'Hardware.txt', 'PawnIO-GPL-2.0.txt', 'PawnIO.Modules-LGPL-2.1.txt') {
+    $notices["licenses/$license"] = Join-Path $root "docs/licenses/$license"
+}
 if ($Offline) {
     if (-not $ComponentCache) { $ComponentCache = Join-Path $root '.tools/official' }
     $offlineFiles = & (Join-Path $PSScriptRoot 'components.ps1') -Cache $ComponentCache
-    $manifest = [File]::ReadAllText((Join-Path $root 'src/Luma.Windows/Hardware/Components.json')) | ConvertFrom-Json
-    $required = @('Components/manifest.json', 'licenses/OpenRGB-GPL-2.0.txt',
-        "Components/$($manifest.Engine.Name)", "Components/$($manifest.Driver.Name)")
+    $required = @('Components/manifest.json', "Components/$($manifest.Driver.Name)")
+    if ($offlineFiles.Count -ne $required.Count) { throw 'Unexpected offline component.' }
     foreach ($name in $required) {
         if (-not $offlineFiles.ContainsKey($name)) { throw "Missing offline component: $name" }
-    }
-    foreach ($license in 'Hardware.txt', 'Qt.txt', 'DirectXShaderCompiler.txt') {
-        $offlineFiles["licenses/$license"] = Join-Path $root "docs/licenses/$license"
     }
     if ($ThirdPartySources) {
         $upstream = & (Join-Path $PSScriptRoot 'components.ps1') -Cache $ComponentCache -Sources
         $upstream['NOTICE.md'] = Join-Path $root 'NOTICE.md'
-        foreach ($key in $offlineFiles.Keys) {
-            if ($key.StartsWith('licenses/')) { $upstream[$key] = $offlineFiles[$key] }
-        }
-        New-LumaArchive 'third-party-sources' $upstream
+        New-LumaArchive 'third-party-sources' ($upstream + $notices)
     }
 }
 
 foreach ($flavor in 'compact', 'portable') {
     $inputDirectory = Join-Path $stagingPath $flavor
-    $items = @{
+    $items = $notices + @{
         'LICENSE' = Join-Path $root 'LICENSE'
         'NOTICE.md' = Join-Path $root 'NOTICE.md'
         '快速开始.md' = Join-Path $root 'docs/快速开始.md'
         'HARDWARE.md' = Join-Path $root 'docs/HARDWARE.md'
+        'BOARDS.md' = Join-Path $root 'docs/BOARDS.md'
         'SCREEN.md' = Join-Path $root 'docs/SCREEN.md'
         'examples/scene.schema.json' = Join-Path $root 'docs/scene.schema.json'
     }
@@ -155,7 +154,7 @@ foreach ($flavor in 'compact', 'portable') {
     }
     New-LumaDistribution $flavor $items
 
-    # Keep both vendor installers intact and separate from the Luma executable.
+    # Only the original signed driver setup is included in offline builds.
     if ($Offline) {
         $variant = if ($flavor -eq 'compact') { 'integrated' } else { 'full' }
         New-LumaDistribution $variant ($items + $offlineFiles)
@@ -180,6 +179,16 @@ function Add-LumaSource([string] $Folder) {
         $key = [Path]::GetRelativePath($root, $item.FullName).Replace('\', '/')
         $source[$key] = $item.FullName
     }
+}
+# Two unmodified, hash-pinned PawnIO modules are required to rebuild the executable.
+if ($manifest.Modules.Count -ne 2) { throw 'Unexpected module count.' }
+foreach ($name in 'SmbusPIIX4.bin', 'SmbusI801.bin') {
+    $key = "src/Luma.Windows/Hardware/Modules/$name"
+    $file = Get-Item -LiteralPath (Join-Path $root $key)
+    $expected = @($manifest.Modules | Where-Object Path -CEQ $name)
+    if ($expected.Count -ne 1 -or $file.Length -ne $expected[0].Size -or
+        (Get-LumaHash $file.FullName) -ne $expected[0].Hash) { throw "Invalid embedded module $name" }
+    $source[$key] = $file.FullName
 }
 foreach ($folder in 'src','tests','examples','docs','scripts','.github') { Add-LumaSource (Join-Path $root $folder) }
 New-LumaArchive 'source' $source

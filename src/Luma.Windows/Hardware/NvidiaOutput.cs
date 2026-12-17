@@ -11,6 +11,7 @@ namespace Luma.Windows.Hardware;
 /// </summary>
 internal sealed class NvidiaOutput : ILightOutput
 {
+    bool ILightOutput.ReuseWriteDeadline => true;
     internal const int Header = 76, Record = 200, Limit = 32, Size = Header + Record * Limit;
     private const uint Version = (1u << 16) | Size;
     private readonly NvApi _api;
@@ -35,6 +36,7 @@ internal sealed class NvidiaOutput : ILightOutput
         try
         {
             var output = new NvidiaOutput(api);
+            var cadence = new TransferCadence();
             foreach (var gpu in api.Devices(token))
             {
                 // The iGame provider already owns exactly these controllers.
@@ -50,7 +52,7 @@ internal sealed class NvidiaOutput : ILightOutput
                     var name = count == 1 ? gpu.Name : $"{gpu.Name}  ·  灯区 {i + 1}";
                     var detail = type switch { 1 => "RGB", 3 => "RGBW", _ => "固定颜色，仅同步亮度" };
                     var light = new LightDevice(LightDevice.Key("nv", $"{gpu.Key}:{i}"), name,
-                        $"NVIDIA  ·  {detail}", 1, DeviceClass.Graphics) { PciDevice = gpu.Device };
+                        $"NVIDIA  ·  {detail}", 1, DeviceClass.Graphics) { PciDevice = gpu.Device, Cadence = cadence, Command = new() };
                     zones.Add(new(i, type, light));
                     output._lights.Add(light);
                 }
@@ -120,7 +122,13 @@ internal sealed class NvidiaOutput : ILightOutput
                 zone.Last = target;
                 changed = true;
             }
-            if (changed) NvApi.Check(_set(card.Gpu.Handle, card.Control), "发送显卡灯效");
+            if (!changed) continue;
+            NvApi.Check(_set(card.Gpu.Handle, card.Control), "发送显卡灯效");
+            foreach (var zone in card.Zones)
+            {
+                if (zone.Type is 2 or 4) zone.Light.Command!.Brightness(card.Control[Header + Record * zone.Index + 8]);
+                else if (zone.Last is { } target) zone.Light.Command!.Completed(target);
+            }
         }
         return ValueTask.CompletedTask;
     }

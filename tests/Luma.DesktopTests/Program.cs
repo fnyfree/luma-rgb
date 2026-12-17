@@ -21,6 +21,16 @@ internal static class Program
     {
         try
         {
+            if (args.Contains("--inspect-adapters"))
+            {
+                // Manual release check. OS metadata and a file digest only.
+                // No maps, raw reports, driver commands or SDK connections.
+                var machine = Inventory.ForDevices();
+                var text = DiagnosticSnapshot.WithEnvironment("适配参数检查", machine, HardwareSummary.Inspect(null));
+                using var timeout = new CancellationTokenSource(2000);
+                Console.WriteLine(AdapterReport.WithInterfaces(text, AuraHid.LightingMetadata(timeout.Token)));
+                return 0;
+            }
             if (args.Contains("--inspect-sdk"))
             {
                 // Explicit read-only check. No session, router, installer, mode or colour commands.
@@ -55,7 +65,7 @@ internal static class Program
                 if (args.Contains("--verify-components"))
                 {
                     ComponentChecks.Verify(args[Array.IndexOf(args, "--verify-components") + 1], args.Contains("--no-detect-test"),
-                        args.Contains("--verify-downloads"));
+                        args.Contains("--verify-downloads"), args.Contains("--driver-only"));
                     return 0;
                 }
                 if (Array.IndexOf(args, "--screen-suite") is int start && start >= 0)
@@ -106,6 +116,8 @@ internal static class Program
             if (args.Contains("--breath-profile")) BreathProfile.Run();
             if (args.Contains("--breath-mixed-profile")) BreathProfile.Run(mixed: true);
             if (args.Contains("--breath-board-profile")) BreathProfile.Run(board: true);
+            if (args.Contains("--native-profile")) BreathProfile.Run(native: true);
+            if (args.Contains("--panel-retention")) PanelRetention();
             if (args.Contains("--tray-check")) Performance.TrayCheck();
             if (args.Contains("--draw-profile")) Performance.Draw();
             if (args.Contains("--icon")) GenerateIcon("src/Luma.Windows/Assets/Luma.ico");
@@ -117,6 +129,65 @@ internal static class Program
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+    }
+
+    // Elevated users keep the same process when a hidden window retires.
+    // Hold its Session alive, as the tray does. Never start the app or open a
+    // device. Explicit collections are confined to this opt-in leak check.
+    private static void PanelRetention()
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        void Sample(string stage)
+        {
+            process.Refresh();
+            const double mib = 1024d * 1024;
+            Console.WriteLine($"{stage}: WS {process.WorkingSet64 / mib:F2} MiB, " +
+                $"private {process.PrivateMemorySize64 / mib:F2} MiB, " +
+                $"GC committed {GC.GetGCMemoryInfo().TotalCommittedBytes / mib:F2} MiB, " +
+                $"managed {GC.GetTotalMemory(false) / mib:F2} MiB");
+        }
+        Theme.Apply(Appearance.Dark);
+        var session = new Session(new Preferences { Output = OutputKind.Preview, Power = false });
+        var app = Application.Current;
+        try
+        {
+            var retired = new List<WeakReference>();
+            Sample("Before panel");
+            for (int pass = 1; pass <= 12; pass++)
+            {
+                retired.Add(Visit(session, pass));
+                app.MainWindow = null;
+                app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+                if (pass == 1) Sample("After first panel");
+                if (pass % 4 != 0) continue;
+                for (int n = 0; n < 3; n++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+                }
+                int alive = retired.Count(r => r.IsAlive);
+                Sample($"After {pass} panels, {alive} retained");
+                if (pass == 12 && alive > 1) throw new InvalidOperationException("Closed WPF panels were retained");
+            }
+        }
+        finally { session.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static WeakReference Visit(Session session, int pass)
+        {
+            var panel = new MainWindow(session);
+            try
+            {
+                for (int n = 0; n < 6; n++)
+                {
+                    panel.Go((pass + n) % 6);
+                    Checks.Arrange(panel, 1100, 760);
+                }
+                return new WeakReference(panel);
+            }
+            finally { panel.ClosePanel(); }
+        }
     }
 
     private static void Probe()
@@ -287,6 +358,13 @@ internal static class Program
                     }
                 });
                 Capture(window, Path.Combine(folder, $"receiver-{appearance}.png"));
+                window.Width = 1100;
+                window.Height = 760;
+                ShowNative(view, devices);
+                Capture(window, Path.Combine(folder, $"native-{appearance}.png"));
+                window.Width = 875;
+                window.Height = 588;
+                Capture(window, Path.Combine(folder, $"native-compact-{appearance}.png"));
             });
         }
     }
@@ -298,12 +376,15 @@ internal static class Program
         {
             // WPF requires a handle for the owner of a dialog. Neither window is shown.
             new WindowInteropHelper(parent).EnsureHandle();
-            var dialog = DevicesPage.LogPrompt(parent, sample, () => Task.FromResult(sample), _ => { }, out var viewer);
+            int refreshes = 0, reads = 0;
+            var dialog = DevicesPage.LogPrompt(parent, sample,
+                () => Task.FromResult(sample + " " + ++refreshes), _ => { }, out var viewer,
+                () => Task.FromResult("Optional hardware IDs " + ++reads));
             try
             {
                 var root = (FrameworkElement)dialog.Content;
                 var space = new Size(dialog.Width, Math.Min(672, SystemParameters.WorkArea.Height - 28));
-                viewer.MaxHeight = space.Height - 216;
+                viewer.MaxHeight = space.Height - 276;
                 root.Measure(space);
                 var size = new Size(space.Width, Math.Ceiling(root.DesiredSize.Height));
                 root.Arrange(new Rect(size));
@@ -317,15 +398,49 @@ internal static class Program
                     canvas.DrawRectangle(dialog.Background, null, new Rect(size));
                     canvas.DrawRectangle(new VisualBrush(root) { AutoLayoutContent = false }, null, new Rect(size));
                 }
-                File.WriteAllBytes(file, Png(picture, (int)size.Width, (int)size.Height));
+                WriteCapture(picture, file, (int)size.Width, (int)size.Height);
                 viewer.ScrollToEnd();
                 root.UpdateLayout();
                 if (viewer.VerticalOffset <= 0) throw new InvalidOperationException("Diagnostic events cannot scroll into view.");
+                var attach = Checks.Find<System.Windows.Controls.CheckBox>(root, "附带适配参数");
+                if (attach.IsChecked != false || reads != 0 || refreshes != 0 || viewer.IsUndoEnabled)
+                    throw new InvalidOperationException("Extra device values enabled without consent.");
+                attach.IsChecked = true;
+                if (!viewer.Text.StartsWith("Optional hardware IDs 1") || !viewer.Text.EndsWith(sample + " 1") ||
+                    !dialog.Accept.IsEnabled || !attach.IsEnabled)
+                    throw new InvalidOperationException("Expanded diagnostic must refresh both snapshots.");
+                attach.IsChecked = false;
+                if (viewer.Text != sample + " 1" || reads != 1 || refreshes != 1 || viewer.CanUndo)
+                    throw new InvalidOperationException("Unchecking the option must clear extra data without another read.");
                 Console.WriteLine($"{Path.GetFileName(file)}: {size}, selectable and scrollable");
             }
             finally { dialog.Close(); }
         }
         finally { parent.Close(); }
+    }
+
+    // An offline fixture for the direct routes. Keep the same three separate
+    // connectors and two independent memory zones as an actual tray report.
+    private static void ShowNative(Session view, DevicesPage page)
+    {
+        page.ApplyInventory(new("ASUS ROG STRIX X870-A GAMING WIFI S",
+            [new("", "", "A2", 16384, 0x22), new("", "", "B2", 16384, 0x22)], [], true));
+        LightDevice Dimm(byte address) => new($"ene-{address:x2}", "ENE DRAM", "PawnIO · PIIX4", 8, DeviceClass.Memory)
+            { MemoryAddress = address, ControllerFirmware = "AUDA0-E6K5-0101" };
+        view.Receive(new(PanelOp.Devices)
+        {
+            Devices = new(ConnectionState.Ready, "Aura USB  ·  iGame  ·  ENE", [
+                new("aura-19AF-4", "主板与 RGB 接口", "ASUS Aura USB", 3, DeviceClass.Motherboard),
+                .. Enumerable.Range(0, 3).Select(i => new LightDevice($"aura-19AF-{i}", $"ARGB 接口 {i + 1}",
+                    "可寻址灯带 / 风扇", 120, DeviceClass.Strip)),
+                new("igame-sample", "iGame GeForce RTX 5080 Ultra W OC", "显卡  ·  NVIDIA 驱动直连", 1, DeviceClass.Graphics),
+                Dimm(0x71), Dimm(0x73)])
+            {
+                Sources = [new(OutputKind.Aura, ConnectionState.Ready, "ASUS Aura USB", 4),
+                    new(OutputKind.Colorful, ConnectionState.Ready, "七彩虹 iGame", 1),
+                    new(OutputKind.Ene, ConnectionState.Ready, "ENE 内存直连", 2)]
+            }
+        });
     }
 
     internal static void ShowEmptyMsi(MainWindow window, Session view)
@@ -406,11 +521,16 @@ internal static class Program
             ctx.DrawRectangle(new VisualBrush(root) { AutoLayoutContent = false, Stretch = Stretch.None, AlignmentX = AlignmentX.Left,
                 AlignmentY = AlignmentY.Top }, null, new(0, 0, w, h));
         }
+        WriteCapture(picture, output, w, h);
+        Console.WriteLine($"{Path.GetFileName(output)}: {w}x{h}, {window.Scroller.ScrollableHeight} scrollable");
+    }
+
+    private static void WriteCapture(Visual picture, string output, int w, int h)
+    {
         File.WriteAllBytes(output, Png(picture, w, h));
         using var captured = File.OpenRead(output);
         var png = new PngBitmapDecoder(captured, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         if (png.Frames.Count != 1 || png.Frames[0].PixelWidth != w || png.Frames[0].PixelHeight != h)
             throw new InvalidDataException($"Invalid screenshot for {Path.GetFileName(output)}");
-        Console.WriteLine($"{Path.GetFileName(output)}: {w}x{h}, {window.Scroller.ScrollableHeight} scrollable");
     }
 }

@@ -43,6 +43,23 @@ internal static class ComponentChecks
             var data = Path.Combine(root.FullName, "Data");
             var store = new ComponentStore(root.FullName, data);
             var driver = ComponentStore.Driver;
+            var local = Path.Combine(root.FullName, "not-a-dll.bin");
+            byte[] fixture = [0x19, 0x27, 0x30];
+            var api = new ComponentFile("not-a-dll.bin", fixture.Length,
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fixture)));
+            verify(PawnBus.InspectLibrary(local, api) == PawnLibrary.Missing &&
+                PawnBus.InspectLibrary(api.Path, api) == PawnLibrary.Unreadable,
+                "missing and unsafe library paths stay distinct before opening any executable code");
+            File.WriteAllBytes(local, [0x19, 0x27, 0x31]);
+            verify(PawnBus.InspectLibrary(local, api) == PawnLibrary.Different,
+                "the wrong library hash is rejected even when file size matches");
+            File.WriteAllBytes(local, fixture);
+            using (var locked = File.Open(local, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                verify(PawnBus.InspectLibrary(local, api) == PawnLibrary.Unreadable,
+                    "a locked library yields a diagnostic without a load attempt");
+            verify(PawnBus.InspectLibrary(local, api) == PawnLibrary.Verified,
+                "a fresh local check succeeds after replacement and releases the verification handle");
+            File.Delete(local);
             verify(store.Inspect(driver) == PackageState.Missing && !Directory.Exists(data),
                 "component status is local and does not create files");
             var bundle = Directory.CreateDirectory(Path.Combine(root.FullName, "Components"));
@@ -166,6 +183,29 @@ internal static class ComponentChecks
                 HardwareEngine.Blocked(idle with { OpenRgb = true }) != null &&
                 HardwareEngine.Blocked(idle with { IdleGroup = false }) != null,
                 "active controllers and in-flight vendor requests keep ownership");
+            var active = idle with { MysticLight = true };
+            verify(HardwareEngine.ScanPolicy(active, null) == true &&
+                HardwareEngine.ScanPolicy(active, true) == true && HardwareEngine.ScanPolicy(idle, true) == true &&
+                HardwareEngine.ScanPolicy(idle, null) == null && HardwareEngine.ScanPolicy(idle, false) == false,
+                "automatic scan protects active Mystic Light and keeps the stricter choice through both checks");
+            foreach (var (other, problem) in new[]
+            {
+                (active, OutputProblem.Busy),
+                (idle with { Fusion = true }, OutputProblem.Fusion),
+                (idle with { SteelSeries = true }, OutputProblem.SteelSeries)
+            })
+            {
+                try { HardwareEngine.ScanPolicy(other, false); throw new Exception("Allowed a competing scan."); }
+                catch (DeviceBusyException ex) { verify(ex.Problem == problem, "scanner refuses a competing controller"); }
+            }
+            var main = new AuraInterface("", 0x19AF, 0xFF72, 0x00A1, 65, 65, 0);
+            verify(new ushort[] { 0x18F3, 0x1939, 0x19AF, 0x1AA6, 0x1BED }
+                    .All(pid => HardwareEngine.CanReserveAura(main with { Product = pid })) &&
+                !HardwareEngine.CanReserveAura(main with { Product = 0x1867 }) &&
+                !HardwareEngine.CanReserveAura(main with { Product = 0xFFFF }) &&
+                !HardwareEngine.CanReserveAura(main with { OutputSize = 64 }) &&
+                !HardwareEngine.CanReserveAura(main with { Error = 5 }),
+                "only the five matching ASUS Aura Motherboard interfaces are eligible for mixed ownership");
         }
         finally { root.Delete(true); }
     }
@@ -199,7 +239,7 @@ internal static class ComponentChecks
             text.Contains("灯区 120") && text.Contains("灯区 199"), "diagnostics coalesce repeats and evict the oldest events");
     }
 
-    public static void Verify(string assets, bool noDetect, bool online)
+    public static void Verify(string assets, bool noDetect, bool online, bool driverOnly)
     {
         var root = Path.Combine(Path.GetTempPath(), "luma-" + Guid.NewGuid().ToString("N"));
         var bundle = Path.Combine(root, "Components");
@@ -212,7 +252,17 @@ internal static class ComponentChecks
             var downloaded = new ComponentStore(app, Path.Combine(root, "下载 缓存"));
             var readOnly = new ComponentStore(root, Path.Combine(root, "冲突"));
             File.WriteAllText(Path.Combine(root, "冲突"), "keep");
-            foreach (var entry in new[] { ComponentStore.Engine, ComponentStore.Driver })
+            if (driverOnly)
+            {
+                if (noDetect || Directory.EnumerateFileSystemEntries(assets).Count() != 2)
+                    throw new Exception("Only the signed driver setup and its manifest belong in the offline bundle.");
+                using var manifest = typeof(ComponentStore).Assembly.GetManifestResourceStream("Luma.Hardware.Native.json")!;
+                using var expected = new MemoryStream();
+                manifest.CopyTo(expected);
+                if (!File.ReadAllBytes(Path.Combine(assets, "manifest.json")).SequenceEqual(expected.ToArray()))
+                    throw new Exception("Native component manifest differs from the embedded copy.");
+            }
+            foreach (var entry in driverOnly ? new[] { ComponentStore.Driver } : new[] { ComponentStore.Engine, ComponentStore.Driver })
             {
                 string file = Path.Combine(bundle, entry.Name);
                 File.Copy(Path.Combine(assets, entry.Name), file);
@@ -244,6 +294,17 @@ internal static class ComponentChecks
                     Directory.EnumerateFiles(root, "*.partial", SearchOption.AllDirectories).Any())
                     throw new Exception("Cache not preserved after failure");
                 Console.WriteLine($"Verified {entry.Name} {entry.Size} bytes, bundle, import, {(online ? "HTTPS" : "simulated HTTP")}, cache and locked file handling");
+            }
+            if (driverOnly)
+            {
+                try
+                {
+                    store.OpenInstallerAsync(ComponentStore.Engine, default).GetAwaiter().GetResult();
+                    throw new Exception("The service installation path must not exist.");
+                }
+                catch (InvalidDataException) { }
+                Console.WriteLine("Verified native manifest and driver-only package. No service installer.");
+                return;
             }
             imported.Prepare(default);
             downloaded.Prepare(default);

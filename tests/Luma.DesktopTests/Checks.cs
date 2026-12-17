@@ -1,4 +1,6 @@
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -52,6 +54,46 @@ internal static class Checks
     private static void CheckSelection()
     {
         var clean = new OutputFactory.EnvironmentState(false, false, false, false, false);
+        var ram = new MemoryModule("Vendor A", "Model A", "A2", 32768, 0x22);
+        var other = ram with { Part = "other" };
+        Require(OutputFactory.UseMemory([ram, ram], null) && !OutputFactory.UseMemory([ram], false) &&
+            OutputFactory.UseMemory([ram, other], null) && !OutputFactory.UseMemory([], true) &&
+            OutputFactory.UseMemory([other with { Part = "", MemoryType = 0x1A }], null) &&
+            OutputFactory.UseMemory([other], true) && !OutputFactory.UseMemory([ram with { MemoryType = 0x18 }], true),
+            "DDR4/5 controller discovery works across brands and honors explicit opt-out");
+        Require(OutputFactory.Automatic(clean, true, true, false, memory: true).Kinds.SequenceEqual(
+            new[] { OutputKind.Aura, OutputKind.Colorful, OutputKind.Ene }) &&
+            !OutputFactory.Automatic(clean with { Lighting = true }, true, true, false, memory: true).Kinds.Contains(OutputKind.Ene) &&
+            !OutputFactory.Automatic(clean with { OpenRgb = true }, true, true, false, ramOnly: true, memory: true)
+                .Kinds.Contains(OutputKind.Ene), "one owner for DRAM, split native USB and GPU");
+        Require(!OutputFactory.MemoryConflict(clean, false) && OutputFactory.MemoryConflict(clean, true) &&
+            OutputFactory.MemoryConflict(clean with { OpenRgb = true }, false) &&
+            OutputFactory.MemoryConflict(clean with { Signal = true }, false) &&
+            OutputFactory.MemoryConflict(clean with { MysticLight = true }, false) &&
+            OutputFactory.MemoryConflict(clean with { Lighting = true }, false) &&
+            !OutputFactory.MemoryConflict(clean with { Lighting = true, IdleGroup = true }, false),
+            "don't open a second memory writer");
+        var app = typeof(Luma.Windows.App).Assembly;
+        var imports = app.GetCustomAttribute<DefaultDllImportSearchPathsAttribute>();
+        Require(imports?.Paths == DllImportSearchPath.System32 && app.GetTypes()
+            .SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic |
+                BindingFlags.Static | BindingFlags.DeclaredOnly))
+            .Where(m => m.IsDefined(typeof(DllImportAttribute)))
+            .All(m => (m.GetCustomAttribute<DefaultDllImportSearchPathsAttribute>() ?? imports).Paths ==
+                DllImportSearchPath.System32), "named native imports use the system directory for portable and elevated launches");
+        Require(PawnBus.Module(MemoryChipset.Amd).Length == 42404 && PawnBus.Module(MemoryChipset.Intel).Length == 55540 &&
+            PawnBus.IsController(MemoryChipset.Amd, 0x3458494950, 0x790B1022) &&
+            !PawnBus.IsController(MemoryChipset.Amd, 0x3458494950, 0x790C1022) &&
+            PawnBus.IsController(MemoryChipset.Intel, 0x31303869, 0x7A238086) &&
+            !PawnBus.IsController(MemoryChipset.Intel, 0x3458494950, 0x7A238086) &&
+            !PawnBus.IsController(MemoryChipset.Unknown, 0x3458494950, 0x790B1022),
+            "embedded SMBus module digests and controller identity checks");
+        var legacy = new Preferences { StartHardwareEngine = true, Power = false }.Validate();
+        var merged = PanelHost.Merge(legacy, legacy with { Power = true },
+            legacy with { Power = true, DirectMemory = true });
+        Require(!legacy.StartHardwareEngine && merged.DirectMemory == true && !merged.Power &&
+            !DevicesPage.OutputOptions(packaged: true).Contains(OutputKind.Ene),
+            "legacy engine autostart stays off, panel merge preserves blackout and Store has no direct RAM option");
         OutputPlan Select(OutputFactory.EnvironmentState state) => OutputFactory.Automatic(state, true, true, true);
         Require(Select(clean).Kinds.SequenceEqual(new[] { OutputKind.Aura, OutputKind.Colorful, OutputKind.Windows }),
             "auto combines USB, Colorful and Windows");
@@ -104,8 +146,18 @@ internal static class Checks
             "RAM-only SDK can coexist with idle USB and graphics interfaces");
         Require(OutputFactory.Automatic(open with { Signal = true }, true, true, true, ramOnly: true).Kinds.Length == 0,
             "SignalRGB also suspends shared memory mode");
-        Require(LampOutput.IsAura(@"HID#VID_0b05&pid_19af&MI_00") && !LampOutput.IsAura("VID_0B05&PID_0000") &&
-            !LampOutput.IsAura("VID_0B05&PID_19"), "LampArray excludes only matching Aura USB interfaces");
+        Require(LampOutput.Claimed(@"HID#VID_0b05&pid_19af&MI_00", UsbOwner.Aura) &&
+            LampOutput.Claimed("VID_0B05&PID_19AF", UsbOwner.Aura) &&
+            !LampOutput.Claimed("VID_0B05&PID_19AF", UsbOwner.None) &&
+            !LampOutput.Claimed("VID_0B05&PID_0000", UsbOwner.Aura) &&
+            !LampOutput.Claimed("VID_0B05&PID_19", UsbOwner.Aura),
+            "LampArray excludes only matching Aura USB interfaces");
+        Require(!LampOutput.Claimed(@"\\?\HID#VID_1234&PID_5678#VID_0B05&PID_19AF&MI_00", UsbOwner.Aura) &&
+            !LampOutput.Claimed(@"\\?\HID#VID_048D&PID_57112#extra", UsbOwner.Fusion) &&
+            !LampOutput.Claimed(@"HID#VID_1038&PID_1838#fixture", UsbOwner.Fusion | UsbOwner.Aura) &&
+            LampOutput.Claimed(@"HID#VID_1038&PID_1838#fixture", UsbOwner.Steel) &&
+            UsbModel.Parse(@"HID#VID_1038&PID_1838#fixture") == null,
+            "LampArray ignores serial lookalikes, short ownership IDs never authorize a direct connection");
         Require(LampNative.ColorWord(new Rgb(0x12, 0x34, 0x56)) == 0x563412ff &&
             LampOutput.Category(1) == DeviceClass.Keyboard && LampOutput.Category(2) == DeviceClass.Mouse &&
             LampOutput.Category(7) == DeviceClass.Case && LampOutput.Category(255) == DeviceClass.Peripheral,
@@ -143,6 +195,13 @@ internal static class Checks
             HardwareSummary.DisplayName(first, sample, live) == "ENE DRAM  ·  0x71" &&
             HardwareSummary.DisplayName(second with { Name = "我的内存" }, inventory, live).StartsWith("我的内存"),
             "ENE labels distinguish controllers without guessing physical slots or overriding custom names");
+        var differentKit = inventory with { Memory = inventory.Memory.Select(m => m with
+            { Manufacturer = "Kingston", Part = "kit", MemoryType = 0x1A }).ToArray() };
+        var mixedKit = inventory with { Memory = [inventory.Memory[0], differentKit.Memory[1]] };
+        Require(HardwareSummary.DisplayName(first, differentKit, live) == "Kingston DDR4  ·  0x71" &&
+            HardwareSummary.DisplayName(second, mixedKit, live) == "ENE DRAM  ·  0x73" &&
+            HardwareSummary.DisplayName(first, inventory, live with { Devices = [first, first] }) == "ENE DRAM  ·  0x71",
+            "retail labels work across vendors and never infer a DIMM mapping for mixed or duplicate reports");
         Require(Session.EnabledHeaders(live, []).SequenceEqual([1, 3]) &&
             Session.EnabledHeaders(live, ["zone-a"]).SequenceEqual([3]) &&
             !Session.EnabledHeaders(live, [mainboard.Id]).Any(),
@@ -185,7 +244,7 @@ internal static class Checks
             new(ConnectionState.Unavailable, @"C:\Users\private\error.log", []), OutputKind.Auto, snapshot);
         var plain = OutputFactory.Compact ? "精简版" : "便携版";
         var absent = Extensions(missing);
-        Require(absent.Contains(plain) && absent.Contains("OpenRGB  ·  系统服务未安装  ·  未找到安装包") &&
+        Require(absent.Contains(plain) && absent.Contains("OpenRGB  ·  系统服务未安装  ·  可选兼容引擎未下载") &&
             absent.Contains("PawnIO  ·  驱动服务未安装  ·  未找到安装包") && absent.Contains("TRCC") &&
             !absent.Contains("private"), "fresh installations report missing packages separately from absent services");
         var cached = Extensions(missing with
@@ -395,6 +454,8 @@ internal static class Checks
 
     internal static void Run()
     {
+        CheckBusClock();
+        Task.Run(() => HandoffChecks.Run(Require)).GetAwaiter().GetResult();
         AuraChecks.Run(Require).GetAwaiter().GetResult();
         Performance.ExitDuringConnection(Require);
         Performance.TrayAnimation(Require);
@@ -407,6 +468,9 @@ internal static class Checks
         SnapshotChecks.Run();
         Require(true, "lighting conflict detection validates Windows process records and rejects partial snapshots");
         CheckSelection();
+        FusionChecks.Run(Require);
+        SteelChecks.Run(Require);
+        Task.Run(() => LampChecks.Run(Require)).GetAwaiter().GetResult();
         CheckNvidiaZones();
         ComponentChecks.Offline(Require);
         DiagnosticChecks.Run(Require);
@@ -534,7 +598,7 @@ internal static class Checks
             Arrange(window, 1100, 748);
             Require(!Find<Button>(window.ActivePage, "启动引擎").IsEnabled &&
                 !Find<Button>(window.ActivePage, "获取驱动").IsEnabled &&
-                !Find<CheckBox>(window.ActivePage, "随 Luma 启动扩展引擎").IsEnabled,
+                !Find<CheckBox>(window.ActivePage, "内存灯光直连").IsEnabled,
                 "preview cannot download, install or start a hardware engine");
             Find<Button>(window.ActivePage, "返回设备").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             window.Go(5);
@@ -574,6 +638,39 @@ internal static class Checks
         }
     }
 
+    private static void CheckBusClock()
+    {
+        int starts = 0, releases = 0;
+        var timer = new PawnWait(period => { starts++; return period == 1 && starts != 2 ? 0u : 97u; },
+            period => { if (period != 1) throw new InvalidOperationException(); releases++; return 0; });
+        timer.End(); // controller initialization does not request a period
+        timer.Begin();
+        for (int i = 0; i < 32; i++) timer.Transfer();
+        timer.End();
+        timer.End();
+        Require(PawnWait.Mode == 1 && starts == 1 && releases == 1 &&
+            timer.Last is { Transfers: 32, Precise: true, ElapsedMs: >= 0 },
+            "hybrid SMBus wait pairs one 1 ms request with one release for a complete batch");
+        var device = new LightDevice("ene-71", "private", "private", 8, DeviceClass.Memory) { MemoryTiming = timer };
+        var report = new DeviceReport(ConnectionState.Ready, "private", [device, device with { Id = "ene-73" }]);
+        string status = AdapterReport.LightValues(report);
+        Require(status.Contains("1 ms 计时请求成功") && status.Contains("上次传输 32 笔") &&
+            !status.Contains("private") && status.Split("混合等待").Length == 2,
+            "optional diagnostics show one bus sample across multiple modules without path or name");
+        timer.Begin();
+        timer.Transfer();
+        timer.End();
+        Require(releases == 1 && timer.Last is { Transfers: 1, Precise: false } &&
+            AdapterReport.LightValues(report).Contains("系统默认计时"),
+            "a rejected period request falls back without releasing another component's timer");
+        timer.Begin();
+        try { throw new OperationCanceledException(); }
+        catch (OperationCanceledException) { }
+        finally { timer.End(); }
+        Require(starts == 3 && releases == 2 && timer.Last.Transfers == 1,
+            "interrupted bus leases restore the period and keep the last nonempty transfer");
+    }
+
     internal static void Arrange(MainWindow window, int width, int height)
     {
         // An unshown Window does not have a native client rectangle. Pin the off-screen root so
@@ -595,7 +692,7 @@ internal static class Checks
             throw new InvalidOperationException($"Invalid offscreen layout {root.RenderSize} for {width}x{height}");
     }
 
-    private static T Find<T>(DependencyObject root, string name) where T : FrameworkElement =>
+    internal static T Find<T>(DependencyObject root, string name) where T : FrameworkElement =>
         Descendants(root).OfType<T>().First(control => AutomationProperties.GetName(control) == name);
 
     private static IEnumerable<DependencyObject> Descendants(DependencyObject root)

@@ -44,6 +44,18 @@ internal static class DiagnosticSnapshot
             OutputProblem.SdkMissing => "未检测到 Aura SDK",
             OutputProblem.SdkRegistration => "Aura SDK 注册不完整",
             OutputProblem.Rejected => "全部调色请求被拒绝",
+            OutputProblem.DriverMissing => "未安装 PawnIO 驱动",
+            OutputProblem.DriverStopped => "PawnIO 驱动未运行",
+            OutputProblem.DriverVersion => "PawnIO 用户组件校验失败",
+            OutputProblem.MemoryModule => "内置总线模块未通过校验或加载失败",
+            OutputProblem.MemoryAccess => "内存直连需要以管理员身份启动",
+            OutputProblem.MemoryBus => "内存灯控传输失败",
+            OutputProblem.MemoryUnsupported => "未匹配内存总线、固件或灯珠布局",
+            OutputProblem.MemoryReadback => "内存灯控缓冲区回读不一致",
+            OutputProblem.MemoryConflict => "内存总线忙或有其他灯控",
+            OutputProblem.Fusion => "RGB Fusion 或 GCC 正在运行",
+            OutputProblem.SteelSeries => "检测到 SteelSeries GG / Engine，接收器直连已暂停",
+            OutputProblem.ReceiverAsleep => "未收到接收器颜色确认，请唤醒鼠标后重新连接",
             _ => "操作失败"
         };
         text.Append($"  {stage}  ·  {problem}");
@@ -62,6 +74,14 @@ internal static class DiagnosticSnapshot
         if (session.IsPackaged) text.Append("商店版  ·  ");
         text.AppendLine(HardwareSummary.Mode(settings.Output));
         DiagnosticLog.Append(text, LogEvent.Connection(report));
+        text.AppendLine();
+        session.History.Append(text, session.DataFolder);
+        OutputHistory.AppendSettings(text, session.LegacyEngineRequested, settings.Excluded, report);
+        text.AppendLine($"输出设置  ·  Aura USB 每口 {settings.HeaderLeds} 颗  ·  色序 {settings.Order}" +
+            $"  ·  排除项 {settings.Excluded.Length}  ·  {(settings.OffOnExit ? "退出时关灯" : "退出时不发送关灯指令")}");
+        text.AppendLine($"自动化  ·  定时{(settings.ScheduleEnabled ? "开启" : "关闭")}" +
+            $"  ·  空闲{(settings.IdleEnabled ? $"{settings.IdleMinutes} 分钟后 {settings.IdleBrightness}%" : "关闭")}" +
+            $"  ·  {(settings.LockOff ? "锁屏时关灯" : "锁屏时保持原状")}");
         text.AppendLine().Append($"灯效  {Labels.EffectName(state.Scene.Effect)}  ·  亮度 {state.Level}%  ·  {Decision(state.Reason)}");
         if (state.Animated)
         {
@@ -90,10 +110,19 @@ internal static class DiagnosticSnapshot
         if (session.SaveProblem != null) text.AppendLine("配置  有未保存的更改");
         if (session.TrayWarning != null) text.AppendLine("托盘  图标不可用");
         if (session.Engine?.Running == true) text.AppendLine("Luma 扩展引擎  运行中");
-        if (settings.PreserveMsiBoard == true) text.AppendLine("主板策略  ·  由微星控制，跳过 OpenRGB 主板写入");
+        if (settings.PreserveMsiBoard == true || session.Engine?.PreservingMsi == true)
+            text.AppendLine("主板策略  ·  由微星控制，跳过 OpenRGB 主板写入");
         else if (settings.PreserveMsiBoard == false) text.AppendLine("主板策略  ·  已允许 OpenRGB 接管微星主板");
         else if (session.Engine?.Running == true) text.AppendLine("主板策略  ·  本次引擎默认跳过微星共用 USB 接口");
         if (settings.OpenRgbMemoryOnly && settings.Output == OutputKind.Auto) text.AppendLine("已允许 OpenRGB 仅接管内存");
+        if (!session.IsPackaged && settings.Output is OutputKind.Auto or OutputKind.Ene)
+        {
+            string policy = settings.Output == OutputKind.Ene ? "仅内存" : settings.DirectMemory switch
+            {
+                null => "自动匹配", true => "手动启用", false => "已关闭"
+            };
+            text.AppendLine($"内存直连  ·  {policy}  ·  {(PawnBus.Elevated ? "管理员" : "普通权限")}");
+        }
         AppendDevices(text, report, settings.Excluded);
         var face = settings.Screen.Face switch
         {
@@ -117,27 +146,48 @@ internal static class DiagnosticSnapshot
                 $"  ·  间隔 P95 {framesTiming.P95Ms:F1} ms  ·  USB 耗时 P95 {framesTiming.WriteP95Ms:F1} ms");
     }
 
+    // Both the default and expanded reports use the same order and local names.
+    // A skipped board may precede a connected one in the same category.
+    internal static void VisitDevices(DeviceReport report, Action<SourceStatus>? onSource,
+        Action<string, LightDevice, SkippedLight?, OutputKind?> onDevice)
+    {
+        int connected = 0, skipped = 0;
+        var groups = new Dictionary<DeviceClass, int>();
+        void Add(LightDevice light, SkippedLight? skip, OutputKind? kind)
+        {
+            int n = groups[light.Category] = groups.GetValueOrDefault(light.Category) + 1;
+            onDevice($"{HardwareSummary.Category(light.Category)} #{n}", light, skip, kind);
+        }
+        void NextSkipped(OutputKind? kind)
+        {
+            var item = report.Skipped[skipped++];
+            Add(item.Device, item, kind);
+        }
+        foreach (var source in report.Sources)
+        {
+            onSource?.Invoke(source);
+            for (int n = 0; n < source.Skipped && skipped < report.Skipped.Count; n++) NextSkipped(source.Kind);
+            for (int n = 0; n < source.Devices && connected < report.Devices.Count; n++)
+                Add(report.Devices[connected++], null, source.Kind);
+        }
+        while (connected < report.Devices.Count) Add(report.Devices[connected++], null, null);
+        while (skipped < report.Skipped.Count) NextSkipped(null);
+    }
+
     internal static void AppendDevices(StringBuilder text, DeviceReport report, string[] excluded)
     {
-        // Keep the full active and skipped list independent of the rolling event
-        // history. Use only short ordinals local to this snapshot for like devices.
-        int connected = 0, skipped = 0, shown = 0;
-        var groups = new Dictionary<DeviceClass, int>();
+        int shown = 0;
         void AddTiming(OutputActivity activity, string indent)
         {
             if (activity.Timing() is { } timing)
                 text.AppendLine($"{indent}最近 {timing.Count} 次动态输出  ·  间隔中位数 {timing.MedianMs:F1} ms" +
                     $"  ·  间隔 P95 {timing.P95Ms:F1} ms  ·  写入耗时 P95 {timing.WriteP95Ms:F1} ms");
         }
-        string Number(LightDevice light)
-        {
-            int n = groups[light.Category] = groups.GetValueOrDefault(light.Category) + 1;
-            return $"{HardwareSummary.Category(light.Category)} #{n}";
-        }
-        void AddDevice(LightDevice light, SkippedLight? skip)
+        void AddDevice(string label, LightDevice light, SkippedLight? skip, OutputKind? _)
         {
             if (++shown > 256) return;
-            text.Append($"  {Number(light)}  ·  ");
+            text.Append($"  {label}  ·  ");
+            if (light.ArgbPort is >= 1 and <= 4) text.Append($"ARGB 接口 {light.ArgbPort}  ·  ");
             if (skip != null)
             {
                 text.Append("跳过  ·  ").Append(SkippedLight.Explain(skip.Cause, skip.Code));
@@ -145,7 +195,7 @@ internal static class DiagnosticSnapshot
             }
             else
             {
-                text.Append(excluded.Contains(light.Id) ? "已单独关闭" : "已启用");
+                text.Append(ZoneSelection.Muted(light.Id, excluded) ? "已单独关闭" : "已启用");
                 if (light.LedCount > 0) text.Append($"  ·  {light.LedCount} 颗灯珠");
                 if (light.UniformColor) text.Append($"  ·  统一调色（模式间隔 {OpenRgbOutput.ModeIntervalMs} ms）");
                 if (light.Sections.Length > 0)
@@ -160,6 +210,8 @@ internal static class DiagnosticSnapshot
             if (skip == null && light.Delivery is { } sent) text.Append($"  ·  写入 {sent.Writes} 次");
             text.AppendLine();
             if (skip == null && light.Delivery is { } delivery) AddTiming(delivery, "    ");
+            if (skip == null && light.Cadence is { PeriodMs: > 0 } cadence)
+                text.AppendLine($"    实测传输建议间隔 {cadence.PeriodMs} ms");
             if (light.Headers.Length > 0)
             {
                 text.Append("    灯口长度  ").AppendLine(string.Join("  ·  ", light.Headers.Select(h =>
@@ -169,44 +221,43 @@ internal static class DiagnosticSnapshot
             int other = light.UnconfiguredZones - light.Headers.Count(h => h.Count == 0);
             if (other > 0 && skip == null) text.AppendLine($"    另有 {other} 个灯区长度为 0，请核对 OpenRGB 灯珠数。");
         }
-        foreach (var source in report.Sources)
+        void AddSource(SourceStatus source)
         {
             text.AppendLine();
             DiagnosticLog.Append(text, LogEvent.Transport(source));
             text.AppendLine();
+            if (source is { Kind: OutputKind.Ene, State: ConnectionState.Ready, Devices: > 0, Activity.Writes: > 0 })
+                text.AppendLine($"  ENE  ·  已核对 {source.Devices} 个内存灯区的首帧缓冲区" +
+                    (report.Devices.Any(d => d.Id == "ene-77") ? "  ·  共享地址" : ""));
             if (source.Activity is { } activity)
             {
                 if (activity.Writes is > 0 and var writes)
                     text.Append($"  输出完成 {writes} 次  ·  上次完成于 {activity.SinceWriteMs / 1000.0:0.0} 秒前");
                 if (activity.Failures is > 0 and var failures) text.Append($"  连接或输出失败 {failures} 次");
                 text.AppendLine();
+                if (activity.ConnectTime is { } connectedIn)
+                {
+                    text.Append($"  最近连接耗时 {connectedIn.TotalMilliseconds:F1} ms");
+                    if (activity.FirstWriteTime is { } first)
+                        text.Append($"  ·  首帧写入 {first.TotalMilliseconds:F1} ms");
+                    text.AppendLine();
+                }
                 AddTiming(activity, "  ");
             }
-            for (int n = 0; n < source.Skipped && skipped < report.Skipped.Count; n++)
-            {
-                var item = report.Skipped[skipped++];
-                AddDevice(item.Device, item);
-            }
-            for (int n = 0; n < source.Devices && connected < report.Devices.Count; n++)
-                AddDevice(report.Devices[connected++], null);
         }
-        while (connected < report.Devices.Count) AddDevice(report.Devices[connected++], null);
-        while (skipped < report.Skipped.Count)
-        {
-            var item = report.Skipped[skipped++];
-            AddDevice(item.Device, item);
-        }
+        VisitDevices(report, AddSource, AddDevice);
         if (shown > 256) text.AppendLine($"  另有 {shown - 256} 项未展开");
     }
 
     internal static string WithEnvironment(string log, Inventory? machine, HardwareSummary.Background? background,
-        DeviceReport? report = null)
+        DeviceReport? report = null, Preferences? settings = null, bool packaged = false)
     {
         var text = new StringBuilder(log).AppendLine().AppendLine().AppendLine("系统检测");
         if (background is { Engine: not null, Driver: not null })
             text.AppendLine($"最近组件检查  ·  {HardwareSummary.Edition(background)}")
-                .AppendLine("  OpenRGB" + HardwareSummary.PackageLabel(background.Engine))
+                .AppendLine("  OpenRGB" + HardwareSummary.EngineLabel(background.Engine))
                 .AppendLine("  PawnIO" + HardwareSummary.PackageLabel(background.Driver));
+        if (machine != null) AdapterReport.Requirements(text, machine, background, report, settings, packaged);
         if (machine != null)
         {
             if (machine.Memory.Length != 0 || machine.Adapters.Length != 0 || machine.Board.Length != 0)
@@ -227,6 +278,7 @@ internal static class DiagnosticSnapshot
         if (background == null) return text.Append("灯控程序与服务状态暂不可读").ToString();
         text.Append("OpenRGB 服务  ").Append(HardwareSummary.ServiceLabel(background.OpenRgbService))
             .Append("  ·  PawnIO  ").AppendLine(HardwareSummary.ServiceLabel(background.PawnService));
+        background.Evidence?.Append(text);
         if (background.Controllers is { } apps)
         {
             var running = new List<string>();
@@ -234,6 +286,7 @@ internal static class DiagnosticSnapshot
             if (apps.OpenRgb) running.Add("OpenRGB");
             if (apps.IGame) running.Add("iGame Center");
             if (apps.MysticLight) running.Add("MSI Mystic Light");
+            if (apps.Fusion) running.Add("技嘉 RGB Fusion / GCC");
             if (apps.SteelSeries) running.Add("SteelSeries GG / Engine");
             if (apps.Lighting) running.Add(apps.IdleGroup ? "ASUS LightingService（同步组已关）" : "ASUS LightingService");
             if (background.Trcc) running.Add("TRCC");

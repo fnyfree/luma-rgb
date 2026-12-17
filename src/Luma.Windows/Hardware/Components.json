@@ -6,13 +6,6 @@
     "Hash": "A4CE48A5E1532750AD4F5248424D42F7F2C710775CEE88DB070CCDB63C549CAA",
     "Url": "https://codeberg.org/OpenRGB/OpenRGB/releases/download/release_1.1/OpenRGB_1.1_Windows_64_8e16de2.msi"
   },
-  "Driver": {
-    "Name": "PawnIO_setup.exe",
-    "Version": "2.2.0",
-    "Size": 3410960,
-    "Hash": "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032",
-    "Url": "https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe"
-  },
   "Files": {
     "OpenRGB00": {
       "Path": "OpenRGB.exe",

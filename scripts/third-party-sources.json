@@ -1,17 +1,5 @@
 [
   {
-    "Name": "OpenRGB-release_1.1.tar.gz",
-    "Size": 15314733,
-    "Hash": "5983CD8DAF5FD0D56C83E3D0699BDB7429A69702D7147F8883A27C252DCC367D",
-    "Url": "https://codeload.github.com/CalcProgrammer1/OpenRGB/tar.gz/refs/tags/release_1.1"
-  },
-  {
-    "Name": "PawnIOLib-aef64eb.tar.gz",
-    "Size": 16233,
-    "Hash": "5702D018CDD056513927B1C128C4550404328BFE77110E73A6CC12FAA271CCA9",
-    "Url": "https://codeload.github.com/namazso/PawnIOLib/tar.gz/aef64eb8810d93791dd24d8c318db2e3b119b264"
-  },
-  {
     "Name": "PawnIO-2.2.0.tar.gz",
     "Size": 88431,
     "Hash": "680272355562E3F3B450C4BE78E33863EBB2B7811356C28CB032DC7E6DDF44F7",
@@ -28,29 +16,5 @@
     "Size": 1018482,
     "Hash": "AFE6EC8B43189376107D860D9BA875A0D481DBC2A5A5E965D6232D6CE267CC4A",
     "Url": "https://codeload.github.com/namazso/PawnIO.Modules/tar.gz/refs/tags/0.2.11"
-  },
-  {
-    "Name": "libusb-1.0.27.tar.gz",
-    "Size": 404164,
-    "Hash": "E8F18A7A36ECBB11FB820BD71540350D8F61BCD9DB0D2E8C18A6FB80B214A3DE",
-    "Url": "https://codeload.github.com/libusb/libusb/tar.gz/refs/tags/v1.0.27"
-  },
-  {
-    "Name": "hidapi-hotplug-0.15.0.tar.gz",
-    "Size": 389867,
-    "Hash": "F710A750F008A2D5E875D789739B85E9719E78B7847DB701EE2ED84A04DEC493",
-    "Url": "https://gitlab.com/OpenRGBDevelopers/hidapi-hotplug/-/archive/hidapi-hotplug-0.15.0/hidapi-hotplug-hidapi-hotplug-0.15.0.tar.gz"
-  },
-  {
-    "Name": "qtbase-everywhere-src-6.8.3.tar.xz",
-    "Size": 48426536,
-    "Hash": "56001B905601BB9023D399F3BA780D7FA940F3E4861E496A7C490331F49E0B80",
-    "Url": "https://download.qt.io/archive/qt/6.8/6.8.3/submodules/qtbase-everywhere-src-6.8.3.tar.xz"
-  },
-  {
-    "Name": "qt5compat-everywhere-src-6.8.3.tar.xz",
-    "Size": 14634168,
-    "Hash": "54B9C84BFF34B423DD8C472862CE1009753FF505E418B4EF33907416DA16B82E",
-    "Url": "https://download.qt.io/archive/qt/6.8/6.8.3/submodules/qt5compat-everywhere-src-6.8.3.tar.xz"
   }
 ]

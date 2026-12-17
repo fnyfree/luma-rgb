@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 namespace Luma.Core;
 
 public enum Effect { Solid, Breathe, Fade, Spectrum }
-public enum OutputKind { Auto, Aura, AuraSdk, Colorful, Nvidia, OpenRgb, Windows, Preview }
+public enum OutputKind { Auto, Aura, AuraSdk, Colorful, Nvidia, OpenRgb, Windows, Preview, Ene, Fusion, SteelSeries, AuraAddressable }
 public enum Appearance { System, Light, Dark }
 public enum ColorOrder { RGB, GRB, BRG, BGR, RBG, GBR }
 public enum ScreenFace { Monitor, Clock, Picture, Motion }
@@ -101,6 +101,12 @@ public sealed record Preferences
     [JsonRequired] public OutputKind Output { get; init; } = OutputKind.Auto;
     public int SdkPort { get; init; } = 6742;
     public bool OpenRgbMemoryOnly { get; init; }
+    // Automatic discovery is by controller capabilities, never a retail SKU.
+    // False opts out of probing the primary SMBus even when elevated.
+    public bool? DirectMemory { get; init; }
+    public bool DirectFusion { get; init; }
+    public bool DirectAddressable { get; init; }
+    public bool DirectSteelSeries { get; init; }
     // Auto protects a fresh companion's zero-length Mystic Light 761 layout.
     // An existing SDK can already have a working layout, so keep its previous policy.
     public bool? PreserveMsiBoard { get; init; }
@@ -148,6 +154,7 @@ public sealed record Preferences
                 || (rule.PresetId is Guid id && !ids.Contains(id)))
                 throw new InvalidDataException("定时规则无效或引用的场景不存在。");
         }
-        return this;
+        // Accept old profiles without ever relaunching the optional companion.
+        return StartHardwareEngine ? this with { StartHardwareEngine = false } : this;
     }
 }

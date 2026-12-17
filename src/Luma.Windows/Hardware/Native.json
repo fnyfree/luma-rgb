@@ -1,0 +1,31 @@
+{
+  "Driver": {
+    "Name": "PawnIO_setup.exe",
+    "Version": "2.2.0",
+    "Size": 3410960,
+    "Hash": "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032",
+    "Url": "https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe"
+  },
+  "Library": {
+    "Path": "PawnIOLib.dll",
+    "Size": 39248,
+    "Hash": "D71F62627D66983BB9F5B1C269F27BCD8C1B8A46E794377A6330F84C198F4443"
+  },
+  "ModuleRelease": {
+    "Version": "0.2.11",
+    "Url": "https://github.com/namazso/PawnIO.Modules/releases/download/0.2.11/release_0_2_11.zip",
+    "Hash": "43608CB89BC84247FEF1368A139013F7D043E17DB6D6C8DFC9B46BF0905A81F4"
+  },
+  "Modules": [
+    {
+      "Path": "SmbusPIIX4.bin",
+      "Size": 42404,
+      "Hash": "91F9B4B1C39E3D399CE48477A89D8F6BD3E58A2241064A4DAEC3A1513DFF56E5"
+    },
+    {
+      "Path": "SmbusI801.bin",
+      "Size": 55540,
+      "Hash": "A0F7D066E7EFDA28C0E754C1F52DBD8DC280D388BA8575B514A80CB67490530C"
+    }
+  ]
+}

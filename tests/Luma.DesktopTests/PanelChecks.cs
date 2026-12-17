@@ -40,6 +40,16 @@ internal static class PanelChecks
         var view = new Session(remote, hello);
         if (view.IsPreviewSession || !view.HasScreen || view.DataFolder != packet.Folder)
             throw new Exception("View started with incorrect capabilities.");
+        view.Downloading = true;
+        host.Send(new(PanelOp.CheckHandoff, 17));
+        view.Receive(await client.Receive(ct));
+        if (await host.Receive(ct) is not { Op: PanelOp.BusyHandoff, Number: 17 })
+            throw new Exception("Panel allowed replacement during a download.");
+        view.Downloading = false;
+        host.Send(new(PanelOp.CheckHandoff, 18));
+        view.Receive(await client.Receive(ct));
+        if (await host.Receive(ct) is not { Op: PanelOp.ReadyHandoff, Number: 18 })
+            throw new Exception("Idle panel did not release for an update.");
         var failure = LogEvent.Failure(LogArea.PawnIoDownload, new UnauthorizedAccessException("secret username"));
         view.Record(failure);
         var logMessage = await host.Receive(ct);
@@ -54,6 +64,24 @@ internal static class PanelChecks
         view.Receive(await client.Receive(ct));
         if (await reading != log.Format() || log.Format().Contains("secret"))
             throw new Exception("Did not receive the anonymous diagnostic snapshot.");
+        var expanded = view.ReadOutputValuesAsync();
+        var optIn = await host.Receive(ct);
+        if (optIn.Op != PanelOp.ReadOutputValues || optIn.Text != null)
+            throw new Exception("Adapter values need an explicit, separate request.");
+        try { await view.ReadLogAsync(); throw new Exception("Normal log received expanded values."); }
+        catch (TimeoutException) { }
+        view.Receive(new(PanelOp.ReadLog, optIn.Number, "stale"));
+        if (expanded.IsCompleted) throw new Exception("Incorrect operation matched the request.");
+        var displayPort = new HidShape(0xFF06, 1, 37, 513, 9);
+        host.Send(new(PanelOp.ReadOutputValues, optIn.Number, "#114488") { DisplayHid = displayPort });
+        view.Receive(await client.Receive(ct));
+        if (await expanded != "#114488" || view.DisplayHid != displayPort) throw new Exception("Missing opt-in values.");
+        var fresh = view.ReadLogAsync();
+        var next = await host.Receive(ct);
+        view.Receive(new(PanelOp.ReadOutputValues, next.Number, "#114488"));
+        if (view.DisplayHid != null) throw new Exception("Opt-in display descriptor leaked into a normal log.");
+        view.Receive(new(PanelOp.ReadLog, next.Number, log.Format()));
+        if (await fresh != log.Format()) throw new Exception("Late response appeared in a normal log.");
         view.TestHeaders(true);
         if (await host.Receive(ct) is not { Op: PanelOp.HeaderTest, Number: 1, Settings: null })
             throw new Exception("Header test must be a transient command.");
@@ -137,9 +165,9 @@ internal static class PanelChecks
         var action = remote.StartAsync();
         if (!remote.Busy || (await host.Receive(ct)).Op != PanelOp.StartEngine)
             throw new Exception("Background engine command not delivered.");
-        view.Receive(new(PanelOp.EngineDone) { Engine = new(false, false, true, "ready") });
+        view.Receive(new(PanelOp.EngineDone) { Engine = new(false, false, true, "ready", true) });
         await action.WaitAsync(ct);
-        if (!remote.Running || remote.Busy) throw new Exception("Engine status lost.");
+        if (!remote.Running || remote.Busy || !remote.PreservingMsi) throw new Exception("Engine status lost.");
         await view.DisposeAsync();
         if ((await host.Receive(ct)).Op != PanelOp.Save) throw new Exception("Expected a final save.");
     }

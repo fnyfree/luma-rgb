@@ -10,6 +10,7 @@ internal interface IHardwareEngine
     bool Busy { get; }
     bool Installing { get; }
     bool Running { get; }
+    bool PreservingMsi { get; }
     string? Status { get; }
     ComponentStore Store { get; }
     Task StartAsync();
@@ -28,6 +29,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
     public bool Busy => _pending != null;
     public bool Installing { get; private set; }
     public bool Running => _owned != null;
+    public bool PreservingMsi => _owned?.PreservingMsi == true;
     public string? Status { get; private set; }
     public ComponentStore Store => new(AppContext.BaseDirectory, session.DataFolder!);
     public event Action? Changed;
@@ -56,10 +58,28 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
         }
     }
 
-    private static void CheckCurrent(int port, bool afterPause)
+    // Scanning can change the device before the SDK lists it. Protect active
+    // vendor controllers in the temporary profile, or decline the scan.
+    internal static bool? ScanPolicy(OutputFactory.EnvironmentState other, bool? preserveMsi)
     {
-        if (Blocked(OutputFactory.Inspect(), afterPause && AuraSdkOutput.InUse) is { } conflict) throw conflict;
+        if (other.Fusion) throw new DeviceBusyException("扩展扫描前请先退出 RGB Fusion 或 GCC。", OutputProblem.Fusion);
+        if (other.SteelSeries) throw new DeviceBusyException("扩展扫描前请先退出 SteelSeries GG 和 Engine。", OutputProblem.SteelSeries);
+        if (!other.MysticLight) return preserveMsi;
+        if (preserveMsi == false)
+            throw new DeviceBusyException("请先开启「由微星控制主板灯光」，或退出 Mystic Light。");
+        return true;
+    }
+
+    internal static bool CanReserveAura(AuraInterface device) =>
+        AuraProtocol.Supported(device.Product) && device.Compatible;
+
+    private static bool? CheckCurrent(int port, bool afterPause, bool? preserveMsi)
+    {
+        var other = OutputFactory.Inspect();
+        if (Blocked(other, afterPause && AuraSdkOutput.InUse) is { } conflict) throw conflict;
+        var policy = ScanPolicy(other, preserveMsi);
         CheckPort(port);
+        return policy;
     }
 
     public Task StartAsync() => Request(true);
@@ -68,6 +88,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
 
     public Task InstallAsync(ComponentPackage package)
     {
+        if (package != ComponentStore.Driver) throw new InvalidDataException("仅支持安装 PawnIO 驱动。");
         if (_closing || Busy || Running || session.ChangingHeaders) return _operation;
         _pending = new CancellationTokenSource();
         Installing = true;
@@ -77,7 +98,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
     private async Task ShowSetupAsync(ComponentPackage package, CancellationTokenSource source)
     {
         var token = source.Token;
-        var area = package == ComponentStore.Engine ? LogArea.OpenRgbSetup : LogArea.PawnIoSetup;
+        const LogArea area = LogArea.PawnIoSetup;
         session.Record(new(area, LogState.Start));
         try
         {
@@ -132,29 +153,31 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
         {
             if (start)
             {
+                if (PawnBus.Elevated) throw new DeviceBusyException("仅可在普通权限下启动临时兼容引擎。");
                 session.Record(new(LogArea.Engine, LogState.Start));
                 int port = session.Settings.SdkPort;
                 bool? preserveMsi = session.Settings.PreserveMsiBoard;
-                if (session.Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb))
+                var output = session.Settings.Output;
+                if (output is not (OutputKind.Auto or OutputKind.OpenRgb))
                     throw new DeviceBusyException("先把输出方式切换为「自动连接」或「OpenRGB SDK」。");
                 Show("正在校验本机扩展组件…");
                 var store = Store;
                 stage = LogArea.Extract;
-                string path = await Task.Run(() =>
+                var (path, policy) = await Task.Run(() =>
                 {
-                    CheckCurrent(port, false);
-                    return store.Prepare(token);
+                    var policy = CheckCurrent(port, false, preserveMsi);
+                    return (store.Prepare(token), policy);
                 }, token);
                 session.Record(new(stage, LogState.Ok));
                 stage = LogArea.Engine;
-                var reserveAura = session.Settings.Output == OutputKind.Auto &&
+                var reserveAura = output == OutputKind.Auto &&
                     (session.Report.Sources.Any(s => s.Kind == OutputKind.Aura && s.State == ConnectionState.Ready)
                     || (session.Report.State == ConnectionState.Searching &&
-                        await Task.Run(() => AuraHid.Enumerate().Any(d => d.Compatible && d.Product == 0x19AF), token)));
+                        await Task.Run(() => AuraHid.Enumerate().Any(CanReserveAura), token)));
                 using var gate = await router.PauseAsync("正在移交灯光控制权…", token);
                 token.ThrowIfCancellationRequested();
                 if (session.Settings.SdkPort != port || session.Settings.PreserveMsiBoard != preserveMsi ||
-                    session.Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb))
+                    session.Settings.Output != output)
                     throw new DeviceBusyException("输出方式已改变，取消本次启动。");
                 Show("正在查找更多设备，可随时取消…");
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -164,7 +187,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                 LogEvent[]? lastProbe = null;
                 try
                 {
-                    _owned = await Task.Run(() => StartAndInspectAsync(path, port, reserveAura, preserveMsi, timeout.Token,
+                    _owned = await Task.Run(() => StartAndInspectAsync(path, port, reserveAura, policy, timeout.Token,
                         events => lastProbe = events), token);
                 }
                 finally
@@ -175,6 +198,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                 outputs.ReserveAuraFor(reserveAura ? _owned.Id : 0);
                 session.Record(new(LogArea.Engine, LogState.Ok));
                 Show($"已在本机端口 {port} 启动。" + (reserveAura ? "已为华硕主板保留 USB 直连。" : "") +
+                    (PreservingMsi && preserveMsi == null ? "本次已跳过微星主板。" : "") +
                     "完全退出 Luma 时一并关闭。");
             }
             else
@@ -214,7 +238,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
     private static async Task<OwnedEngine> StartAndInspectAsync(string path, int port, bool reserveAura, bool? preserveMsi,
         CancellationToken token, Action<LogEvent[]> observe)
     {
-        CheckCurrent(port, true);
+        preserveMsi = CheckCurrent(port, true, preserveMsi);
         var engine = OwnedEngine.Start(path, port, token, reserveAura: reserveAura, preserveMsi: preserveMsi);
         try
         {

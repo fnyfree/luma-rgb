@@ -101,6 +101,8 @@ public sealed class SettingsStore
     public string FilePath => Path.Combine(Folder, "settings.json");
     public bool IsFallback => Folder != _folders[0];
     public bool HasData { get; private set; }
+    // A migration hint from the selected file only, never used to start a process.
+    internal bool LegacyEngineRequested { get; private set; }
 
     public SettingsStore(string folder, params string[] alternatives)
     {
@@ -119,7 +121,7 @@ public sealed class SettingsStore
             Profile(Environment.SpecialFolder.ApplicationData), Path.Combine(AppContext.BaseDirectory, "Data"));
     }
 
-    private readonly record struct Candidate(string Folder, string Path, bool Backup, DateTime Written);
+    private readonly record struct Candidate(string Folder, string Path, bool Backup, DateTime Written, bool LegacyEngine);
 
     // Reads one file. An absent file returns no candidate and stays silent; a damaged
     // or unreadable one marks its directory, records its write time and lets the caller
@@ -148,7 +150,7 @@ public sealed class SettingsStore
         {
             var saved = JsonSerializer.Deserialize<Preferences>(bytes, JsonFormat.Options)
                 ?? throw new InvalidDataException();
-            return (new(folder, path, backup, written), saved.Validate());
+            return (new(folder, path, backup, written, saved.StartHardwareEngine), saved.Validate());
         }
         catch (Exception e) when (e is JsonException or InvalidDataException)
         {
@@ -161,6 +163,7 @@ public sealed class SettingsStore
     public LoadResult Load()
     {
         HasData = false;
+        LegacyEngineRequested = false;
         _invalid.Clear();
         // A directory speaks through its main file first: only when the main cannot be
         // read or parsed does the same directory's backup step in. A 1.2.5 upgrade can
@@ -182,6 +185,7 @@ public sealed class SettingsStore
         if (best is { } winner && loaded is { } restored)
         {
             Folder = winner.Folder;
+            LegacyEngineRequested = winner.LegacyEngine;
             if (winner.Backup) _invalid.Add(winner.Folder);
             // Announce a recovery only when a fallback really happened: a file that would
             // have outranked the winner is damaged. A stale broken copy beside a healthy,

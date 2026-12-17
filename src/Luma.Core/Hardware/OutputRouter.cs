@@ -2,6 +2,23 @@ using System.Threading.Channels;
 
 namespace Luma.Core.Hardware;
 
+// One source of truth for the collections that must be released by
+// LampArray before an independent USB transport can take ownership.
+[Flags]
+internal enum UsbOwner { None = 0, Aura = 1, Fusion = 2, Steel = 4, Addressable = 8 }
+
+internal static class UsbOwnership
+{
+    internal static UsbOwner ClaimedBy(this OutputKind kind) => kind switch
+    {
+        OutputKind.Aura => UsbOwner.Aura,
+        OutputKind.Fusion => UsbOwner.Fusion,
+        OutputKind.SteelSeries => UsbOwner.Steel,
+        OutputKind.AuraAddressable => UsbOwner.Addressable,
+        _ => UsbOwner.None
+    };
+}
+
 public sealed record OutputPlan(OutputKind[] Kinds, DeviceReport? Idle = null)
 {
     public static OutputPlan Paused(string reason, OutputFault? fault = null) =>
@@ -39,14 +56,15 @@ public sealed class OutputRouter : IAsyncDisposable
     private readonly object _sync = new();
     private readonly object _input = new();
     private Frame? _latest;
-    // The common case is a single SDK or USB worker. While the plan stays
-    // current, enqueue directly into that worker's bounded queue. Never run
-    // hardware or conflict detection on the producer's thread.
-    private readonly record struct RouteCache(Preferences Input, OutputWorker Worker, Preferences Target,
-        DateTimeOffset Recheck);
+    // Reuse a snapshot of ALL current destinations. Between plan checks, an
+    // animation tick fans out directly to their independent bounded queues.
+    // No discovery or hardware work runs on the producer's thread.
+    private readonly record struct Destination(OutputWorker Worker, Preferences Target);
+    private readonly record struct RouteCache(Preferences Input, Destination[] Outputs, DateTimeOffset Recheck);
     private RouteCache? _stable;
     private volatile OutputWorker? _sdkWorker;
-    public bool NeedsRepeat => _sdkWorker?.ModeDue == true;
+    private volatile OutputWorker? _windowsWorker;
+    public bool NeedsRepeat => _sdkWorker?.ModeDue == true || _windowsWorker?.ModeDue == true;
     private Pause? _pause;
     private bool _closed;
     private long _generation;
@@ -75,7 +93,8 @@ public sealed class OutputRouter : IAsyncDisposable
                 var remaining = route.Recheck - _time.GetUtcNow();
                 if (remaining > TimeSpan.Zero && remaining <= TimeSpan.FromSeconds(5))
                 {
-                    route.Worker.Send(route.Target, color, intent: frame.Intent, animation: animation);
+                    foreach (var destination in route.Outputs)
+                        destination.Worker.Send(destination.Target, color, intent: frame.Intent, animation: animation);
                     return;
                 }
             }
@@ -149,14 +168,25 @@ public sealed class OutputRouter : IAsyncDisposable
             Fault = null, SdkVersion = 0, Activity = null });
     }
 
-    private async Task Route(OutputPlan plan)
+    private async Task<bool> Route(OutputPlan plan)
     {
         var removed = _active.Keys.Except(plan.Kinds).ToArray();
         var added = plan.Kinds.Except(_active.Keys).ToArray();
+        // A surviving LampArray writer may still hold a device now reserved for
+        // native USB. Return its leases before any new writer is connected.
+        static bool ChangesFilter(OutputKind k) => k.ClaimedBy() != UsbOwner.None;
+        bool renewWindows = _active.ContainsKey(OutputKind.Windows) && plan.Kinds.Contains(OutputKind.Windows) &&
+            (removed.Any(ChangesFilter) || added.Any(ChangesFilter));
+        if (renewWindows)
+        {
+            removed = [.. removed, OutputKind.Windows];
+            added = [.. added, OutputKind.Windows];
+        }
         lock (_sync)
         {
             foreach (var key in removed) _reports.Remove(key);
-            foreach (var key in added) _reports.Add(key, DeviceReport.Searching);
+            foreach (var key in added)
+                if (!(renewWindows && key == OutputKind.Windows)) _reports.Add(key, DeviceReport.Searching);
             if (_reports.Count == 0) _publish(plan.Idle ?? DeviceReport.Searching);
             else if (removed.Length != 0 || added.Length != 0) PublishCombined();
         }
@@ -180,11 +210,17 @@ public sealed class OutputRouter : IAsyncDisposable
                 finally { lock (_sync) _active.Remove(leaving.key); }
             })).ConfigureAwait(false);
         }
+        if (renewWindows)
+        {
+            lock (_sync) _reports.Add(OutputKind.Windows, DeviceReport.Searching);
+        }
         if (_factory is IOutputPlanner planner) planner.Activate(plan);
         foreach (var key in added)
             _active.Add(key, new OutputWorker(_factory, report => Report(key, report), _time,
                 intent => intent == Interlocked.Read(ref _intent)));
         _sdkWorker = _active.GetValueOrDefault(OutputKind.OpenRgb);
+        _windowsWorker = _active.GetValueOrDefault(OutputKind.Windows);
+        return added.Length != 0 || removed.Length != 0;
     }
 
     // A worker's pump can surface teardown errors the worker itself cannot predict: a native
@@ -204,7 +240,7 @@ public sealed class OutputRouter : IAsyncDisposable
         long generation = -1;
         bool pendingRefresh = false;
         Preferences? cached = null;
-        var targets = new Dictionary<OutputKind, Preferences>();
+        Destination[] targets = [];
         try
         {
             await foreach (var frame in _frames.Reader.ReadAllAsync().ConfigureAwait(false))
@@ -216,6 +252,8 @@ public sealed class OutputRouter : IAsyncDisposable
                     if (!pause.Drained.Task.IsCompleted || _active.Count != 0)
                     {
                         await Route(pause.Plan).ConfigureAwait(false);
+                        cached = null;
+                        targets = [];
                         pause.Drained.TrySetResult();
                     }
                     continue;
@@ -236,7 +274,7 @@ public sealed class OutputRouter : IAsyncDisposable
                         plan = OutputPlan.Paused(e.Message, OutputFault.From(e, OutputStage.Routing, 1));
                     }
                     check = now.AddSeconds(plan.Idle?.State == ConnectionState.Paused ? 1 : 3);
-                    await Route(plan).ConfigureAwait(false);
+                    if (await Route(plan).ConfigureAwait(false)) cached = null;
                     // A changing animation must not restart a slow device scan on every
                     // frame. Remember the scan and forward its refresh to the newest frame.
                     previous = settings.Output;
@@ -247,23 +285,25 @@ public sealed class OutputRouter : IAsyncDisposable
                 if (!ReferenceEquals(cached, settings))
                 {
                     cached = settings;
-                    targets.Clear();
+                    targets = new Destination[_active.Count];
+                    int index = 0;
+                    foreach (var (kind, worker) in _active)
+                        targets[index++] = new(worker, settings.Output == kind ? settings : settings with { Output = kind });
                 }
-                foreach (var (kind, worker) in _active)
+                foreach (var (worker, target) in targets)
                 {
-                    if (!targets.TryGetValue(kind, out var target))
-                        targets[kind] = target = settings.Output == kind ? settings : settings with { Output = kind };
                     worker.Send(target, frame.Color, pendingRefresh, frame.Intent,
-                        kind is OutputKind.Aura or OutputKind.OpenRgb ? frame.Phase : HeaderPhase.None, frame.Animation);
-                    if (_active.Count == 1 && frame.Phase == HeaderPhase.None)
+                        target.Output is OutputKind.Aura or OutputKind.AuraAddressable or OutputKind.OpenRgb
+                            ? frame.Phase : HeaderPhase.None, frame.Animation);
+                }
+                if (targets.Length > 0 && frame.Phase == HeaderPhase.None)
+                {
+                    lock (_input)
                     {
-                        lock (_input)
-                        {
-                            // A queued newer intent must never be overtaken by a
-                            // cached frame, including during a slow device scan.
-                            if (!_closed && _pause == null && _latest?.Intent == frame.Intent)
-                                _stable = new(settings, worker, target, check);
-                        }
+                        // Publish the snapshot only after every queue has received
+                        // this intent. A newer pending frame always wins.
+                        if (!_closed && _pause == null && _latest?.Intent == frame.Intent)
+                            _stable = new(settings, targets, check);
                     }
                 }
                 pendingRefresh = false;

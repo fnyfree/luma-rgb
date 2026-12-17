@@ -1,15 +1,33 @@
 using Luma.Core.Hardware;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Luma.Windows.Hardware;
 
-internal sealed class LampOutput : ILightOutput
+internal interface ILampEndpoint : IDisposable
 {
-    private readonly List<LampNative.Lamp> _arrays = [];
+    bool Ready { get; }
+    void Paint(Rgb color);
+}
+
+internal sealed class LampOutput : IAnimatedOutput
+{
+    bool ILightOutput.ReuseWriteDeadline => true;
+    private sealed class Target(ILampEndpoint array, int interval)
+    {
+        internal readonly ILampEndpoint Array = array;
+        internal readonly int Interval = interval;
+        internal Rgb? Last;
+        internal long Next;
+    }
+
+    private readonly List<Target> _arrays = [];
     private readonly List<LightDevice> _devices = [];
+    private readonly TransferCadence _cadence = new();
     private readonly List<SkippedLight> _skipped = [];
-    private long _next;
-    private int _interval;
+    internal Func<long> Clock { get; init; } = static () => IAnimatedOutput.ClockMs;
+    public long PendingAt { get; private set; }
+    public bool NeedsWrite => PendingAt != 0;
 
     public IReadOnlyList<LightDevice> Devices => _devices;
     public IReadOnlyList<SkippedLight> Skipped => _skipped;
@@ -22,27 +40,28 @@ internal sealed class LampOutput : ILightOutput
             try
             {
                 using var scope = new LampNative.Apartment();
-                return _arrays.All(a => a.Ready);
+                return _arrays.All(a => a.Array.Ready);
             }
             catch (COMException) { return false; }
         }
     }
 
-    internal static bool IsAura(string id)
-    {
-        const string marker = "VID_0B05&PID_";
-        var start = id.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-        if (start < 0 || id.Length < start + marker.Length + 4) return false;
-        return ushort.TryParse(id.AsSpan(start + marker.Length, 4), System.Globalization.NumberStyles.HexNumber,
-            null, out var product) && AuraProtocol.Supported(product);
-    }
+    internal static bool Claimed(string path, UsbOwner owners) => owners != UsbOwner.None &&
+        (owners & (UsbModel.Lamp(path) switch
+        {
+            { Vendor: AuraProtocol.Vendor, Product: var pid } =>
+                AuraProtocol.Addressable(pid) ? UsbOwner.Addressable : UsbOwner.Aura,
+            { Vendor: FusionProtocol.Vendor } => UsbOwner.Fusion,
+            { Vendor: 0x1038, Product: var pid } when SteelSeriesUsb.Direct(pid) => UsbOwner.Steel,
+            _ => UsbOwner.None
+        })) != 0;
 
-    internal static bool HasDevices(bool omitAura = false)
+    internal static bool HasDevices(UsbOwner owners = UsbOwner.None)
     {
         try
         {
             using var timeout = new CancellationTokenSource(1200);
-            return LampNative.Find(timeout.Token).Any(d => !omitAura || !IsAura(d.Id));
+            return LampNative.Find(timeout.Token).Any(d => !Claimed(d.Id, owners));
         }
         catch (Exception e) when (e is COMException or IOException or OperationCanceledException) { return false; }
     }
@@ -53,7 +72,30 @@ internal sealed class LampOutput : ILightOutput
         5 or 6 or 10 => DeviceClass.Light, 7 => DeviceClass.Case, _ => DeviceClass.Peripheral
     };
 
-    internal static LampOutput Connect(CancellationToken cancellation, bool omitAura)
+    internal static LightDevice Describe(LampNative.Descriptor info)
+    {
+        var model = UsbModel.Lamp(info.Id, includeOtherModels: true).GetValueOrDefault();
+        return new LightDevice(LightDevice.Key("lamp", info.Id),
+            string.IsNullOrWhiteSpace(info.Name) ? "Windows 动态照明设备" : info.Name,
+            "Windows LampArray", 0, DeviceClass.Peripheral)
+        {
+            SteelSeriesProduct = SteelSeriesUsb.Product(info.Id),
+            WindowsLamp = new(model.Vendor, model.Product, null)
+        };
+    }
+
+    internal void Add(ILampEndpoint lamp, LightDevice item, TimeSpan minimum)
+    {
+        int interval = (int)Math.Clamp(Math.Ceiling(minimum.TotalMilliseconds), 0, 1000);
+        _arrays.Add(new(lamp, interval));
+        _devices.Add(item with
+        {
+            WindowsLamp = item.WindowsLamp.GetValueOrDefault() with { IntervalMs = interval },
+            Cadence = _cadence, Command = new(), Delivery = new()
+        });
+    }
+
+    internal static LampOutput Connect(CancellationToken cancellation, UsbOwner owners)
     {
         var result = new LampOutput();
         try
@@ -61,10 +103,8 @@ internal sealed class LampOutput : ILightOutput
             using var scope = new LampNative.Apartment();
             foreach (var info in LampNative.Find(cancellation))
             {
-                if (omitAura && IsAura(info.Id)) continue;
-                var item = new LightDevice(LightDevice.Key("lamp", info.Id),
-                    string.IsNullOrWhiteSpace(info.Name) ? "Windows 动态照明设备" : info.Name,
-                    "Windows LampArray", 0, DeviceClass.Peripheral) { SteelSeriesProduct = SteelSeriesUsb.Product(info.Id) };
+                if (Claimed(info.Id, owners)) continue;
+                var item = Describe(info);
                 LampNative.Lamp? lamp = null;
                 try
                 {
@@ -72,9 +112,7 @@ internal sealed class LampOutput : ILightOutput
                     item = item with { LedCount = lamp.Count, Category = Category(lamp.Kind) };
                     if (lamp.Count < 1 || !lamp.Ready)
                         throw new IOException("设备暂时不可用。");
-                    result._interval = Math.Max(result._interval, (int)Math.Ceiling(lamp.Interval.TotalMilliseconds));
-                    result._arrays.Add(lamp);
-                    result._devices.Add(item);
+                    result.Add(lamp, item, lamp.Interval);
                     lamp = null;
                 }
                 catch (Exception e) when (e is IOException or COMException or UnauthorizedAccessException)
@@ -90,23 +128,57 @@ internal sealed class LampOutput : ILightOutput
         catch { result.Dispose(); throw; }
     }
 
+    public ValueTask ApplyAnimationAsync(Rgb color, string[] excluded, HeaderPhase phase,
+        CancellationToken cancellation, AnimationSample sample)
+    {
+        // OutputClock supplies the newest color on each tick. Keep only a
+        // deadline for a slower endpoint, never a queue of outdated colors.
+        PaintDue(color, excluded, cancellation, animation: true);
+        return ValueTask.CompletedTask;
+    }
+
     public async ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
     {
-        long wait = _next - Environment.TickCount64;
-        if (wait > 0) await Task.Delay((int)Math.Min(1000, wait), cancellation).ConfigureAwait(false);
+        // Manual changes and shutdown must reach even the slowest device.
+        // Paint the ready ones before waiting, and do not hold COM across await.
+        while (true)
+        {
+            PaintDue(color, excluded, cancellation, animation: false);
+            if (PendingAt == 0) return;
+            int wait = (int)Math.Clamp(PendingAt - Clock(), 1, 1000);
+            await Task.Delay(wait, cancellation).ConfigureAwait(false);
+        }
+    }
+
+    private void PaintDue(Rgb color, string[] excluded, CancellationToken cancellation, bool animation)
+    {
+        PendingAt = 0;
         using var scope = new LampNative.Apartment();
         for (int i = 0; i < _arrays.Count; i++)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (!_arrays[i].Ready) throw new DeviceBusyException("Windows 暂未授予灯光控制权。");
-            _arrays[i].Paint(excluded.Contains(_devices[i].Id) ? Rgb.Black : color);
+            var endpoint = _arrays[i];
+            var device = _devices[i];
+            var target = excluded.Contains(device.Id) ? Rgb.Black : color;
+            if (endpoint.Last == target) continue;
+            if (endpoint.Next > Clock())
+            {
+                if (PendingAt == 0 || endpoint.Next < PendingAt) PendingAt = endpoint.Next;
+                continue;
+            }
+            if (!endpoint.Array.Ready) throw new DeviceBusyException("Windows 暂未授予灯光控制权。");
+            var started = Stopwatch.GetTimestamp();
+            endpoint.Array.Paint(target);
+            device.Delivery!.Written(started, animation);
+            endpoint.Next = Clock() + endpoint.Interval;
+            endpoint.Last = target;
+            device.Command!.Completed(target);
         }
-        _next = Environment.TickCount64 + _interval;
     }
 
     public void Dispose()
     {
-        foreach (var array in _arrays) array.Dispose();
+        foreach (var array in _arrays) array.Array.Dispose();
         _arrays.Clear();
     }
 }

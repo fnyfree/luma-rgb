@@ -35,11 +35,9 @@ public static class TrccProtocol
         _ => throw new ArgumentOutOfRangeException(nameof(angle))
     };
 
-    public static void Encode(ReadOnlySpan<byte> bgra, Span<byte> frame, int angle, int brightness)
+    private static void BeginFrame(Span<byte> frame)
     {
-        if (frame.Length != FrameBytes || bgra.Length != PixelBytes || brightness is < 0 or > 100)
-            throw new ArgumentException("水冷屏画面规格不匹配。");
-        var (width, height) = Canvas(angle);
+        if (frame.Length != FrameBytes) throw new ArgumentException("水冷屏画面规格不匹配。");
         frame[..Header].Clear();
         frame[(Header + PayloadBytes)..].Clear();
         Magic.CopyTo(frame);
@@ -49,6 +47,21 @@ public static class TrccProtocol
         BinaryPrimitives.WriteUInt16LittleEndian(frame[10..], Width);
         frame[12] = 2;
         BinaryPrimitives.WriteInt32LittleEndian(frame[16..], PayloadBytes);
+    }
+
+    // The tray can start and stay dark without ever creating a BGRA canvas.
+    internal static void EncodeBlack(Span<byte> frame)
+    {
+        BeginFrame(frame);
+        frame.Slice(Header, PayloadBytes).Clear();
+    }
+
+    public static void Encode(ReadOnlySpan<byte> bgra, Span<byte> frame, int angle, int brightness)
+    {
+        if (bgra.Length != PixelBytes || brightness is < 0 or > 100)
+            throw new ArgumentException("水冷屏画面规格不匹配。");
+        var (width, height) = Canvas(angle);
+        BeginFrame(frame);
         if (brightness == 0) { frame.Slice(Header, PayloadBytes).Clear(); return; }
 
         // Brightness is constant across the frame. Round each possible input once,

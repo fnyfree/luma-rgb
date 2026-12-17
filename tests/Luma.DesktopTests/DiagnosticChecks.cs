@@ -19,6 +19,73 @@ internal static class DiagnosticChecks
         UnconfiguredZones = 4
     };
 
+    private static void SavedLayouts(Action<bool, string> verify)
+    {
+        var home = Directory.CreateTempSubdirectory("luma-migration-");
+        try
+        {
+            string Read() => SavedControllerLayout.Read(home.FullName);
+            verify(Read() == "" && home.GetFileSystemInfos().Length == 0 &&
+                SavedControllerLayout.Read("relative") == "" &&
+                SavedControllerLayout.Read(@"\\example.invalid\profiles") == "",
+                "no missing OpenRGB directory is created and remote profiles are never probed");
+            string root = home.CreateSubdirectory("OpenRGB").FullName;
+            string file = Path.Combine(root, "Configuration.json");
+            const string json = """
+                { "profile_version":6, "profile_name":"Controller Configuration", "controllers":[
+                  {"type":0, "serial":"SerialABC", "location":"private", "name":"private",
+                   "zones":[{"name":"private","leds_count":0},{"leds_count":48},{"leds_count":123}]},
+                  {"type":1, "display_name":"private", "colors":[12345678], "zones":[{"leds_count":8}]},
+                  {"type":2, "zones":[{"leds_count":-2}]},
+                  {"type":6, "zones":[{"leds_count":"99"}]},
+                  {"type":13, "zones":[{"leds_count":222}]},
+                  {"type":32767, "zones":[{"leds_count":16384}]}
+                ]}
+                """;
+            File.WriteAllText(file, json);
+            string description = Read();
+            verify(File.ReadAllText(file) == json && description.Contains("主板  ·  0 / 48 / 123") &&
+                description.Contains("内存  ·  8") && description.Split('\n').Length == 3 &&
+                !description.Contains("private") && !description.Contains("SerialABC") &&
+                !description.Contains("12345678") && !description.Contains("成功"),
+                "existing configuration exposes only ordered public counts, never an identity, value or successful write");
+            var invalid = new[] { "null", "{", "[]", json.Replace("Controller Configuration", "private"),
+                json.Replace("version\":6", "version\":7"), json.Replace("leds_count", "private") };
+            foreach (var bad in invalid)
+            {
+                File.WriteAllText(file, bad);
+                if (Read().Length != 0) throw new Exception("Malformed layout accepted.");
+            }
+            using (var stream = File.OpenWrite(file)) stream.SetLength(SavedControllerLayout.MaxBytes + 1);
+            verify(Read().Length == 0, "malformed, unrelated, oversized and unknown OpenRGB configurations are ignored");
+            string preferences = Path.Combine(root, "OpenRGB.json");
+            const string config = """
+                {"Drivers":{"smbus_sleep_mode":1,"shared_smbus_access":false,"private":"SerialABC"},
+                 "Detectors":{"detectors":{"MSI Mystic Light Common":false,"ENE SMBus DRAM":true,
+                    "private":false,"ASUS Aura Motherboard":"false","SteelSeries Aerox 5 Wireless":false}},
+                 "other":{"token":"private","username":"private","url":"https://example.invalid"}}
+                """;
+            File.WriteAllText(preferences, config);
+            var saved = Read();
+            verify(saved.Contains("SMBus 等待方式  1") && saved.Contains("共享 SMBus  关") &&
+                saved.Contains("MSI Mystic Light Common、SteelSeries Aerox 5 Wireless") &&
+                !new[] { "private", "SerialABC", "example.invalid", "ENE SMBus DRAM", "ASUS Aura Motherboard",
+                    "成功", "保存的布局" }.Any(saved.Contains) && config == File.ReadAllText(preferences),
+                "opt-in migration reports known disabled detectors and typed bus choices without other settings");
+            File.WriteAllText(file, json);
+            verify(Read().Contains(saved) && Read().Contains(description), "layout and driver clues coexist independently");
+            foreach (var value in new[] { "null", "{", "[]", """{"Drivers":{"smbus_sleep_mode":99}}""",
+                """{"Drivers":{"smbus_sleep_mode":"0","shared_smbus_access":"true"},"Detectors":[]}""" })
+            {
+                File.WriteAllText(preferences, value);
+                if (Read() != description) throw new Exception("Untrusted settings changed the known layout.");
+            }
+            using (var stream = File.OpenWrite(preferences)) stream.SetLength(SavedControllerLayout.MaxBytes + 1);
+            verify(Read() == description, "oversize optional settings cannot hide a valid local layout");
+        }
+        finally { home.Delete(true); }
+    }
+
     private sealed class Fixture : IOutputFactory, ILightOutput
     {
         public string? Conflict(OutputKind kind) => null;
@@ -26,19 +93,27 @@ internal static class DiagnosticChecks
         public bool IsAvailable => true;
         public IReadOnlyList<LightDevice> Devices { get; } =
         [
-            new(Secret + 1, Secret, Secret, 8, DeviceClass.Memory) { MemoryAddress = 0x72 },
-            new(Secret + 2, Secret, Secret, 8, DeviceClass.Memory) { MemoryAddress = 0x73 },
-            new(Secret + 3, Secret, Secret, 1, DeviceClass.Graphics) { PciDevice = 0x75501002, UniformColor = true },
+            new(Secret + 1, Secret, Secret, 8, DeviceClass.Memory) { MemoryAddress = 0x72, Command = new() },
+            new(Secret + 2, Secret, Secret, 8, DeviceClass.Memory) { MemoryAddress = 0x73, Command = new() },
+            new(Secret + 3, Secret, Secret, 1, DeviceClass.Graphics)
+                { PciDevice = 0x75501002, UniformColor = true, Command = new() },
             new(Secret + 4, Secret, Secret, 16, DeviceClass.Keyboard)
             {
-                Sections = [new("private-section", Secret, 0, 8), new(Secret + 6, Secret, 8, 8)]
+                Command = new(), Sections = [new("private-section", Secret, 0, 8), new(Secret + 6, Secret, 8, 8)]
             },
             new(Secret + 5, Secret, Secret, 1, DeviceClass.Mouse) { SteelSeriesProduct = 0x1830 }
         ];
         public IReadOnlyList<SkippedLight> Skipped { get; } = [new(Board, Secret, SkipCause.InactiveHeaders)];
         public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken token) =>
             Task.FromResult<ILightOutput>(this);
-        public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken token) => ValueTask.CompletedTask;
+        public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken token)
+        {
+            Devices[0].Command!.Completed(new(17, 68, 136));
+            Devices[1].Command!.Completed(Rgb.Black, CommandKind.VerifiedBuffer);
+            Devices[2].Command!.Brightness(63);
+            Devices[3].Command!.Completed(new(35, 200, 19), CommandKind.PartialColor);
+            return ValueTask.CompletedTask;
+        }
         public void Dispose() { }
     }
 
@@ -76,11 +151,11 @@ internal static class DiagnosticChecks
                 .WithUsb([@"\\?\HID#VID_1038&PID_1830&MI_03#SerialABC", @"\\?\HID#VID_0DB0&PID_0076#private"], []);
             var environment = new HardwareSummary.Background(new(false, true, false, false, false)
                 { OpenRgbService = true, SoleEnginePid = 12345678, SteelSeries = true, MysticLight = true },
-                Service.Absent, false, Service.Running, Service.Running, PackageState.Bundled, PackageState.Bundled);
+                Service.Absent, false, Service.Running, Service.Running, PackageState.Missing, PackageState.Bundled);
             string log = DiagnosticSnapshot.WithEnvironment(session.ReadLogAsync().GetAwaiter().GetResult(), machine,
-                environment, session.Report);
+                environment, session.Report, settings);
             verify?.Invoke(log.Contains(OutputFactory.Compact ? "精简离线版" : "完整离线版") &&
-                log.Contains("OpenRGB  ·  随附离线包") && log.Contains("PawnIO  ·  随附离线包") &&
+                log.Contains("OpenRGB  ·  可选兼容引擎未下载") && log.Contains("PawnIO  ·  随附离线包") &&
                 !log.Contains("便携版"), "offline diagnostic uses the component check rather than guessing from the executable");
             verify?.Invoke(log.Contains("部分连接  灯区 5  跳过 1") && log.Contains("主板 #1  ·  跳过") &&
                 log.Contains("灯口均未启用") && log.Contains("JARGB 1 = 0 颗") && log.Contains("JAF = 0 颗") &&
@@ -95,6 +170,48 @@ internal static class DiagnosticChecks
                 "the actual export omits names, raw skip messages, file and bus paths, addresses, hashes, PCI and process ids");
             if (verify != null)
             {
+                verify(log.Contains("最近连接耗时") && log.Contains("首帧写入") && !log.Contains("退出关灯关"),
+                    "even a static first output records the connection and first-write latencies separately");
+                verify(log.Contains("输出设置") && log.Contains("此前成功输出  暂无记录") &&
+                    log.Contains("内存 → OpenRGB SDK") && log.Contains("适配检查") &&
+                    log.Contains("DDR5 × 2") && log.Contains("色序 RGB"),
+                    "default snapshot includes requirements, actual routes, bus-independent settings and gaps");
+                var expanded = AdapterReport.Details(machine, session.Report, settings, session.State);
+                string Layout(string board, ushort vendor, ushort product) =>
+                    AdapterReport.Details(machine with { Board = board, LightingUsb = [new(vendor, product)] },
+                        DeviceReport.Searching, settings, session.State);
+                string msi = Layout("MPG B850 EDGE TI WIFI (MS-7E62)", 0x0DB0, 0x0076);
+                string shield = Layout("MPG X870E EDGE TI WIFI (MS-7E59)", 0x0DB0, 0x0076);
+                string rainbow = Layout(Secret + " (MS-7D75)", 0x1462, 0x7D75);
+                string mismatch = Layout(Secret + " (MS-7E62)", 0x0DB0, 0x0076);
+                verify(msi.Contains("SDK 候选布局（依次）  JAF / JARGB 1 / JARGB 2 / JARGB 3") && !msi.Contains("IO Shield") &&
+                    shield.Contains("IO Shield（固定）") && rainbow.Contains("JRGB2（固定）") &&
+                    !rainbow.Contains(Secret) && mismatch.Contains("缺少匹配的主板布局") && !mismatch.Contains(Secret) &&
+                    Layout("B460M DS3H AC", 0x048D, 0x5702).Contains("D_LED1") &&
+                    !Layout("B460M DS3H AC", 0x048D, 0x5711).Contains("D_LED1"),
+                    "candidate headers require matching product IDs and board rules and never echo arbitrary SMBIOS text");
+                var values = session.ReadOutputValuesAsync().GetAwaiter().GetResult();
+                verify(values.Contains("内存 #2  ·  OpenRGB SDK") && values.Contains("主板 #1  ·  OpenRGB SDK") &&
+                    values.Contains("鼠标 #1  ·  OpenRGB SDK") && values.Contains("暂无提交记录") &&
+                    !values.Contains(Secret), "expanded and default snapshots agree on source and per-category numbering");
+                verify(values.Contains("SMBus 0x72  ·  #114488") && values.Contains("SMBus 0x73  ·  #000000（缓冲区回读一致）") &&
+                    values.Contains("亮度 63%") && values.Contains("启用分区 #23C813，关闭分区 #000000") &&
+                    values.Contains("已跳过") && expanded.Contains(values) &&
+                    !log.Contains("#114488") && !log.Contains("#23C813") && !log.Contains("0x72"),
+                    "only the expanded view carries channel values, brightness-only controls and verified reads");
+                verify(expanded.Contains("1038:1830") && expanded.Contains("1002:7550") &&
+                    expanded.Contains("1EAE:8811") && expanded.Contains("场景色") &&
+                    !new[] { "private", "Users", "SerialABC", "example.test", "12345678", "aaaaaaaaaa",
+                        "VID_", "PID_", folder.Name }.Any(expanded.Contains),
+                    "opt-in parameter details contain public model values but no serials, scene names or paths");
+                session.History.Save(folder.FullName);
+                var summary = File.ReadAllText(Path.Combine(folder.FullName, OutputHistory.FileName));
+                verify(!summary.Contains("private") && !summary.Contains("SerialABC") && !summary.Contains("114488") &&
+                    session.LocalLog().Contains("此前成功输出  内存 → OpenRGB SDK"),
+                    "previous successful control survives a new read without storing identity or colors");
+                File.WriteAllText(Path.Combine(folder.FullName, OutputHistory.FileName),
+                    "[{\"Output\":99,\"Group\":0,\"Zones\":2,\"Leds\":4}]");
+                verify(session.LocalLog().Contains("此前成功输出  暂无记录"), "invalid route history is ignored");
                 verify(log.Contains("赛睿无线接收器") && log.Contains("已接入灯区") &&
                     log.Contains("SteelSeries GG") && log.Contains("MSI Mystic Light") && log.Contains("微星 Mystic Light USB"),
                     "user-selected diagnostic contains receiver presence and known lighting apps without product IDs");
@@ -120,7 +237,194 @@ internal static class DiagnosticChecks
     internal static void Run(Action<bool, string> verify)
     {
         Sample(verify);
+        SavedLayouts(verify);
+        var orderTest = new DeviceReport(ConnectionState.Ready, "", [
+            new LightDevice("ene-70", Secret, Secret, 8, DeviceClass.Memory)
+                { ControllerFirmware = "AUDA0-E6K5-0101", MemoryAddress = 0x70 }
+        ])
+        {
+            Sources = [new(OutputKind.OpenRgb, ConnectionState.Unavailable, Secret, Skipped: 1),
+                new(OutputKind.Ene, ConnectionState.Ready, Secret, 1)],
+            Skipped = [new(new LightDevice(Secret, Secret, Secret, 8, DeviceClass.Memory), Secret)]
+        };
+        var ordered = AdapterReport.LightValues(orderTest);
+        var standard = new StringBuilder();
+        DiagnosticSnapshot.AppendDevices(standard, orderTest, []);
+        verify(ordered.Contains("内存 #1  ·  OpenRGB SDK  ·  8 颗  ·  已跳过") &&
+            ordered.Contains("内存 #2  ·  ENE 内存直连") && ordered.Contains("颜色缓冲区 0x8100  ·  RBG") &&
+            standard.ToString().Contains("内存 #1  ·  跳过") && standard.ToString().Contains("内存 #2  ·  已启用") &&
+            !ordered.Contains(Secret) && !standard.ToString().Contains("0x8100"),
+            "a skipped SDK DIMM and a native DIMM cannot swap numbers in the opt-in report");
+        string screen = AdapterReport.LightValues(DeviceReport.Searching, new(51, 0, 32));
+        verify(screen.Contains("PM 51 / SUB 0") && screen.Contains("每帧 301 份") && screen.Contains("每组最多 32 份") &&
+            !screen.Contains("灯区参数") && AdapterReport.LightValues(DeviceReport.Searching).Length == 0,
+            "current display transfer details can be exported without any RGB devices or source names");
+        var evidence = ControlEvidence.Read(name => name switch
+        {
+            "OpenRGB" => 4, "PawnIO" => 3, "LightingService" => 2, _ => -1
+        }, new(true, AuraPreset.Static));
+        var none = new Inventory("", [new("private", "private", "private", 16384, 0x22)], [], false);
+        var services = new HardwareSummary.Background(new(false, false, false, false, false),
+            Service.Absent, false, Service.Stopped, Service.Absent, Evidence: evidence);
+        var incomplete = services with { PawnService = Service.Running,
+            Evidence = evidence with { Library = PawnLibrary.Different } };
+        var driverHint = DiagnosticSnapshot.WithEnvironment("", none, incomplete, settings: new());
+        verify(driverHint.Contains("PawnIO 2.2.0 x64  ·  接口库与清单不匹配") &&
+            driverHint.Contains("请核对 x64 安装版本") && !driverHint.Contains("管理员身份启动") &&
+            !driverHint.Contains("PawnIOLib.dll") && !driverHint.Contains(ComponentStore.Native.Library.Hash),
+            "a running driver with a mismatched API points to the local version before suggesting elevation");
+        var legacy = DiagnosticSnapshot.WithEnvironment("", none, services, settings: new() { DirectMemory = false });
+        verify(legacy.Contains("OpenRGB（已禁用）") && legacy.Contains("PawnIO（手动）") &&
+            legacy.Contains("华硕上次保存的灯效  恒亮") && legacy.Contains("同步组已关") &&
+            !legacy.Contains("private") && !legacy.Contains("此前成功输出") && evidence.Services.Length == 3,
+            "service startup and saved Aura preset are separate from historical completed writes");
+        verify(legacy.Contains("直连已关闭") && !legacy.Contains("缺少 PawnIO") &&
+            DiagnosticSnapshot.WithEnvironment("", none, services, settings: new() { Output = OutputKind.Auto })
+                .Contains("缺少 PawnIO") &&
+            DiagnosticSnapshot.WithEnvironment("", none, services, settings: new() { Output = OutputKind.AuraSdk })
+                .Contains("检查 Aura SDK") &&
+            DiagnosticSnapshot.WithEnvironment("", none, services, settings: new(), packaged: true)
+                .Contains("当前版本不提供驱动直连"),
+            "advice follows the selected route, including disabled, packaged, SDK and missing-driver cases");
+        var compiler = new ControllerSnapshot.Matches();
+        var oldNative = new StringBuilder();
+        OutputHistory.AppendSettings(oldNative, false,
+            ["aura-18F3-0", "aura-18F3-4", "aura-18F3-2", "aura-1872-2", "aerox-1838",
+             "ene-77", "ene-73", "ene-73", "fusion-5702"],
+            new(ConnectionState.Ready, "", [new LightDevice("aura-18F3-2", Secret, "", 12)]));
+        var nativeSummary = oldNative.ToString();
+        var shared = new StringBuilder();
+        OutputHistory.AppendSettings(shared, false, ["ene-77"], new(ConnectionState.Ready, "",
+            [new LightDevice("ene-70", Secret, Secret, 8, DeviceClass.Memory)]));
+        OutputHistory.AppendSettings(shared, false, ["ene-70", "ene-73"], new(ConnectionState.Ready, "",
+            [new LightDevice("ene-77", Secret, Secret, 8, DeviceClass.Memory)]));
+        verify(shared.Length == 0, "effective linked memory exclusions are not misclassified as stale");
+        verify(nativeSummary.Contains("ASUS Aura USB × 2") && nativeSummary.Contains("ENE 内存直连 × 2") &&
+            nativeSummary.Contains("华硕独立 ARGB（实验） × 1") && nativeSummary.Contains("技嘉 USB（实验） × 1") &&
+            nativeSummary.Contains("赛睿 Aerox 2.4 GHz（实验） × 1") &&
+            !nativeSummary.Contains("18F3") && !nativeSummary.Contains("ene-") && !nativeSummary.Contains(Secret),
+            "native route changes reveal counts only, deduplicating and skipping still-connected outputs");
+        verify(new[] { "", "ene-74", "ene-71x", "ene- 1", "aura-FFFF-0", "aura-1872-4",
+            "aura-19AF-5", "aura-19AF0", "fusion-5711-0", "aerox-1858", "-" + Secret, "sdk-" + Secret }
+            .All(id => OutputHistory.ExclusionKind(id) == OutputKind.Auto),
+            "ignore invalid or unknown stale zone keys");
+        var stale = new StringBuilder();
+        var hide = LightDevice.Key("sdk", Secret);
+        var linked = LightDevice.Key("zone", Secret);
+        OutputHistory.AppendSettings(stale, true, [hide, hide, linked, "sdk-" + Secret, LightDevice.Key("nv", "card")],
+            new(ConnectionState.Ready, "", [new LightDevice("any", "board", "", 3)
+                { Sections = [new(linked, Secret, 0, 3)] }]));
+        string oldSettings = stale.ToString();
+        verify(oldSettings.Contains("曾选随 Luma 启动 OpenRGB") && oldSettings.Contains("OpenRGB SDK × 1") &&
+            oldSettings.Contains("NVIDIA 灯区 × 1") && !oldSettings.Contains("成功输出") &&
+            !oldSettings.Contains("private") && !oldSettings.Contains(hide) && !oldSettings.Contains(linked),
+            "unmatched legacy exclusions are grouped without leaking identifiers, duplicate keys or false successes");
+        compiler.Add("gcc.exe", 1234);
+        verify(!compiler.Apps.Fusion, "a compiler process cannot block the motherboard or memory");
+        compiler.Add("GvLedService.exe", 1235);
+        verify(compiler.Apps.Fusion, "the actual Fusion service still blocks direct access");
+        const string panelPath = @"\\?\HID#VID_0416&PID_5302&MI_00#private";
+        var liveScreen = new HidShape(0xFF06, 1, 37, 513, 9);
+        HidShape Locked(string path) => new(Error: 32);
+        string displayInfo = AdapterReport.WithInterfaces("", AuraHid.LightingMetadata([panelPath],
+            _ => throw new InvalidOperationException("exclusive screen was reopened"), default, liveScreen));
+        verify(displayInfo.Contains("来自当前水冷屏连接") && displayInfo.Contains("37 / 513 / 9") &&
+            !displayInfo.Contains("private") && !displayInfo.Contains("代码 32"),
+            "the diagnostic uses the real connected screen descriptor without reopening its exclusive handle");
+        verify(AuraHid.LightingMetadata([panelPath], Locked, default, null).Single().Shape.Error == 32 &&
+            AuraHid.LightingMetadata([panelPath], Locked, default, liveScreen with { Input = 1 }).Single().Shape.Error == 32 &&
+            AuraHid.LightingMetadata([panelPath, panelPath + "2"], Locked, default, liveScreen)
+                .All(item => item.Shape.Error == 32 && !item.Shape.FromScreen),
+            "a disconnected, mismatched or duplicate screen never masks an actual sharing error");
+        int opened = 0;
+        var shapes = UsbInterface.Inspect([
+            @"\\?\HID#VID_0DB0&PID_0076&MI_00#private",
+            @"\\?\HID#VID_0DB0&PID_0076&MI_00#private2",
+            @"\\?\HID#VID_1038&PID_1830&MI_03&COL01#SerialABC",
+            @"\\?\HID#VID_1038&PID_1830&MI_01#SerialABC",
+            @"\\?\HID#VID_0416&PID_5302#&MI_A1#SerialABC",
+            @"\\?\HID#VID_DEAD&PID_BEEF&MI_02#unrelated"
+        ], path =>
+        {
+            opened++;
+            if (path.Contains("MI_01")) return new(1, 2, 8, 8, 8);
+            if (path.Contains("0416")) return new(Error: 5);
+            return path.Contains("MI_03") ? new(0xFF01, 1, 65, 65, 0) : new(0xFF00, 1, 64, 64, 761)
+            {
+                Fields = HidFields.From(761, [(0xB0, 8, 760), (0x50, 8, 289), (0x50, 8, 289),
+                    (0x90, 0, 12), (0x91, 8, 761), (0x92, 65535, 65535)])
+            };
+        }, default);
+        string detail = AdapterReport.WithInterfaces("公开", shapes);
+        var candidate = shapes.Single(p => p.Model.Vendor == 0x0DB0);
+        string ReportFields(UsbModel usb, HidShape shape) =>
+            AdapterReport.WithInterfaces("", [new(usb, 0, shape)]);
+        verify(detail.Contains("同时有分区灯效和逐灯字段") &&
+            !ReportFields(candidate.Model, candidate.Shape with { Fields = null }).Contains("逐灯字段") &&
+            !ReportFields(candidate.Model, candidate.Shape with { Usage = 2 }).Contains("逐灯字段") &&
+            !ReportFields(new(0x1038, 0x1838), candidate.Shape).Contains("逐灯字段") &&
+            ReportFields(new(0x1462, 0x7D75), new HidShape(0xFF00, 1, 0, 0, 185)
+                { Fields = HidFields.From(185, [(0x52, 8, 184)]) }).Contains("微星配置字段"),
+            "MSI protocol clues are tied to descriptor fields and collection, never inferred from the maximum length");
+        verify(detail.Contains("0x50 = 8 × 289  ·  0xB0 = 8 × 760") && !detail.Contains("0x9") &&
+            detail.Split("0x50").Length == 2 && HidFields.From(0, [(0, 8, 1)]) == null &&
+            HidFields.From(65, Enumerable.Range(0, 200).Select(i => ((byte)i, (ushort)8, (ushort)64)))!
+                .Description.Split("0x").Length == 17,
+            "only bounded, unique, descriptor-sized HID feature shapes appear in the opt-in report");
+        verify(opened == 5 && shapes.Length == 3 && detail.Contains("FF00:0001") &&
+            detail.Contains("64 / 64 / 761") && detail.Contains("MI_03") && detail.Contains("代码 5") &&
+            !detail.Contains("MI_A1") && !detail.Contains("MI_01") && !detail.Contains("private") &&
+            !detail.Contains("SerialABC") && !detail.Contains("unrelated"),
+            "opt-in descriptors deduplicate collections, omit serials and skip unrelated VID/PIDs and input usages");
+        verify(detail.Contains("相同描述 × 2") && detail.Contains("使用原厂控制或检查 OpenRGB SDK") &&
+            detail.Contains("当前型号未加入直连") && detail.Contains("暂无法核对"),
+            "duplicate interfaces, unsupported models and blocked descriptors remain distinct");
+        var match = AdapterReport.WithInterfaces("公开", [
+            new(new(0x1038, 0x1838), 3, new(0xFFC0, 1, 65, 65)),
+            new(new(0x0B05, 0x19AF), 2, new(0xFF72, 0xA1, 65, 65)),
+            new(new(0x048D, 0x5711), 0, new(0xFF89, 0xCC, 0, 0, 64)),
+            new(new(0x0416, 0x5302), 0, new(0xFF06, 1, 37, 513, 9)) ]);
+        verify(match.Split("描述匹配").Length == 5 && match.Contains("MI_03  ·  用途 FFC0:0001") &&
+            match.Contains("输入 37  ·  输出 513  ·  特征 9") && !match.Contains("已连接"),
+            "HID criteria for Aura, Fusion, Aerox and PM51 are shared with adapters and never assert live control");
+        var mismatch = AdapterReport.WithInterfaces("", [
+            new(new(0x1038, 0x1838), 2, new(0xFFC0, 1, 65, 65)),
+            new(new(0x0B05, 0x19AF), 2, new(0xFF72, 0xA1, 65, 64)),
+            new(new(0x048D, 0x5711), 0, new(0xFF89, 0xCC, 0, 0, 65)) ],
+            [new(0x0416, 0x5302)]);
+        verify(mismatch.Split("未找到匹配描述").Length == 5 && mismatch.Contains("输入 65  ·  输出 65") &&
+            !mismatch.Contains("描述匹配"), "a missing collection, wrong interface or wrong length reports the required values");
+        const string msi = "MPG B850 EDGE TI WIFI (MS-7E62)";
+        string Details(string boardName) => AdapterReport.Details(none with { Board = boardName },
+            DeviceReport.Searching, new(), new(Scene.Default, 0, Reason.Manual, null));
+        verify(Details(msi).Contains(msi) && !Details("private " + msi).Contains("private") &&
+            !Details(msi + "#SerialABC").Contains("SerialABC"), "only exact known board models are included on opt-in");
+        var amd = new DisplayAdapter("RX 9070 XT", 0x75501002, 0x88111EAE);
+        var pair = none with { Adapters = [amd, new("other", 0x232310DE, 0)] };
+        var video = new DeviceReport(ConnectionState.Ready, "",
+            [new("other", "", "", 1, DeviceClass.Graphics) { PciDevice = 0x232310DE }]);
+        string advice = DiagnosticSnapshot.WithEnvironment("", pair, services, video);
+        verify(advice.Contains("ARGB 同步线") && !advice.Contains("NVIDIA") && !advice.Contains("9070"),
+            "a second adapter still receives anonymous routing advice when the first one has a usable zone");
         var breathing = new LightingState(Scene.Default with { Effect = Effect.Breathe }, 33, Reason.Manual, null);
+        var board = new TransferCadence(board: true);
+        var memory = new TransferCadence();
+        LightDevice[] mixed = [new("any", "brand X", "", 360) { Cadence = board },
+            new("fast", "brand Y", "", 8) { Cadence = memory }];
+        for (int i = 0; i < 8; i++)
+        {
+            board.Measure(TimeSpan.FromMilliseconds(i == 6 ? 500 : 72));
+            memory.Measure(TimeSpan.FromMilliseconds(4));
+        }
+        verify(Session.BreathWindow(breathing, mixed, []) == 78 &&
+            Session.HardwareInterval(breathing, mixed, []).TotalMilliseconds == 30 &&
+            Session.HardwareInterval(breathing, mixed, ["fast"]).TotalMilliseconds == 78 &&
+            Session.BreathWindow(breathing, mixed, ["any"]) == 0,
+            "measured controller time isolates slow writers without using an ID or slowing down fast lights");
+        for (int i = 0; i < 8; i++) board.Measure(TimeSpan.FromMilliseconds(8));
+        verify(Session.BreathWindow(breathing, mixed, []) == 0 &&
+            Session.HardwareInterval(breathing, mixed, ["fast"]).TotalMilliseconds == 30,
+            "a faster controller with the same LED count recovers its unrestricted cadence");
         LightDevice[] lights = [new("a", "", "", 1) { UniformColor = true }, new("b", "", "", 1)];
         verify(Session.HardwareInterval(breathing, lights, []).TotalMilliseconds == 30 &&
                Session.HardwareInterval(breathing, lights, ["b"]).TotalMilliseconds == 100 &&

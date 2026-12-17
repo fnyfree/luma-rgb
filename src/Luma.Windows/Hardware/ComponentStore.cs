@@ -6,7 +6,8 @@ namespace Luma.Windows.Hardware;
 
 internal sealed record ComponentPackage(string Name, string Version, int Size, string Hash, string Url);
 internal sealed record ComponentFile(string Path, int Size, string Hash);
-internal sealed record ComponentList(ComponentPackage Engine, ComponentPackage Driver,
+internal sealed record NativeList(ComponentPackage Driver, ComponentFile Library, ComponentFile[] Modules);
+internal sealed record ComponentList(ComponentPackage Engine,
     Dictionary<string, ComponentFile> Files);
 
 internal enum PackageState { Missing, Bundled, Downloaded, Damaged }
@@ -16,18 +17,21 @@ internal enum PackageState { Missing, Bundled, Downloaded, Damaged }
 /// A normal startup does not touch the network.</summary>
 internal sealed class ComponentStore(string appFolder, string dataFolder)
 {
-    public static readonly ComponentList List = Load();
+    private static readonly Lazy<ComponentList> Optional = new(() => Load<ComponentList>("Components"));
+    private static readonly Lazy<NativeList> Required = new(() => Load<NativeList>("Native"));
+    public static ComponentList List => Optional.Value;
+    public static NativeList Native => Required.Value;
     public static ComponentPackage Engine => List.Engine;
-    public static ComponentPackage Driver => List.Driver;
+    public static ComponentPackage Driver => Native.Driver;
     private readonly string _bundled = Path.GetFullPath(Path.Combine(appFolder, "Components"));
     private readonly string _root = Path.GetFullPath(Path.Combine(dataFolder, "Hardware"));
     private string Cache => Path.Combine(_root, "Packages");
     private string Runtime => Path.Combine(_root, "OpenRGB-" + Engine.Hash[..12]);
 
-    private static ComponentList Load()
+    private static T Load<T>(string name) where T : class
     {
-        using var stream = typeof(ComponentStore).Assembly.GetManifestResourceStream("Luma.Hardware.Components.json")!;
-        return JsonSerializer.Deserialize<ComponentList>(stream) ?? throw new InvalidDataException("缺少硬件清单。");
+        using var stream = typeof(ComponentStore).Assembly.GetManifestResourceStream($"Luma.Hardware.{name}.json")!;
+        return JsonSerializer.Deserialize<T>(stream) ?? throw new InvalidDataException("缺少硬件清单。");
     }
 
     private static void Regular(string path)
@@ -181,7 +185,7 @@ internal sealed class ComponentStore(string appFolder, string dataFolder)
     // Windows handles consent, publisher information and any UAC prompt. No unattended switches.
     internal async Task OpenInstallerAsync(ComponentPackage package, CancellationToken cancellation)
     {
-        if (package != Engine && package != Driver) throw new InvalidDataException("未知组件。");
+        if (package != Driver) throw new InvalidDataException("未知组件。");
         using var file = Open(package, out _);
         cancellation.ThrowIfCancellationRequested();
         using var process = Process.Start(new ProcessStartInfo(file.Name)

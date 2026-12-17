@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Luma.Windows.Hardware;
 
-internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
+internal sealed class OutputFactory(bool allowDirectMemory = true) : IOutputFactory, IOutputPlanner
 {
     private readonly object _gate = new();
     private EnvironmentState? _state;
@@ -18,7 +18,11 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
     private volatile bool _sharingAura;
     private volatile int _reservedEngine;
     private bool _ramPlan;
-    private volatile bool _omitAura;
+    private volatile UsbOwner _usbOwners;
+    private volatile SteelOutput? _receiver;
+    private bool _steelMouse;
+    private bool _fusionBoard;
+    private bool _addressable;
 
     internal sealed record EnvironmentState(bool Signal, bool OpenRgb, bool Lighting, bool IGame, bool IdleGroup)
     {
@@ -27,10 +31,12 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         public bool OpenRgbService { get; init; }
         public bool MysticLight { get; init; }
         public bool SteelSeries { get; init; }
+        public bool Fusion { get; init; }
     }
 
     internal void ReserveAuraFor(int pid) => _reservedEngine = pid;
-    internal bool RequestReceiverRefresh() => _sdk?.RequestReceiverRefresh() == true;
+    internal bool RequestReceiverRefresh() => _receiver?.RequestReceiverRefresh() == true ||
+        _sdk?.RequestReceiverRefresh() == true;
 
     internal static bool CanRetainAura(EnvironmentState state, int reserved, bool verified) =>
         reserved > 0 && state.SoleEnginePid == reserved && state.OpenRgb && !state.Signal &&
@@ -72,6 +78,8 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         }
         var state = ReadEnvironment(refresh);
         if (state.Signal) return SignalPaused;
+        if (settings.Output == OutputKind.Ene && !allowDirectMemory)
+            return OutputPlan.None("当前版本不提供内存驱动直连。");
         if (settings.Output != OutputKind.Auto) return new([settings.Output]);
         _ramPlan = !refresh && settings.OpenRgbMemoryOnly && _sdk is { OnlyMemory: true, IsAvailable: true };
         var keepBoard = !refresh && CanRetainAura(state, _sdk);
@@ -80,23 +88,60 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         {
             _inventory = Inventory.Read();
             _nextInventory = Environment.TickCount64 + 60_000;
-            _windowsLights = LampOutput.HasDevices(_inventory.Aura);
+            _fusionBoard = settings.DirectFusion && GigabyteHeaders.Product(_inventory.Board) != 0;
+            _steelMouse = false;
+            if (settings.DirectSteelSeries)
+            {
+                try { _steelMouse = AuraHid.PresentPaths().Any(SteelOutput.Candidate); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+            }
+            _addressable = false;
+            if (settings.DirectAddressable && !_inventory.Aura && !_fusionBoard)
+            {
+                try { _addressable = AuraHid.Enumerate(addressable: true).Any(d => d.Compatible || d.Error is 5 or 32); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+            }
+            var reserved = (_inventory.Aura ? UsbOwner.Aura : UsbOwner.None) |
+                (_fusionBoard ? UsbOwner.Fusion : UsbOwner.None) | (_steelMouse ? UsbOwner.Steel : UsbOwner.None) |
+                (_addressable ? UsbOwner.Addressable : UsbOwner.None);
+            _windowsLights = LampOutput.HasDevices(reserved);
         }
         var vendorLeds = _inventory.Adapters.Any(a => (a.Device & 65535) == 0x10DE && !a.IsColorful);
         return Automatic(state, _inventory.Aura, _inventory.Adapters.Any(a => a.IsColorful), _windowsLights,
-            vendorLeds, _ramPlan, keepBoard);
+            vendorLeds, _ramPlan, keepBoard, allowDirectMemory && PawnBus.Elevated &&
+            UseMemory(_inventory.Memory, settings.DirectMemory) &&
+            (settings.DirectMemory == true || HasNativeDriver(refresh)), _fusionBoard, _steelMouse, _addressable);
     }
+
+    private long _nextDriver;
+    private bool _installed;
+    private bool HasNativeDriver(bool refresh)
+    {
+        if (refresh || Environment.TickCount64 >= _nextDriver)
+        {
+            _installed = PawnBus.Chipset() != MemoryChipset.Unknown &&
+                Service("PawnIO") is ServiceState.Running or ServiceState.Stopped;
+            _nextDriver = Environment.TickCount64 + 60_000;
+        }
+        return _installed;
+    }
+
+    internal static bool UseMemory(MemoryModule[] slots, bool? option) =>
+        option != false && EneMemory.SupportedSlots(slots);
 
     public void Activate(OutputPlan plan)
     {
         bool mixed = plan.Kinds.Contains(OutputKind.OpenRgb) && plan.Kinds.Length > 1;
         _sharingMemory = mixed && _ramPlan;
         _sharingAura = mixed && !_ramPlan && plan.Kinds.Contains(OutputKind.Aura);
-        _omitAura = plan.Kinds.Contains(OutputKind.Aura);
+        UsbOwner owners = UsbOwner.None;
+        foreach (var target in plan.Kinds) owners |= target.ClaimedBy();
+        _usbOwners = owners;
     }
 
     internal static OutputPlan Automatic(EnvironmentState state, bool board, bool gpu, bool lamps,
-        bool nvidia = false, bool ramOnly = false, bool keepBoard = false)
+        bool nvidia = false, bool ramOnly = false, bool keepBoard = false, bool memory = false,
+        bool fusion = false, bool steel = false, bool addressable = false)
     {
         if (state.Signal) return SignalPaused;
         // An external session can only share if it reports RAM and nothing else.
@@ -116,9 +161,13 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         var targets = new List<OutputKind>();
         if (state.Lighting && !state.IdleGroup) targets.Add(OutputKind.AuraSdk);
         else if (board) targets.Add(OutputKind.Aura);
+        else if (fusion) targets.Add(OutputKind.Fusion);
+        else if (addressable) targets.Add(OutputKind.AuraAddressable);
         if (gpu) targets.Add(OutputKind.Colorful);
         if (nvidia && !targets.Contains(OutputKind.AuraSdk)) targets.Add(OutputKind.Nvidia);
         if (lamps && !targets.Contains(OutputKind.AuraSdk)) targets.Add(OutputKind.Windows);
+        if (memory && !targets.Contains(OutputKind.AuraSdk)) targets.Add(OutputKind.Ene);
+        if (steel && !targets.Contains(OutputKind.AuraSdk)) targets.Add(OutputKind.SteelSeries);
         return targets.Count > 0 ? new(targets.ToArray()) :
             OutputPlan.None("系统暂未提供可用灯区。可以连接本机 OpenRGB SDK，或在下方查看硬件详情。");
     }
@@ -142,12 +191,22 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
             return new("OpenRGB 正在运行。请选择自动连接，或先退出它。", OutputProblem.OpenRgb);
         if (kind == OutputKind.Colorful && state.IGame)
             return new("iGame Center 正在运行。退出后会自动恢复显卡灯光。", OutputProblem.IGame);
-        if (kind == OutputKind.Aura && AuraSdkOutput.InUse)
+        if (kind == OutputKind.Fusion && state.Fusion)
+            return new("技嘉灯控正在运行，请先退出 RGB Fusion 或 GCC。", OutputProblem.Fusion);
+        if (kind == OutputKind.SteelSeries && state.SteelSeries)
+            return new("请先退出 SteelSeries GG 和 Engine。", OutputProblem.SteelSeries);
+        if (kind == OutputKind.Ene && MemoryConflict(state, AuraSdkOutput.InUse))
+            return new("其他灯控正在使用内存，请先退出对应软件。", OutputProblem.MemoryConflict);
+        if (kind is (OutputKind.Aura or OutputKind.AuraAddressable) && AuraSdkOutput.InUse)
             return new("正在等待 Aura SDK 释放主板灯光。", OutputProblem.Aura);
-        if (kind == OutputKind.Aura && state.Lighting && !state.IdleGroup)
+        if (kind is (OutputKind.Aura or OutputKind.AuraAddressable) && state.Lighting && !state.IdleGroup)
             return new("华硕灯效服务运行中。请选择自动连接或 ASUS Aura SDK。", OutputProblem.Aura);
         return null;
     }
+
+    internal static bool MemoryConflict(EnvironmentState state, bool auraInUse) =>
+        state.Signal || state.OpenRgb || state.MysticLight || state.Fusion ||
+        (state.Lighting && !state.IdleGroup) || auraInUse;
 
     private EnvironmentState ReadEnvironment(bool force)
     {
@@ -180,7 +239,7 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         return new(signal, openRgb, lighting,
             apps.IGame || Running("iGameCenterService"), profile.GroupDisabled)
             { SoleEnginePid = service ? 0 : apps.SoleEnginePid, Aura = profile.Preset, OpenRgbService = service,
-                MysticLight = apps.MysticLight, SteelSeries = apps.SteelSeries };
+                MysticLight = apps.MysticLight, SteelSeries = apps.SteelSeries, Fusion = apps.Fusion };
     }
 
     internal readonly record struct RunningApps(bool Signal, bool OpenRgb, bool Lighting, bool IGame, bool Trcc)
@@ -188,6 +247,7 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
         internal int SoleEnginePid { get; init; }
         internal bool MysticLight { get; init; }
         internal bool SteelSeries { get; init; }
+        internal bool Fusion { get; init; }
     }
     private static readonly Lock ProcessGate = new();
     private static RunningApps _controllers;
@@ -266,6 +326,30 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
 
     internal enum ServiceState { Absent, Running, Stopped, Changing, Unknown }
 
+    // PawnIO is a demand-start kernel driver. Start only the installed driver,
+    // never an installer, RGB service or a program named in user settings.
+    internal static void EnsurePawnDriver()
+    {
+        var state = Service("PawnIO");
+        if (state == ServiceState.Running) return;
+        if (state == ServiceState.Absent)
+            throw new OutputIOException(OutputProblem.DriverMissing, "请在「硬件扩展」安装 PawnIO 驱动。");
+        if (state == ServiceState.Stopped && PawnBus.Elevated)
+        {
+            using var manager = OpenSCManagerW(null, null, 1);
+            if (!manager.IsInvalid)
+            {
+                using var driver = OpenServiceW(manager, "PawnIO", 0x14);
+                if (!driver.IsInvalid && QueryServiceStatus(driver, out var status) && status.Type == 1 &&
+                    (status.State == 4 || status.State == 1 && StartServiceW(driver, 0, 0))) return;
+            }
+        }
+        throw new OutputIOException(OutputProblem.DriverStopped, "PawnIO 驱动未就绪，请检查安装状态。");
+    }
+
+    [DllImport("advapi32.dll", ExactSpelling = true)]
+    private static extern bool StartServiceW(ServiceHandle service, uint count, nint arguments);
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct ProcessEntry
     {
@@ -311,12 +395,23 @@ internal sealed class OutputFactory : IOutputFactory, IOutputPlanner
 
     public async Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken cancellation) => settings.Output switch
     {
-        OutputKind.Aura => await AuraOutput.ConnectAsync(settings, cancellation).ConfigureAwait(false),
+        OutputKind.Aura or OutputKind.AuraAddressable => await AuraOutput.ConnectAsync(settings, cancellation).ConfigureAwait(false),
         OutputKind.Colorful => ColorfulOutput.Connect(cancellation),
         OutputKind.Nvidia => NvidiaOutput.Connect(cancellation),
         OutputKind.AuraSdk => await AuraSdkOutput.ConnectAsync(cancellation).ConfigureAwait(false),
         OutputKind.OpenRgb => await ConnectSdk(settings, cancellation).ConfigureAwait(false),
-        OutputKind.Windows => LampOutput.Connect(cancellation, _omitAura),
+        OutputKind.Ene when allowDirectMemory => ConnectMemory(cancellation),
+        OutputKind.Fusion => FusionOutput.Connect(cancellation),
+        OutputKind.SteelSeries => _receiver = SteelOutput.Connect(cancellation),
+        OutputKind.Windows => LampOutput.Connect(cancellation, _usbOwners),
         _ => throw new ArgumentOutOfRangeException(nameof(settings))
     };
+
+    private ILightOutput ConnectMemory(CancellationToken token)
+    {
+        var modules = Inventory.Modules();
+        if (MemoryConflict(ReadEnvironment(true), AuraSdkOutput.InUse))
+            throw new DeviceBusyException("请先退出其他内存灯控。", OutputProblem.MemoryConflict);
+        return PawnBus.Connect(modules, token);
+    }
 }

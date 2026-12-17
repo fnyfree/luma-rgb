@@ -1,7 +1,13 @@
 using System.Security.Principal;
+using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using Luma.Windows.Hardware;
 using Luma.Windows.Services;
+
+// Luma's named P/Invokes are Windows or system driver APIs. In particular,
+// an elevated launch must not look for them in a portable bundle or the cwd.
+// The optional PawnIO API is opened separately by absolute path after hashing.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace Luma.Windows;
 
@@ -14,6 +20,7 @@ public partial class App : Application
     private PanelClient? _view;
     private EventWaitHandle? _activation;
     private RegisteredWaitHandle? _registration;
+    private UpdateGate? _updates;
     private bool _exiting;
     private bool _preview;
     private string? _notice;
@@ -23,12 +30,12 @@ public partial class App : Application
     private Rect _placement = Rect.Empty;
     private bool _maximized;
 
-    protected override void OnStartup(StartupEventArgs e)
+    protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
         if (e.Args.Length != 0 && e.Args[0] == "--panel")
         {
-            if (e.Args.Length == 3 && Guid.TryParseExact(e.Args[1], "N", out var id) &&
+            if (!PawnBus.Elevated && e.Args.Length == 3 && Guid.TryParseExact(e.Args[1], "N", out var id) &&
                 int.TryParse(e.Args[2], out int parent) && parent > 0) _ = Present(id, parent);
             else Shutdown(1);
             return;
@@ -38,19 +45,15 @@ public partial class App : Application
         // Keep a preview isolated from the user's running lighting session.
         using var identity = WindowsIdentity.GetCurrent();
         var channel = _preview ? "Preview" : "Show";
-        _activation = new EventWaitHandle(false, EventResetMode.AutoReset,
-            $@"Local\LumaRGB-{channel}-{identity.User?.Value}", out var first);
-        if (!first)
+        var owner = $@"Local\LumaRGB-{channel}-{identity.User?.Value}";
+        var intent = UpdateGate.Parse(e.Args, e.Args.Length > 1 ? UpdateGate.CurrentScope() : "", PawnBus.Elevated);
+        if (intent == LaunchIntent.Invalid || DesktopPackage.Installed && intent != LaunchIntent.Normal)
         {
-            if (!silent)
-            {
-                _activation.Set();
-                if (!_preview) ExplainUpgrade();
-            }
-            Shutdown();
+            Shutdown((int)Handoff.Invalid);
             return;
         }
-        _registration = ThreadPool.RegisterWaitForSingleObject(_activation,
+        if (!await AcquireOwnerAsync(owner, intent, silent)) return;
+        _registration = ThreadPool.RegisterWaitForSingleObject(_activation!,
             (_, _) => Dispatcher.BeginInvoke(ShowWindow), null, Timeout.Infinite, false);
 
         var store = _preview ? null : DesktopPackage.OpenSettings();
@@ -72,18 +75,91 @@ public partial class App : Application
             _tray = new Tray(_session, ShowWindow, ExitApp);
             _tray.Unavailable += TrayUnavailable;
         }
-        if (!_preview && Environment.ProcessPath is { } program &&
+        if (!_preview && !PawnBus.Elevated && Environment.ProcessPath is { } program &&
             Path.GetFileName(program).Equals("Luma.exe", StringComparison.OrdinalIgnoreCase))
             _panels = new PanelHost(_session, _tray!.NotifyMinimized, ExitApp, LocalFallback);
         _retire.Tick += (_, _) => ReleaseHiddenPanel();
+        if (!_preview && !DesktopPackage.Installed)
+            _updates = UpdateGate.Listen(owner, RequestRetirementAsync);
         _session.Start(foreground: !silent);
         if (!silent || _preview || _notice != null) DisplayPanel();
     }
 
-    private static void ExplainUpgrade()
+    private async Task<bool> RequestRetirementAsync()
+    {
+        // A delayed UI thread must not exit later on a stale update request.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        return await Dispatcher.InvokeAsync(() => RetireAsync(deadline.Token),
+            DispatcherPriority.Normal, deadline.Token).Task.Unwrap().ConfigureAwait(false);
+    }
+
+    private async Task<bool> RetireAsync(CancellationToken token)
+    {
+        if (_exiting) return true;
+        if (_session?.CanRetire != true || _panels != null && !await _panels.CanRetireAsync()) return false;
+        if (_exiting) return true;
+        if (token.IsCancellationRequested || !_session.SaveForHandoff() || token.IsCancellationRequested) return false;
+        ExitApp();
+        return true;
+    }
+
+    private async Task<bool> AcquireOwnerAsync(string owner, LaunchIntent intent, bool silent)
+    {
+        bool End(Handoff result)
+        {
+            if (!silent && intent != LaunchIntent.Prepare && result is not (Handoff.Ready or Handoff.Cancelled))
+                MessageBox.Show(UpdateGate.Explain(result), "Luma RGB", MessageBoxButton.OK, MessageBoxImage.Information);
+            Shutdown((int)result);
+            return false;
+        }
+
+        if (intent == LaunchIntent.Admin && !PawnBus.Elevated)
+            return End(await UpdateGate.ElevateAsync(LaunchIntent.Switch, UpdateGate.CurrentScope()));
+        bool replacing = intent != LaunchIntent.Normal;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (replacing)
+            {
+                var result = await UpdateGate.PrepareAsync(owner);
+                if (result == Handoff.Access && !PawnBus.Elevated)
+                    return End(await UpdateGate.ElevateAsync(intent == LaunchIntent.Prepare ?
+                        LaunchIntent.Prepare : LaunchIntent.Switch, UpdateGate.CurrentScope()));
+                if (intent == LaunchIntent.Prepare || result != Handoff.Ready) return End(result);
+            }
+            try
+            {
+                _activation = new EventWaitHandle(false, EventResetMode.AutoReset, owner, out var first);
+                if (first) return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                if (!replacing && !silent && !_preview && !PawnBus.Elevated && !DesktopPackage.Installed &&
+                    MessageBox.Show("已有高权限的 Luma RGB 正在运行。是否请求管理员权限并切换到当前程序？\n\n" +
+                        "取消将保留原程序。", "Luma RGB · 切换程序", MessageBoxButton.OKCancel,
+                        MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK)
+                    return End(await UpdateGate.ElevateAsync(LaunchIntent.Switch, UpdateGate.CurrentScope()));
+                return End(replacing ? Handoff.Access : Handoff.Cancelled);
+            }
+            catch (Exception error) when (error is IOException or WaitHandleCannotBeOpenedException)
+            { return End(Handoff.Failed); }
+            // Never let an old request displace a newer owner that won the race.
+            if (replacing) return End(Handoff.Busy);
+            if (silent || _preview || DesktopPackage.Installed || !AskToSwitch())
+            {
+                if (!silent) _activation.Set();
+                return End(Handoff.Ready);
+            }
+            _activation.Dispose();
+            _activation = null;
+            replacing = true;
+        }
+        return End(Handoff.Busy);
+    }
+
+    private static bool AskToSwitch()
     {
         var requested = typeof(App).Assembly.GetName().Version;
-        if (requested == null) return;
+        if (requested == null) return false;
         using var self = Process.GetCurrentProcess();
         var processes = Process.GetProcessesByName("Luma");
         try
@@ -95,23 +171,18 @@ public partial class App : Application
                     if (self.Id == other.Id || self.SessionId != other.SessionId ||
                         other.MainModule?.FileVersionInfo is not { ProductName: "Luma RGB" } info) continue;
                     var live = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart);
-                    if (live.ToString(3) == requested.ToString(3))
-                    {
-                        if (string.Equals(info.FileName, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase) ||
-                            !Directory.Exists(Path.Combine(AppContext.BaseDirectory, "Components"))) continue;
-                        MessageBox.Show("已唤起其他目录中的 Luma RGB。要使用这份离线包，请先在原窗口的「设置」中选择「完全退出」，然后再打开本目录的 Luma.exe。",
-                            "Luma RGB · 切换目录", MessageBoxButton.OK, MessageBoxImage.Information);
-                        return;
-                    }
-                    MessageBox.Show($"已唤起正在运行的 Luma RGB {live}。\n\n要使用 {requested.ToString(3)}，请在当前窗口的「设置」中选择「完全退出」，然后重新打开此版本。",
-                        "Luma RGB · 版本切换", MessageBoxButton.OK, MessageBoxImage.Information);
-                    return;
+                    if (string.Equals(info.FileName, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase)) continue;
+                    return MessageBox.Show($"正在运行 Luma RGB {live}。要切换到这个目录里的 {requested.ToString(3)} 吗？\n\n" +
+                        "原程序会先保存设置、释放设备，然后退出。选择「否」打开原窗口。",
+                        "Luma RGB · 切换版本", MessageBoxButton.YesNo, MessageBoxImage.Question,
+                        MessageBoxResult.No) == MessageBoxResult.Yes;
                 }
                 catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception
                     or ArgumentOutOfRangeException or FileNotFoundException) { }
             }
         }
         finally { foreach (var process in processes) process.Dispose(); }
+        return false;
     }
 
     private void TrayUnavailable()
@@ -289,6 +360,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _updates?.Dispose();
         _registration?.Unregister(null);
         _activation?.Dispose();
         _tray?.Dispose();

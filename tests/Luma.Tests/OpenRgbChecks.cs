@@ -68,6 +68,8 @@ internal static partial class OpenRgbChecks
             }
             Equal(2L, sdk.Devices[0].Delivery!.Writes);
             Equal(6L, sdk.Devices[1].Delivery!.Writes);
+            Equal(new CommandValue(CommandKind.Color, new(4, 34, 66)), sdk.Devices[0].Command!.Read());
+            Equal(new CommandValue(CommandKind.Color, new(5, 34, 66)), sdk.Devices[1].Command!.Read());
             now += 100;
             var settle = sdk.ApplyAsync(new Rgb(5, 34, 66), exclude, peer.Token);
             Equal((byte)5, (await peer.Expect(1, 1101))[^4]);
@@ -108,6 +110,8 @@ internal static partial class OpenRgbChecks
                 Equal(step == 1 ? (byte)0 : color.R, frame[10]);
                 Equal(color.R, frame[14]);
                 await update;
+                Equal(new CommandValue(step == 1 ? CommandKind.PartialColor : CommandKind.Color, color),
+                    mouse.Command!.Read());
             }
         });
         asyncTest("Waking a receiver repeats only its mode and filtered pixels, never its MSI or RAM peers", async () =>

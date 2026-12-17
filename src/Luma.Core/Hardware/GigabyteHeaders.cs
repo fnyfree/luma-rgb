@@ -32,16 +32,32 @@ internal static class GigabyteHeaders
         if (description.Length > 28 || string.IsNullOrWhiteSpace(description) ||
             description.AsSpan().ContainsAnyExceptInRange(' ', '~')) return null;
 
-        return location.AsSpan(hid.Length, pidLength) switch
+        var layout = location.AsSpan(hid.Length, pidLength) switch
         {
-            "5702" => Match5702(name, zones, modeCount),
-            "5711" => Match5711(name, zones, modeCount),
+            "5702" => Match5702(name),
+            "5711" => Match5711(name),
             _ => null
         };
+        return layout is { } known && known.Modes == modeCount && known.Zones.Length == zones ? known.Zones : null;
     }
 
-    // Single-controller products with a unique entry in GigabyteFusion2USB_Devices.cpp.
-    private static SdkZoneSpec[]? Match5702(string name, int zones, int modeCount)
+    // Both transports share the exact SMBIOS mapping. Direct output is restricted
+    // to single-controller boards, and must separately match the USB collection.
+    internal static ushort Product(string board)
+    {
+        if (string.IsNullOrWhiteSpace(board)) return 0;
+        if (Match5702(board) != null) return 0x5702;
+        return Match5711(board) != null ? (ushort)0x5711 : (ushort)0;
+    }
+
+    internal static SdkZoneSpec[]? Candidate(string board, ushort product) => product switch
+    {
+        0x5702 => Match5702(board)?.Zones,
+        0x5711 => Match5711(board)?.Zones,
+        _ => null
+    };
+
+    private static (int Modes, SdkZoneSpec[] Zones)? Match5702(string name)
     {
         // Mask 0x15F adds two whole-device waves, never additional per-zone modes.
         return name switch
@@ -60,24 +76,20 @@ internal static class GigabyteHeaders
             "Z690 UD AX DDR4" or "Z690 UD AX DDR4 V2" or "Z690 UD AX V2" or "Z690 UD DDR4" or "Z690 UD DDR4 V2" or
             "Z690M AORUS ELITE AX DDR4" or "Z690M AORUS ELITE DDR4" or "Z790 AERO G" or "Z790 D DDR4" or
             "Z790 GAMING PLUS AX" or "Z790 GAMING X" or "Z790 GAMING X AX" or "Z790 S DDR4" or "Z790 S WIFI DDR4" or
-            "Z790 UD" or "Z790 UD AC" or "Z790 UD AX"
-                when zones == 4 && modeCount == 7 => [Header1, Header2, C1, C2],
+            "Z790 UD" or "Z790 UD AC" or "Z790 UD AX" => (7, [Header1, Header2, C1, C2]),
 
             // Layout 24, effects mask 0x05F
             "B550 EAGLE" or "B550 EAGLE WIFI6" or "B550 GAMING X" or "B550 GAMING X V2" or "B550 UD AC" or
             "B550 UD AC-Y1" or "B550 VISION D" or "B550 VISION D-P" or "B550M AORUS ELITE" or
             "B550M AORUS ELITE AX" or "B550M DS3H" or "B550M DS3H AC" or "B550M DS3H AC R2" or "B550M DS3H R2" or
             "B550M GAMING X WIFI6" or "B650 AERO G" or "B650 GAMING X" or "B650 GAMING X AX" or
-            "B650 GAMING X AX V2" or "X670 AORUS ELITE AX" or "X670 GAMING X AX"
-                when zones == 5 && modeCount == 7 => [Header1, Header2, C1, Cpu, C2],
+            "B650 GAMING X AX V2" or "X670 AORUS ELITE AX" or "X670 GAMING X AX" => (7, [Header1, Header2, C1, Cpu, C2]),
 
             // Layout 24, effects mask 0x15F
-            "X570S AERO G"
-                when zones == 5 && modeCount == 9 => [Header1, Header2, C1, Cpu, C2],
+            "X570S AERO G" => (9, [Header1, Header2, C1, Cpu, C2]),
 
             // Layout 25, effects mask 0x05F
-            "A520 AORUS ELITE" or "Z590 AORUS TACHYON"
-                when zones == 5 && modeCount == 7 => [Header1, Header2, C1, Chipset, C2],
+            "A520 AORUS ELITE" or "Z590 AORUS TACHYON" => (7, [Header1, Header2, C1, Chipset, C2]),
 
             // Layout 25, effects mask 0x15F
             "B660M AORUS PRO" or "B660M AORUS PRO AX" or "B660M AORUS PRO AX DDR4" or "B660M AORUS PRO DDR4" or
@@ -85,18 +97,16 @@ internal static class GigabyteHeaders
             "B760M AORUS ELITE DDR4" or "Z690 AORUS TACHYON" or "Z790 AORUS ELITE" or "Z790 AORUS ELITE AX" or
             "Z790 AORUS ELITE AX DDR4" or "Z790 AORUS ELITE AX ICE" or "Z790 AORUS ELITE AX-W" or
             "Z790 AORUS ELITE DDR4" or "Z790 AORUS TACHYON" or "Z790M AORUS ELITE" or "Z790M AORUS ELITE AX" or
-            "Z790M AORUS ELITE AX ICE"
-                when zones == 5 && modeCount == 9 => [Header1, Header2, C1, Chipset, C2],
+            "Z790M AORUS ELITE AX ICE" => (9, [Header1, Header2, C1, Chipset, C2]),
 
             // Layout 31, effects mask 0x15F
             "B650 AORUS ELITE" or "B650 AORUS ELITE AX" or "B650M AORUS ELITE" or "B650M AORUS ELITE AX" or
-            "B650M AORUS ELITE AX ICE" or "B650M AORUS PRO AX"
-                when zones == 6 && modeCount == 9 => [Header1, Header2, C1, Cpu, Chipset, C2],
+            "B650M AORUS ELITE AX ICE" or "B650M AORUS PRO AX" => (9, [Header1, Header2, C1, Cpu, Chipset, C2]),
             _ => null
         };
     }
 
-    private static SdkZoneSpec[]? Match5711(string name, int zones, int modeCount)
+    private static (int Modes, SdkZoneSpec[] Zones)? Match5711(string name)
     {
         // Only linear headers with fixed single LEDs. Exclude the firmware-dependent
         // LED10/LED11 mappings and the layouts with shared or segmented strips.
@@ -107,16 +117,14 @@ internal static class GigabyteHeaders
             "B850 EAGLE ICE" or "B850 EAGLE WIFI6E" or "B850 EAGLE WIFI7 ICE" or "B850 GAMING WIFI6" or
             "B850M C" or "B850M DS3H" or "B850M DS3H ICE" or "B850M EAGLE WIFI6E" or "B850M EAGLE WIFI6E ICE" or
             "B850M EAGLE WIFI7" or "B850M FORCE" or "B850M FORCE V2" or "B850M FORCE WIFI6E" or
-            "B850M FORCE WIFI6E V2" or "X870 AORUS TACHYON ICE" or "X870 GAMING WIFI6"
-                when zones == 4 && modeCount == 7 => [Argb1, Argb2, Argb3, LedC],
+            "B850M FORCE WIFI6E V2" or "X870 AORUS TACHYON ICE" or "X870 GAMING WIFI6" => (7, [Argb1, Argb2, Argb3, LedC]),
 
             // Layout 9, effects mask 0x1DF
             "B850 AORUS ELITE WIFI7" or "B850 AORUS ELITE WIFI7 ICE" or "B850 GAMING X WIFI6E" or
             "B850M AORUS ELITE" or "B850M AORUS ELITE WIFI6E" or "B850M AORUS ELITE WIFI6E ICE" or
             "B850M AORUS ELITE WIFI7 ICE-P" or "B850M GAMING X WIFI6E" or
             "X870 AORUS ELITE WIFI7" or "X870 AORUS ELITE WIFI7 ICE" or "X870 EAGLE WIFI7" or
-            "X870 GAMING X WIFI7" or "X870M AORUS ELITE WIFI7" or "X870M AORUS ELITE WIFI7 ICE"
-                when zones == 5 && modeCount == 11 => [Argb1, Argb2, Argb3, Chipset, LedC],
+            "X870 GAMING X WIFI7" or "X870M AORUS ELITE WIFI7" or "X870M AORUS ELITE WIFI7 ICE" => (11, [Argb1, Argb2, Argb3, Chipset, LedC]),
             _ => null
         };
     }

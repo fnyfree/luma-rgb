@@ -12,7 +12,7 @@ Get-FileHash .\dist\compact\Luma.exe -Algorithm SHA256
 Get-AuthenticodeSignature .\dist\compact\Luma.exe
 ```
 
-默认生成精简版 `compact`、便携版 `portable` 和源码归档。便携版自带 .NET 运行时。两个基础版本均不包含 OpenRGB 和 PawnIO 安装包，已发布的 1.2.4 便携版也一样。
+默认生成精简版 `compact`、便携版 `portable` 和源码归档。便携版自带 .NET 运行时。两个基础版本均不附带安装程序。四种桌面构建都内嵌两份通过 SHA-256 校验的 PawnIO 总线模块，随包附上对应许可。
 
 归档按固定顺序和时间戳写入，逐个条目读回并核对哈希。运行目录中可能保存用户自己的 `Data`，**只分发脚本生成的归档**。不要直接压缩运行目录。
 
@@ -34,7 +34,7 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Offline
 | `Luma-RGB-<版本>-win-x64-full.zip` | `dist/full` | 自带便携版的 .NET 运行时、原生 DLL 和许可，完整解压后启动 `Luma.exe` |
 | `Luma-RGB-<版本>-win-x64-integrated.zip` | `dist/integrated` | 沿用精简版主程序，需预装 .NET 10 桌面运行时 x64 |
 
-两份离线包都要保留主程序旁的 `Components` 目录，其中有 OpenRGB 官方 MSI、PawnIO 安装程序和 `manifest.json`。OpenRGB 许可位于 `licenses/OpenRGB-GPL-2.0.txt`。第三方安装包单独保存，不参与 Luma 的签名。启动 Luma 不会自动安装组件，需要时在「设备 → 硬件扩展」中选择相应向导。
+两份离线包都要保留主程序旁的 `Components` 目录，其中有未修改的 PawnIO 安装程序和 `manifest.json`。不得混入旧版 OpenRGB MSI、解包后的兼容引擎、配置、测量数据或本地验证工具。驱动安装包保留上游签名，不参与 Luma 的签名。使用者自行决定是否安装。单独验证旧版兼容引擎时才使用 `components.ps1 -IncludeEngine`。
 
 默认缓存目录是 `.tools/official`。改用已有目录时，分别传入 `-Cache` 和 `-ComponentCache`。脚本校验两份离线包的必需文件，打包后再用 [桌面测试](TESTING.md) 检查 `dist/full/Components` 中的实际文件。仅在整个构建成功后使用本次产物。此时 `SHA256SUMS.txt` 列出五份 ZIP，`EXECUTABLES.sha256` 列出四个目录的主程序。
 
@@ -42,8 +42,8 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Offline
 
 合入 `main` 前完成两项准备。
 
-1. 在 `Directory.Build.props` 中把 `Version` 提高到新的三段式正式版本号，例如 `1.2.7`。
-2. 新建 `docs/releases/v1.2.7.md`。首行使用 `# Luma RGB 1.2.7 · 本次更新摘要`，正文写明升级方法、验证范围、签名状态与下载链接。可参考 [1.2.6 更新说明](releases/v1.2.6.md)。链接中的标签和源码包名要与新版本一致。
+1. 在 `Directory.Build.props` 中把 `Version` 提高到新的三段式正式版本号，例如 `1.3.0`。
+2. 新建 `docs/releases/v1.3.0.md`。首行使用 `# Luma RGB 1.3.0 · 本次更新摘要`，正文写明升级方法、验证范围、签名状态与下载链接。可参考 [1.2.6 更新说明](releases/v1.2.6.md)。链接中的标签和源码包名要与新版本一致。
 
 [Windows 工作流](../.github/workflows/windows.yml)会在主仓库的 `main` 收到推送时核对最新版。版本号没有提高或说明文件缺失时，只做普通构建。资料齐全后会验证组件和上游源码，构建四种 Windows 包，运行核心测试、两种桌面测试、离屏渲染、离线组件和 MSIX 检查。任一步失败都会阻止发布。PR、其他分支、标签和派生仓库无法进入发布任务。
 
@@ -73,7 +73,7 @@ pwsh -NoProfile -File .\scripts\release.ps1 -Mode Check
 - 在干净的发布提交上执行。校验失败时核对上游版本、内容及许可。压缩格式改变也会导致哈希变化。需要复现旧版时，可将对应 Release 的 `third-party-sources` 归档中的原始 `.tar.gz`、`.tar.xz` 文件放回组件缓存。
 - 核对 `SHA256SUMS.txt` 列出的六份 ZIP，含四个 Windows 版本、Luma 源码和一份独立的第三方源码。后者收录来源清单和许可文件。两种离线版均保留安装程序原文件。源码和许可证来自上游项目，第三方源码包只需上传一份。
 - 本地预检目录位于 `artifacts/release/<本次编号>`，含六个归档、`SHA256SUMS.txt` 和 `EXECUTABLES.sha256`。测试脚本以小型样本模拟 GitHub，不会调用真实发布接口。
-- 从公开下载链接回读附件，逐项检查哈希。将 `full` 解压到空目录，核对主程序及 DLL、两份安装包、`manifest.json` 和许可文件。执行[组件检查](TESTING.md)，无需安装驱动或写入硬件。
+- 从公开下载链接回读附件，逐项检查哈希。将 `full` 解压到空目录，核对主程序、DLL、唯一的驱动安装包、`manifest.json` 和许可文件。执行[组件检查](TESTING.md)，无需安装驱动或写入硬件。
 
 ## 发布者身份
 
@@ -118,7 +118,7 @@ $display = Read-Host 'Package/Properties/PublisherDisplayName'
 
 脚本输出待审核的 MSIX 及 `MSIX.sha256`，版本来自 `Directory.Build.props`，末段固定为 0。它不会登录或提交商店。桌面程序使用 `runFullTrust` 访问设备接口、托盘和本地配置。提交时应向审核人员解释用途。该能力不授予管理员权限。
 
-商店环境使用独立配置目录，启动任务默认关闭，通过 Windows「应用 → 启动」管理。商店环境保留已安装的硬件接口、本机 OpenRGB SDK 和水冷屏，停用第三方组件的下载、安装和自动启动。经授权取得可安装的测试包后，需另测真实包身份、数据保存和升级、启动任务、托盘进程及设备访问。MakeAppx 校验不代表上架成功，也不会消除本地 EXE 的 SmartScreen 提示。
+商店环境使用独立配置目录，启动任务默认关闭，通过 Windows「应用 → 启动」管理。商店环境保留已安装的硬件接口、本机 OpenRGB SDK 和水冷屏，停用内存驱动直连、第三方组件下载、安装和临时引擎。经授权取得可安装的测试包后，需另测真实包身份、数据保存和升级、启动任务、托盘进程及设备访问。MakeAppx 校验不代表上架成功，也不会消除本地 EXE 的 SmartScreen 提示。
 
 ## 发布前复核
 

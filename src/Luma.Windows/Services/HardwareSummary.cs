@@ -12,23 +12,29 @@ internal static class HardwareSummary
 
     internal sealed record Background(OutputFactory.EnvironmentState? Controllers,
         ServiceState SignalService, bool Trcc, ServiceState OpenRgbService, ServiceState PawnService,
-        PackageState? Engine = null, PackageState? Driver = null);
+        PackageState? Engine = null, PackageState? Driver = null, ControlEvidence? Evidence = null);
 
     internal static string DisplayName(LightDevice device, Inventory? machine, DeviceReport? report)
     {
         if (device.MemoryAddress is not byte address) return device.Name;
         string title = device.Name;
-        // SMBIOS slots cannot be matched to an I²C address. Only attach a common model
-        // label when every populated DIMM agrees and all are represented in the SDK.
-        if (title == "ENE DRAM" && machine?.Memory is { Length: > 0 } modules &&
-            report?.Devices.Count(d => d.MemoryAddress.HasValue) == modules.Length &&
-            modules.All(m => m.Part == modules[0].Part && m.Standard == modules[0].Standard &&
-                m.Manufacturer.Equals("Gloway", StringComparison.OrdinalIgnoreCase)))
-            title = $"光威 {modules[0].Standard}";
+        // Slot names don't map to controller addresses. Show a common retail
+        // label only when we can account for the whole kit, regardless of brand.
+        if (title == "ENE DRAM" && device.Category == DeviceClass.Memory &&
+            machine?.Memory is { Length: > 0 } modules && EneMemory.CanGroup(modules) &&
+            report?.Devices.Count(d => d.Category == DeviceClass.Memory) == modules.Length &&
+            report.Devices.Where(d => d.Category == DeviceClass.Memory && d.MemoryAddress is >= 0x70 and <= 0x73)
+                .Select(d => d.MemoryAddress).Distinct().Count() == modules.Length)
+        {
+            string vendor = Clean(modules[0].Manufacturer);
+            if (vendor.Equals("Gloway", StringComparison.OrdinalIgnoreCase)) vendor = "光威";
+            if (vendor.Length is > 0 and <= 32 && vendor.Any(char.IsLetter))
+                title = $"{vendor} {modules[0].Standard}";
+        }
         return $"{title}  ·  0x{address:X2}";
     }
 
-    // Only the report button requests this snapshot. Hashing the two installers never
+    // Only the report button requests this snapshot. Hashing component files never
     // runs during a device refresh or as part of the controller watchdog.
     internal static Background Inspect(ComponentStore? store)
     {
@@ -50,7 +56,7 @@ internal static class HardwareSummary
             { return PackageState.Damaged; }
         }
         return new(state, OutputFactory.Service("SignalRgb.Service"), trcc, service, OutputFactory.Service("PawnIO"),
-            InspectFile(ComponentStore.Engine), InspectFile(ComponentStore.Driver));
+            InspectFile(ComponentStore.Engine), InspectFile(ComponentStore.Driver), ControlEvidence.Inspect());
     }
 
     internal static string ServiceLabel(ServiceState? service) => service switch
@@ -85,6 +91,9 @@ internal static class HardwareSummary
             "已匹配 OpenRGB 1.1 接收器。请唤醒外设，在「硬件扩展」检查接口。";
     }
 
+    internal static string EngineLabel(PackageState? package) =>
+        package == PackageState.Missing ? "  ·  可选兼容引擎未下载" : PackageLabel(package);
+
     internal static string PackageLabel(PackageState? package) => package switch
     {
         PackageState.Bundled => "  ·  随附离线包",
@@ -95,7 +104,7 @@ internal static class HardwareSummary
     };
 
     internal static string Edition(Background? background) =>
-        background is { Engine: PackageState.Bundled, Driver: PackageState.Bundled }
+          background is { Driver: PackageState.Bundled }
             ? OutputFactory.Compact ? "精简离线版" : "完整离线版"
             : OutputFactory.Compact ? "精简版" : "便携版";
 
@@ -150,7 +159,7 @@ internal static class HardwareSummary
             var owner = companion ? "  ·  Luma 扩展引擎运行中" :
                 state is { OpenRgb: true, OpenRgbService: false } && background.OpenRgbService != ServiceState.Running
                     ? "  ·  外部引擎运行中" : "";
-            text.AppendLine($"OpenRGB  ·  系统服务{ServiceLabel(background.OpenRgbService)}{PackageLabel(background.Engine)}{owner}");
+            text.AppendLine($"OpenRGB  ·  系统服务{ServiceLabel(background.OpenRgbService)}{EngineLabel(background.Engine)}{owner}");
             text.AppendLine($"PawnIO  ·  驱动服务{ServiceLabel(background.PawnService)}{PackageLabel(background.Driver)}");
             if (state != null)
             {
@@ -169,6 +178,7 @@ internal static class HardwareSummary
                     text.AppendLine("华硕 Aura  ·  工作状态预设  ·  恒亮");
             }
             if (state is { IGame: true }) text.AppendLine("iGame Center  ·  正在运行");
+            if (state is { Fusion: true }) text.AppendLine("技嘉 RGB Fusion / GCC  ·  正在运行");
             if (state is { MysticLight: true }) text.AppendLine("MSI Mystic Light  ·  正在运行");
             if (state is { SteelSeries: true }) text.AppendLine("SteelSeries GG / Engine  ·  正在运行");
             if (background.Trcc) text.AppendLine("TRCC  ·  正在运行");
@@ -179,8 +189,12 @@ internal static class HardwareSummary
     internal static string Mode(OutputKind kind) => kind switch
     {
         OutputKind.Auto => "自动连接", OutputKind.Aura => "ASUS Aura USB",
+        OutputKind.AuraAddressable => "华硕独立 ARGB（实验）",
         OutputKind.AuraSdk => "ASUS Aura SDK", OutputKind.Colorful => "七彩虹 iGame",
         OutputKind.Nvidia => "NVIDIA 灯区",
+        OutputKind.Ene => "ENE 内存直连",
+        OutputKind.Fusion => "技嘉 USB（实验）",
+        OutputKind.SteelSeries => "赛睿 Aerox 2.4 GHz（实验）",
         OutputKind.OpenRgb => "OpenRGB SDK", OutputKind.Windows => "Windows 动态照明", _ => "仅预览"
     };
 

@@ -96,9 +96,9 @@ internal static class ControllerSnapshot
     internal struct Matches
     {
         private int _openRgb;
-        private bool _signal, _lighting, _igame, _trcc, _mystic, _steel;
+        private bool _signal, _lighting, _igame, _trcc, _mystic, _steel, _fusion;
         internal readonly RunningApps Apps => new(_signal, _openRgb != 0, _lighting, _igame, _trcc)
-            { SoleEnginePid = Math.Max(0, _openRgb), MysticLight = _mystic, SteelSeries = _steel };
+            { SoleEnginePid = Math.Max(0, _openRgb), MysticLight = _mystic, SteelSeries = _steel, Fusion = _fusion };
 
         internal void Add(ReadOnlySpan<char> name, int pid)
         {
@@ -114,6 +114,11 @@ internal static class ControllerSnapshot
                 _mystic = true;
             else if (name.Equals("SteelSeriesGG.exe", rule) || name.Equals("SteelSeriesEngine3.exe", rule) ||
                 name.Equals("SteelSeriesGGClient.exe", rule)) _steel = true;
+            // gcc.exe is also a compiler. Use the vendor's lighting service or
+            // dedicated RGB executable, never the ambiguous front-end name alone.
+            else if (name.Equals("RGBFusion.exe", rule) || name.Equals("RGBFusionRun.exe", rule) ||
+                name.Equals("GCCService.exe", rule) ||
+                name.Equals("GvLedService.exe", rule)) _fusion = true;
         }
     }
 }

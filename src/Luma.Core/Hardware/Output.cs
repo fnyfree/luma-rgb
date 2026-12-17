@@ -17,6 +17,8 @@ public sealed record LightSection(string Id, string Name, int First, int Count);
 /// <summary>A validated linear ARGB connector on a supported OpenRGB motherboard.</summary>
 public sealed record SdkHeader(int Zone, int Number, string Section, int First, int Count, int Maximum);
 
+internal readonly record struct LampProfile(ushort Vendor, ushort Product, int? IntervalMs);
+
 public sealed record LightDevice(string Id, string Name, string Detail, int LedCount,
     DeviceClass Category = DeviceClass.Other)
 {
@@ -26,19 +28,30 @@ public sealed record LightDevice(string Id, string Name, string Detail, int LedC
     public LightSection[] Sections { get; init; } = [];
     public SdkHeader[] Headers { get; init; } = [];
     public byte? MemoryAddress { get; init; }
+    internal byte? ArgbPort { get; init; }
     public ushort? SteelSeriesProduct { get; init; }
+    // Populated by drivers, included only in an explicitly expanded diagnostic.
+    public string? ControllerFirmware { get; init; }
     // The tray reads this directly when exporting a mixed SDK connection.
     // No per-frame status messages or counters are sent to the panel.
     [System.Text.Json.Serialization.JsonIgnore]
     public OutputActivity? Delivery { get; internal init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public int BreathWindowMs { get; internal init; }
+    internal OutputCommand? Command { get; init; }
+    internal TransferCadence? Cadence { get; init; }
+    internal LampProfile? WindowsLamp { get; init; }
+    internal IEneTiming? MemoryTiming { get; init; }
     public static string Key(string prefix, string identity) =>
         prefix + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)).AsSpan(0, 12));
 }
 
 public interface ILightOutput : IDisposable
 {
+    bool NeedsWrite => false;
+    // Opt in only if a completed ApplyAsync has released every reference and
+    // registration on its write token. Other backends get an isolated deadline.
+    bool ReuseWriteDeadline => false;
     IReadOnlyList<LightDevice> Devices { get; }
     IReadOnlyList<SkippedLight> Skipped => [];
     string Description { get; }
@@ -61,6 +74,16 @@ public readonly record struct AnimationSample(Effect Effect, Rgb? BoardColor = n
 public interface IHeaderOutput : ILightOutput
 {
     ValueTask ApplyAsync(Rgb color, string[] excluded, HeaderPhase phase, CancellationToken cancellation);
+}
+
+// Backends with several independently paced endpoints may coalesce intermediate
+// animation samples. A final/manual write always uses the regular, draining path.
+internal interface IAnimatedOutput : ILightOutput
+{
+    static long ClockMs => System.Diagnostics.Stopwatch.GetElapsedTime(0).Ticks / TimeSpan.TicksPerMillisecond;
+    long PendingAt { get; }
+    ValueTask ApplyAnimationAsync(Rgb color, string[] excluded, HeaderPhase phase,
+        CancellationToken cancellation, AnimationSample sample);
 }
 
 public enum ConnectionState { Preview, Searching, Ready, Paused, Unavailable }
@@ -112,8 +135,9 @@ public sealed class OutputWorker : IAsyncDisposable
     private readonly TimeProvider _time;
     private readonly Func<long, bool>? _isCurrent;
     private readonly OutputActivity _activity = new();
+    private volatile bool _board;
     private long _pendingAt;
-    internal bool ModeDue => Volatile.Read(ref _pendingAt) is > 0 and var at && OpenRgbOutput.ClockMs >= at;
+    internal bool ModeDue => Volatile.Read(ref _pendingAt) is > 0 and var at && IAnimatedOutput.ClockMs >= at;
     private long _generation;
     private int _discard;
 
@@ -131,16 +155,25 @@ public sealed class OutputWorker : IAsyncDisposable
         HeaderPhase phase = HeaderPhase.None, AnimationSample? animation = null)
     {
         var stamp = refresh ? Interlocked.Increment(ref _generation) : Interlocked.Read(ref _generation);
+        // A single physical owner needs only its own target. Keep the joint
+        // sample for the SDK, which can own both transports in one connection.
+        if (animation is { BoardColor: Rgb board } sample && settings.Output != OutputKind.OpenRgb)
+        {
+            if (_board && sample.Effect == Effect.Breathe &&
+                phase == HeaderPhase.None && color != Rgb.Black) color = board;
+            animation = sample with { BoardColor = null };
+        }
         _frames.Writer.TryWrite(new(settings, color, stamp, intent, phase, animation));
     }
 
     private async Task PumpAsync()
     {
         ILightOutput? output = null;
-        CancellationTokenSource? sdkDeadline = null;
+        CancellationTokenSource? deadline = null;
         Request? prior = null;
         int? serialPort = null;
         var retryAt = DateTimeOffset.MinValue;
+        bool awaitReconnect = false;
         var checkAt = DateTimeOffset.MinValue;
         var token = _stopping.Token;
         Rgb? last = null, lastBoard = null;
@@ -161,8 +194,9 @@ public sealed class OutputWorker : IAsyncDisposable
             // error or make the next frame reuse a half-closed transport.
             var previous = output;
             output = null;
-            sdkDeadline?.Dispose();
-            sdkDeadline = null;
+            _board = false;
+            deadline?.Dispose();
+            deadline = null;
             Volatile.Write(ref _pendingAt, 0);
             last = lastBoard = null;
             lastPhase = HeaderPhase.None;
@@ -203,8 +237,17 @@ public sealed class OutputWorker : IAsyncDisposable
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     // Some ASUS HALs take more than 50 s to enumerate even in a normal desktop
                     // session. Only this worker waits. Switching devices and shutdown still cancel it.
-                    timeout.CancelAfter(TimeSpan.FromSeconds(settings.Output == OutputKind.AuraSdk ? 85 : 6));
+                    timeout.CancelAfter(TimeSpan.FromSeconds(settings.Output switch
+                    {
+                        OutputKind.AuraSdk => 85,
+                        OutputKind.Ene => 12, // signature + controller reads for up to four DIMMs
+                        _ => 6
+                    }));
+                    _activity.Connecting();
+                    long connecting = System.Diagnostics.Stopwatch.GetTimestamp();
                     output = await _factory.ConnectAsync(settings, timeout.Token).ConfigureAwait(false);
+                    _activity.Connected(connecting);
+                    _board = output.Devices.Count > 0 && output.Devices[0].Cadence?.Board == true;
                     if (output is OpenRgbOutput sdk && serialPort == settings.SdkPort) sdk.UseSerialWrites();
                     stage = OutputStage.Enumerate;
                     // A user-reserved board is a valid, idle connection. Keep the
@@ -232,32 +275,43 @@ public sealed class OutputWorker : IAsyncDisposable
                 if (output.Devices.Count == 0) return;
                 if (last == request.Color && lastBoard == request.Animation?.BoardColor &&
                     lastPhase == request.Phase && ReferenceEquals(exclusions, settings.Excluded) &&
-                    output is not OpenRgbOutput { NeedsWrite: true }) return;
+                    !output.NeedsWrite) return;
                 if (Volatile.Read(ref _discard) != 0) return;
                 var firstWrite = last == null;
                 // The router may still be validating a newer request while a vendor
                 // handshake finishes. Don't flash an old color before its first frame.
                 if (firstWrite && _isCurrent?.Invoke(request.Intent) == false) return;
-                // The SDK writer completes each request and releases its token
-                // before returning. Reuse the timer on this connection only.
-                // A failed request always goes through Reset, never a token reset.
-                using var isolated = output is OpenRgbOutput ? null : CancellationTokenSource.CreateLinkedTokenSource(token);
-                var write = isolated ?? (sdkDeadline ??= CancellationTokenSource.CreateLinkedTokenSource(token));
-                write.CancelAfter(TimeSpan.FromSeconds(2));
+                // Reuse one timer per eligible connection. A failed request
+                // disposes the deadline along with its connection in Reset().
+                using var isolated = output.ReuseWriteDeadline ? null : CancellationTokenSource.CreateLinkedTokenSource(token);
+                var write = isolated ?? (deadline ??= CancellationTokenSource.CreateLinkedTokenSource(token));
+                // ENE verifies the whole volatile buffer on first write and
+                // blackout (also when muting individual DIMMs). Allow a slow
+                // bus to finish those reads. Animation keeps the short timeout,
+                // and the separate shutdown/route token can always cancel both.
+                bool verifyMemory = settings.Output == OutputKind.Ene && (firstWrite ||
+                    request.Color == Rgb.Black || !ReferenceEquals(exclusions, settings.Excluded));
+                write.CancelAfter(TimeSpan.FromSeconds(verifyMemory ? 14 : 2));
                 stage = OutputStage.Write;
                 var previousCount = output.Devices.Count;
                 long started = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (request.Animation is { } sample && output is OpenRgbOutput streaming)
+                if (request.Animation is { } sample && output is IAnimatedOutput streaming)
                     await streaming.ApplyAnimationAsync(request.Color, settings.Excluded, request.Phase, write.Token, sample).ConfigureAwait(false);
                 else if (output is IHeaderOutput headers)
                     await headers.ApplyAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
                 else
                     await output.ApplyAsync(request.Color, settings.Excluded, write.Token).ConfigureAwait(false);
-                if (output is OpenRgbOutput server)
+                if (isolated == null)
                 {
                     write.CancelAfter(Timeout.Infinite);
-                    Volatile.Write(ref _pendingAt, server.PendingAt);
+                    write.Token.ThrowIfCancellationRequested();
                 }
+                if (output is IAnimatedOutput paced) Volatile.Write(ref _pendingAt, paced.PendingAt);
+                if (!firstWrite && request.Animation.HasValue && request.Phase == HeaderPhase.None &&
+                    request.Color != Rgb.Black && output.Devices.Count > 0 &&
+                    output.Devices[0].Cadence is { } cadence)
+                    cadence.Measure(System.Diagnostics.Stopwatch.GetElapsedTime(started));
+                if (firstWrite) _activity.FirstWrite(started);
                 _activity.Written(started, request.Animation.HasValue);
                 last = request.Color;
                 lastBoard = request.Animation?.BoardColor;
@@ -269,7 +323,7 @@ public sealed class OutputWorker : IAsyncDisposable
             catch (Exception error) when (!token.IsCancellationRequested)
             {
                 _activity.Failed();
-                var skipped = output?.Skipped ?? [];
+                var skipped = output?.Skipped ?? (error as OutputIOException)?.Skipped ?? [];
                 int sdkVersion = (output as OpenRgbOutput)?.Version ?? 0;
                 Reset();
                 var reason = error switch
@@ -285,8 +339,13 @@ public sealed class OutputWorker : IAsyncDisposable
                 bool fallback = error is OpenRgbOutput.BatchTimeout && settings.Output == OutputKind.OpenRgb &&
                     serialPort != settings.SdkPort;
                 if (fallback) serialPort = settings.SdkPort;
-                int retry = fallback ? 1 : error is DeviceBusyException ? 2 :
-                    settings.Output is OutputKind.AuraSdk or OutputKind.Nvidia ? 90 : 8;
+                // An identified but unsupported firmware/layout cannot become
+                // compatible by continuously rescanning the SMBus in the tray.
+                // A reconnect, resume or changed route creates a fresh generation.
+                awaitReconnect = settings.Output == OutputKind.Ene && stage == OutputStage.Connect &&
+                    error is OutputIOException { Problem: OutputProblem.MemoryUnsupported, Skipped.Count: > 0 };
+                int retry = awaitReconnect ? 0 : fallback ? 1 : error is DeviceBusyException ? 2 :
+                    settings.Output is OutputKind.AuraSdk or OutputKind.Nvidia or OutputKind.Ene ? 90 : 8;
                 retryAt = _time.GetUtcNow().AddSeconds(retry);
                 _report(new(error is DeviceBusyException ? ConnectionState.Paused : ConnectionState.Unavailable,
                     reason, []) { Skipped = skipped, SdkVersion = sdkVersion, Fault = OutputFault.From(error, stage, retry),
@@ -307,6 +366,7 @@ public sealed class OutputWorker : IAsyncDisposable
                 {
                     Reset();
                     prior = request;
+                    awaitReconnect = false;
                     retryAt = checkAt = DateTimeOffset.MinValue;
                     if (settings.Output == OutputKind.Preview)
                         _report(new(ConnectionState.Preview, "仅预览，未向设备发送颜色。", []));
@@ -321,7 +381,7 @@ public sealed class OutputWorker : IAsyncDisposable
                 // Read the clock only after the frame is classified: checks key off this
                 // counter to know a frame has passed the last-frame decision point.
                 var now = _time.GetUtcNow();
-                if (settings.Output == OutputKind.Preview) { stashed = null; continue; }
+                if (settings.Output == OutputKind.Preview || awaitReconnect) { stashed = null; continue; }
                 if (now < retryAt && !lastFrame)
                 {
                     stashed = request;

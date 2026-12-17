@@ -32,6 +32,7 @@ internal sealed record ScreenReport(bool Found, bool Connected, string Message, 
     internal static ScreenReport Initial => new(false, false, "正在检查水冷屏…", default);
     // Only the tray records transitions. Never serialize a separate event with each preview.
     internal LogEvent? Diagnostic { get; init; }
+    internal ScreenTransfer? LastTransfer { get; init; }
 }
 
 internal sealed record ScreenRequest(ScreenSettings Options, string Folder, bool AllowOutput,
@@ -249,7 +250,11 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                 if (!wants || opt.Face != ScreenFace.Motion || opt.ClipHash != _clip.Info.Hash) CloseClip();
                 else _playback.Update(now, true, opt.Loop, opt.SpeedPercent);
             }
-            if (!wants) { _pixels = _frame = null; _last = null; }
+            // A hidden, dark or disconnected screen needs no preview canvas.
+            // Invalidate its render key so showing the page rebuilds the pixels.
+            _pixels = null;
+            _last = null;
+            if (_panel == null) _frame = null;
             Report(label);
             return _panel != null ? ScreenRefresh.KeepAlive : wants ? 1500 : 45000;
         }
@@ -373,7 +378,9 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         // While in the tray, a keep-alive or a new playback frame normally has
         // no changes to publish. Avoid allocating an identical UI snapshot.
         bool connected = _panel != null;
+        var transfer = _panel?.LastTransfer;
         if (_reported.Found == _found && _reported.Connected == connected && _reported.Message == message &&
+            _reported.LastTransfer == transfer &&
             _reported.Sensors == sample && _reported.Preview == preview && _reported.Clip == clip &&
             _reported.Position == position && _reported.Ended == ended) return;
         var diagnostic = _error != null && message == _error ? _failure :
@@ -381,17 +388,17 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                 _pending?.AllowOutput == false ? LogState.Preview : !_wanted ? LogState.Disabled :
                 _other ? LogState.Trcc : !connected ? LogState.Searching :
                 _brightness == 0 ? LogState.Dark : LogState.Written);
-        _reported = new(_found, connected, message, sample, preview, clip, position, ended) { Diagnostic = diagnostic };
+        _reported = new(_found, connected, message, sample, preview, clip, position, ended)
+            { Diagnostic = diagnostic, LastTransfer = transfer };
         _notify(_reported);
     }
 
     private void SendBlack()
     {
-        _pixels ??= new byte[TrccProtocol.PixelBytes];
         _frame ??= new byte[TrccProtocol.FrameBytes];
         if (_brightness != 0)
         {
-            TrccProtocol.Encode(_pixels, _frame, 0, 0);
+            TrccProtocol.EncodeBlack(_frame);
             _brightness = 0;
         }
         if (_panel != null) Transfer(_panel, _frame, Environment.TickCount64);

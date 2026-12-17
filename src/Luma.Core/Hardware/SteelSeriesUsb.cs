@@ -6,6 +6,26 @@ namespace Luma.Core.Hardware;
 // receiver can expose many HID collections. Never treat those as separate lights.
 public static class SteelSeriesUsb
 {
+    // Only the three-zone, 2.4 GHz receivers that share the 0x61 command.
+    // The wired, Bluetooth, Rival, Apex and reactive Aerox 9 layouts differ.
+    internal static bool Direct(ushort product) => product is 0x1838 or 0x1878 or 0x1890 or 0x1852 or 0x185C or 0x1860;
+    internal const int ReportSize = 65;
+
+    internal static void ZoneColor(Span<byte> report, int zone, Rgb color)
+    {
+        if (report.Length != ReportSize || (uint)zone >= 3) throw new ArgumentOutOfRangeException();
+        report.Clear();
+        report[1] = 0x61;
+        report[2] = 1;
+        report[3] = (byte)zone;
+        report[4] = color.R;
+        report[5] = color.G;
+        report[6] = color.B;
+    }
+
+    internal static bool ColorAcknowledged(ReadOnlySpan<byte> report) =>
+        report.Length == ReportSize && report[0] == 0 && report[1] == 0x61;
+
     public static ushort? Product(string location)
     {
         ReadOnlySpan<char> path = location;

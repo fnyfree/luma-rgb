@@ -17,7 +17,10 @@
   <ItemGroup>
     <ProjectReference Include="../Luma.Core/Luma.Core.csproj" />
     <InternalsVisibleTo Include="Luma.DesktopTests" />
+    <EmbeddedResource Include="Hardware/Native.json" LogicalName="Luma.Hardware.Native.json" />
     <EmbeddedResource Include="Hardware/Components.json" LogicalName="Luma.Hardware.Components.json" />
+    <EmbeddedResource Include="Hardware/Modules/SmbusPIIX4.bin" LogicalName="Luma.PawnIO.SmbusPIIX4.bin" />
+    <EmbeddedResource Include="Hardware/Modules/SmbusI801.bin" LogicalName="Luma.PawnIO.SmbusI801.bin" />
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
     <!-- Bound the short-lived allocation budget on large-cache CPUs. This is not
          a limit on live objects or media size. Let the runtime choose collection times. -->

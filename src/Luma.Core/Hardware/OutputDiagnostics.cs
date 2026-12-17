@@ -9,7 +9,7 @@ namespace Luma.Core.Hardware;
 public enum SkipCause
 {
     Unknown, Hidden, InactiveHeaders, ZeroLength, AutoSave, NoMode, InvalidDescriptor,
-    Rejected, LampUnavailable, NoLights, InvalidLayout, ReservedMsi
+    Rejected, LampUnavailable, NoLights, InvalidLayout, ReservedMsi, MemoryFirmware, MemoryLayout, MemoryProtocol
 }
 
 public sealed record SkippedLight(LightDevice Device, string Reason, SkipCause Cause = SkipCause.Unknown, int Code = 0)
@@ -30,11 +30,37 @@ public sealed record SkippedLight(LightDevice Device, string Reason, SkipCause C
         SkipCause.LampUnavailable => "未获 Windows 动态照明控制权，请检查应用优先级。",
         SkipCause.NoLights => "未返回可写入的灯珠。请在 Aura Sync 核对同步设备。",
         SkipCause.InvalidLayout => "灯珠数量超出支持范围。",
+        SkipCause.MemoryFirmware => "已识别 ENE 特征，固件尚未适配。",
+        SkipCause.MemoryLayout => "已识别 ENE 固件，灯珠数量与已知布局不符。",
+        SkipCause.MemoryProtocol => "控制器使用其他内存灯控协议。",
         _ => "控制器未提供可用的跳过原因。"
     };
 }
 
 public enum OutputStage { Routing, Conflict, Connect, Enumerate, Write }
+
+// One atomic value per live light. This is the last command accepted by
+// the transport. No color history, per-frame allocations or panel updates.
+internal enum CommandKind : byte { None, Color, VerifiedBuffer, Brightness, PartialColor, HeaderTest }
+internal readonly record struct CommandValue(CommandKind Kind, Rgb Color, byte Brightness = 0);
+
+internal sealed class OutputCommand
+{
+    private int _value;
+
+    internal void Completed(Rgb color, CommandKind kind = CommandKind.Color) =>
+        Volatile.Write(ref _value, (int)kind << 24 | color.R << 16 | color.G << 8 | color.B);
+
+    internal void Brightness(byte percent) => Volatile.Write(ref _value, (int)CommandKind.Brightness << 24 | percent);
+
+    internal CommandValue Read()
+    {
+        int value = Volatile.Read(ref _value);
+        var kind = (CommandKind)(value >> 24);
+        return kind == CommandKind.Brightness ? new(kind, default, (byte)(value & 255)) :
+            new(kind, new((byte)((value >> 16) & 255), (byte)((value >> 8) & 255), (byte)(value & 255)));
+    }
+}
 
 // One writer per transport. The tray reads these values only on export, without
 // dispatching a message, allocating an event or touching a file for each frame.
@@ -42,12 +68,25 @@ public sealed class OutputActivity
 {
     private long _writes, _failures, _lastWrite;
     private long _lastFrame, _sampleCount;
+    private long _connectTicks = -1, _firstWriteTicks = -1;
     // Packed microsecond gap and write latency. One writer, one occasional
     // reader. Snapshot sorting is done only when the user opens the log.
     private readonly long[] _samples = new long[64];
     public long Writes => Volatile.Read(ref _writes);
     public long Failures => Volatile.Read(ref _failures);
     public long SinceWriteMs => Math.Max(0, Environment.TickCount64 - Volatile.Read(ref _lastWrite));
+    // One sample per connection, including static colors and a first blackout.
+    // Keep these separate from the rolling animation window.
+    public TimeSpan? ConnectTime => Duration(Volatile.Read(ref _connectTicks));
+    public TimeSpan? FirstWriteTime => Duration(Volatile.Read(ref _firstWriteTicks));
+    private static TimeSpan? Duration(long ticks) => ticks < 0 ? null : TimeSpan.FromTicks(ticks);
+    internal void Connecting()
+    {
+        Volatile.Write(ref _connectTicks, -1);
+        Volatile.Write(ref _firstWriteTicks, -1);
+    }
+    internal void Connected(long started) => Volatile.Write(ref _connectTicks, Stopwatch.GetElapsedTime(started).Ticks);
+    internal void FirstWrite(long started) => Volatile.Write(ref _firstWriteTicks, Stopwatch.GetElapsedTime(started).Ticks);
 
     /// <summary>Record a completed transfer. Start times use Stopwatch ticks.</summary>
     public void Written(long started, bool animation) =>
@@ -99,12 +138,15 @@ public enum OutputProblem
 {
     Unknown, NoDevices, AllSkipped, Busy, SignalRgb, OpenRgb, Aura, IGame, DetectFailed,
     SdkScanning, SdkHandover, Access, Timeout, BatchTimeout, Refused, Disconnected,
-    Protocol, Io, SdkMissing, SdkRegistration, Rejected
+    Protocol, Io, SdkMissing, SdkRegistration, Rejected,
+    DriverMissing, DriverStopped, DriverVersion, MemoryAccess, MemoryConflict,
+    MemoryBus, MemoryModule, MemoryUnsupported, MemoryReadback, Fusion, SteelSeries, ReceiverAsleep
 }
 
 public sealed class OutputIOException(OutputProblem problem, string message) : IOException(message)
 {
     public OutputProblem Problem { get; } = problem;
+    internal IReadOnlyList<SkippedLight> Skipped { get; init; } = [];
 }
 
 public sealed class DeviceBusyException(string message, OutputProblem problem = OutputProblem.Busy) : Exception(message)

@@ -53,7 +53,7 @@ internal static class LampNative
         catch { pointer.Dispose(); throw; }
     }
 
-    internal sealed class Lamp : IDisposable
+    internal sealed class Lamp : ILampEndpoint
     {
         private readonly Reference _lamp;
         private readonly Reference? _availability;
@@ -61,7 +61,7 @@ internal static class LampNative
         internal int Kind { get; }
         internal int Count { get; }
         internal TimeSpan Interval { get; }
-        internal bool Ready => ReadBool(_lamp.Value, 18) &&
+        public bool Ready => ReadBool(_lamp.Value, 18) &&
             (_availability == null || ReadBool(_availability.Value, 6));
 
         internal Lamp(Reference pointer)
@@ -75,14 +75,14 @@ internal static class LampNative
             if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100))
                 _availability = Query(pointer, Array2);
         }
-        internal void Paint(Rgb rgb) => Check(_set(_lamp.Value, ColorWord(rgb)));
+        public void Paint(Rgb rgb) => Check(_set(_lamp.Value, ColorWord(rgb)));
         public void Dispose() { _availability?.Dispose(); _lamp.Dispose(); }
     }
 
     // Windows.UI.Color has byte fields A, R, G, B in memory on the Windows x64 ABI.
     internal static uint ColorWord(Rgb rgb) => 255u | (uint)rgb.R << 8 | (uint)rgb.G << 16 | (uint)rgb.B << 24;
 
-    internal sealed class Apartment : IDisposable
+    internal readonly struct Apartment : IDisposable
     {
         public Apartment() => Check(RoInitialize(1));
         public void Dispose() => RoUninitialize();

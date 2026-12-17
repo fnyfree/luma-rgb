@@ -4,6 +4,7 @@ namespace Luma.Windows.Hardware;
 
 internal sealed class AuraOutput : IHeaderOutput
 {
+    bool ILightOutput.ReuseWriteDeadline => true;
     private readonly AuraInterface _device;
     private readonly Stream _io;
     private readonly AuraLayout _layout;
@@ -14,35 +15,47 @@ internal sealed class AuraOutput : IHeaderOutput
 
     public IReadOnlyList<LightDevice> Devices { get; }
     public string Description { get; }
-    public bool IsAvailable => AuraHid.Enumerate().Any(d => d.Compatible && d.Path == _device.Path);
+    private readonly bool _addressable;
+    public bool IsAvailable => AuraHid.Enumerate(_addressable).Any(d => d.Compatible && d.Path == _device.Path);
 
     private AuraOutput(AuraInterface device, Stream io, AuraLayout layout, ColorOrder order, string name)
     {
         _device = device;
+        _addressable = AuraProtocol.Addressable(device.Product);
         _io = io;
         _layout = layout;
         _order = order;
         _previous = new Rgb?[layout.Zones.Length];
         _initialization = AuraProtocol.HeaderInitialization(device.Product, layout);
         Description = $"{name}  ·  {layout.Firmware}";
+        var cadence = new TransferCadence(board: true);
         Devices = layout.Zones.Select(z => new LightDevice($"aura-{device.Product:X4}-{z.DirectChannel}",
             z.Label, z.IsBoard ? "ASUS Aura USB" : "可寻址灯带 / 风扇", z.LedCount,
-            z.IsBoard ? DeviceClass.Motherboard : DeviceClass.Strip)).ToArray();
+            z.IsBoard ? DeviceClass.Motherboard : DeviceClass.Strip)
+            {
+                Cadence = cadence, ControllerFirmware = layout.Firmware, Command = new(),
+                ArgbPort = z.IsBoard ? null : (byte)(z.DirectChannel + 1)
+            }).ToArray();
     }
 
     public static Task<AuraOutput> ConnectAsync(Preferences settings, CancellationToken ct)
     {
-        var devices = AuraHid.Enumerate();
+        bool addressable = settings.Output == OutputKind.AuraAddressable;
+        var devices = AuraHid.Enumerate(addressable);
+        if (addressable && devices.Count(d => d.Compatible) > 1)
+            throw new OutputIOException(OutputProblem.Protocol, "发现多个华硕独立 ARGB 控制器，为避免误选已暂停连接。");
         var device = devices.FirstOrDefault(d => d.Compatible);
         if (device == null)
         {
             if (devices.Any(d => d.Error is 5 or 32))
                 throw new DeviceBusyException("Aura 接口被占用，请先退出其他灯控软件。");
-            throw new OutputIOException(OutputProblem.NoDevices, "未找到兼容的华硕 Aura USB 主板。可以尝试使用 OpenRGB SDK。");
+            throw new OutputIOException(OutputProblem.NoDevices, addressable
+                ? "未找到匹配的华硕独立 ARGB 接口。请检查 USB 接口描述。"
+                : "未找到兼容的华硕 Aura USB 主板。可以尝试使用 OpenRGB SDK。");
         }
 
         ct.ThrowIfCancellationRequested();
-        var name = AuraHid.BoardName;
+        var name = addressable ? "华硕独立 ARGB" : AuraHid.BoardName;
         return HandshakeAsync(device, name, AuraHid.Open(device), settings, ct);
     }
 
@@ -52,6 +65,9 @@ internal sealed class AuraOutput : IHeaderOutput
     {
         try
         {
+            bool addressable = AuraProtocol.Addressable(device.Product);
+            if (!device.Compatible || addressable != (settings.Output == OutputKind.AuraAddressable))
+                throw new InvalidDataException("华硕灯效接口类型不符。");
             async Task<byte[]> Query(byte[] request, byte response)
             {
                 var data = new byte[AuraProtocol.Size];
@@ -70,6 +86,8 @@ internal sealed class AuraOutput : IHeaderOutput
             var model = await Query(AuraProtocol.QueryFirmware(), 0x02).ConfigureAwait(false);
             var config = await Query(AuraProtocol.QueryLayout(), 0x30).ConfigureAwait(false);
             var layout = AuraProtocol.Parse(model, config, settings.HeaderLeds);
+            if (addressable && layout.Zones.Any(zone => zone.IsBoard))
+                throw new InvalidDataException("独立 ARGB 接口返回了主板布局，已停止发送。");
             return new(device, io, layout, settings.Order, name);
         }
         catch { io.Dispose(); throw; }
@@ -94,12 +112,14 @@ internal sealed class AuraOutput : IHeaderOutput
                 zone.IsBoard ? color : AuraProtocol.Reorder(AuraProtocol.HeaderColor(zone.DirectChannel, phase, color), _order);
             if (_previous[i] == rgb) continue;
             if (_previous[i] == null)
-                await _io.WriteAsync(AuraProtocol.DirectMode(zone), cancellation).ConfigureAwait(false);
+                await _io.WriteAsync(_addressable ? AuraProtocol.AddressableMode(zone) : AuraProtocol.DirectMode(zone),
+                    cancellation).ConfigureAwait(false);
             for (var offset = 0; offset < zone.LedCount;)
             {
                 offset += AuraProtocol.Fill(_packet, zone, offset, rgb);
                 await _io.WriteAsync(_packet, cancellation).ConfigureAwait(false);
             }
+            Devices[i].Command!.Completed(rgb);
             _previous[i] = rgb;
         }
     }

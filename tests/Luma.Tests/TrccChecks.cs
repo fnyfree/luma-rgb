@@ -43,6 +43,21 @@ internal static class TrccChecks
             Throws<ArgumentException>(() => TrccProtocol.Encode(bgra, frame[..^1], 0, 100));
         });
 
+        check("The display starts dark without a BGRA canvas and overwrites a previously bright packet", () =>
+        {
+            var pixels = new byte[TrccProtocol.PixelBytes];
+            new Random(41).NextBytes(pixels);
+            var reference = new byte[TrccProtocol.FrameBytes];
+            TrccProtocol.Encode(pixels, reference, 270, 0);
+            var black = Enumerable.Repeat((byte)0xff, TrccProtocol.FrameBytes).ToArray();
+            TrccProtocol.EncodeBlack(black);
+            True(reference.AsSpan().SequenceEqual(black));
+            Throws<ArgumentException>(() => TrccProtocol.EncodeBlack(black[..^1]));
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int n = 0; n < 100; n++) TrccProtocol.EncodeBlack(black);
+            Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+        });
+
         check("Repeated LCD encoding and direct RGBX fills allocate no managed frames", () =>
         {
             var pixels = new byte[TrccProtocol.PixelBytes];

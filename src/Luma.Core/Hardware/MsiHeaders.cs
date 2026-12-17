@@ -25,15 +25,31 @@ internal static class MsiHeaders
         // model number together identify the expected JRGB/JRAINBOW layout.
         if (description != "MSI Mystic Light Device (185-byte)" || modeCount != 23) return null;
         string? pid = ProductId(location, @"HID: \\?\HID#VID_1462&PID_");
+        var layout = Layout185(localBoard, pid);
+        return layout?.Length == zones ? layout : null;
+    }
+
+    // Evidence for an opt-in report only. SDK writes still require Match and
+    // verification of every actual zone, including the fixed ones.
+    internal static SdkZoneSpec[]? Candidate(string board, ushort vendor, ushort product) =>
+        (vendor, product) switch
+        {
+            (0x0DB0, 0x0076) when CommonModel(board, 4) => Argb,
+            (0x0DB0, 0x0076) when CommonModel(board, 5) => WithShield,
+            (0x1462, _) => Layout185(board, product.ToString("X4")),
+            _ => null
+        };
+
+    private static SdkZoneSpec[]? Layout185(string localBoard, string? pid)
+    {
         if (pid == null || localBoard.Length <= 10 ||
             !localBoard.EndsWith($" (MS-{pid})", StringComparison.Ordinal)) return null;
         return pid switch
         {
-            "7C87" or "7D41" or "7D75" or "7D76" or "7D77" or "7D78" or "7D96" or "7E30" when zones == 4 => TwoFixed,
-            "7D32" or "7D91" or "7E07" when zones == 4 => ThreeRainbow,
+            "7C87" or "7D41" or "7D75" or "7D76" or "7D77" or "7D78" or "7D96" or "7E30" => TwoFixed,
+            "7D32" or "7D91" or "7E07" => ThreeRainbow,
             "7C94" or "7D09" or "7D17" or "7D25" or "7D37" or "7D42" or "7D43" or "7D46" or
-                "7D59" or "7D67" or "7D90" or "7D97" or "7D98" or "7D99" or "7E01" or "7E06"
-                when zones == 3 => Rainbow,
+                "7D59" or "7D67" or "7D90" or "7D97" or "7D98" or "7D99" or "7E01" or "7E06" => Rainbow,
             _ => null
         };
     }

@@ -7,5 +7,6 @@
     <ProjectReference Include="../../src/Luma.Core/Luma.Core.csproj" />
     <None Include="../../examples/*" Link="examples/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../docs/scene.schema.json" Link="scene.schema.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../docs/BOARDS.md" Link="BOARDS.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

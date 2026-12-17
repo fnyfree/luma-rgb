@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using Luma.Core.Hardware;
+using Luma.Windows.Hardware;
 using Microsoft.Win32.SafeHandles;
 
 namespace Luma.Windows.Services;
@@ -15,18 +16,20 @@ internal enum PanelOp
 {
     Welcome, Ready, Show, Hide, Close, Exit, Notice, State, Devices, Screen, Color, Minute,
     Edit, Refresh, Save, WatchHome, WatchScreen, ReconnectScreen, ToggleClip, Seek, RestartClip, Theme,
-    StartEngine, StopEngine, InstallEngine, InstallDriver, CancelEngine, EngineDone, HeaderTest, ConfigureHeaders,
-    Record, ReadLog, RefreshReceiver
+    StartEngine, StopEngine, ReservedEngineInstall, InstallDriver, CancelEngine, EngineDone, HeaderTest, ConfigureHeaders,
+    Record, ReadLog, RefreshReceiver, ReadOutputValues, CheckHandoff, ReadyHandoff, BusyHandoff
 }
 
 internal sealed record PanelPosition(int Page, double Left, double Top, double Width, double Height, bool Maximized);
-internal sealed record EngineView(bool Busy, bool Installing, bool Running, string? Status);
+internal sealed record EngineView(bool Busy, bool Installing, bool Running, string? Status, bool PreservingMsi = false);
 internal sealed record PanelPacket(PanelOp Op,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int Number = 0,
     string? Text = null)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool SupportsPreviewReuse { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public HidShape? DisplayHid { get; init; }
     // Server state version carried by Welcome/State packets that include settings; the
     // view echoes the last version it accepted so the owner knows its real merge base.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

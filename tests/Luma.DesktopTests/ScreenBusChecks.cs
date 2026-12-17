@@ -30,6 +30,7 @@ internal static class ScreenBusChecks
         private sealed class Panel(SimulatedBus bus) : IScreenPanel
         {
             public byte Model => 51;
+            public ScreenTransfer? LastTransfer { get; private set; }
             public void Display(byte[] frame, CancellationToken cancellation)
             {
                 int thread = Environment.CurrentManagedThreadId;
@@ -40,6 +41,7 @@ internal static class ScreenBusChecks
                 if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2)
                     throw new InvalidDataException("Unexpected packet");
                 bus.Black = frame.AsSpan(20).IndexOfAnyExcept((byte)0) == -1;
+                LastTransfer = new(Model, 0, 32);
                 Volatile.Write(ref bus.FirstPixel, BitConverter.ToUInt16(frame, TrccProtocol.Header));
                 Interlocked.Increment(ref bus.Writes);
             }
@@ -76,13 +78,20 @@ internal static class ScreenBusChecks
         await Until("live", () => Read().Connected && Read().Preview == null && usb.Writes >= 2);
         if (Read().Diagnostic is not { Area: LogArea.Display, State: LogState.Written })
             throw new Exception("Missing display transfer status");
+        if (Read().LastTransfer != new ScreenTransfer(51, 0, 32))
+            throw new Exception("Missing successful screen transport values");
         if (usb.Black || worker.Renders > 2) throw new Exception("Clock was redrawn unnecessarily");
         worker.Update(request with { LightsOn = false });
-        await Until("follow black", () => usb.Black);
+        await Until("follow black", () => usb.Black && Read().Diagnostic?.State == LogState.Dark);
+        int darkRenders = worker.Renders;
+        int darkFrames = usb.Writes;
+        await Until("black keep-alive", () => usb.Writes >= darkFrames + 2);
+        if (!usb.Black || worker.Renders != darkRenders) throw new Exception("Hidden black display rendered pixels");
         worker.Update(request with { LightsOn = false, Options = options with { FollowPower = false } });
         await Until("independent", () => !usb.Black);
         usb.Competing = true;
         await Until("yield", () => usb.Active == 0 && Read().Message.Contains("TRCC"));
+        if (Read().LastTransfer != null) throw new Exception("Stale screen transport after release");
         if (Read().Diagnostic?.State != LogState.Trcc) throw new Exception("TRCC handover not recorded");
         int writes = usb.Writes;
         worker.Update(request);

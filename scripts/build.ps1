@@ -92,9 +92,12 @@ try {
             if ($Profile) { Invoke-LumaProcess 4 $sdk @($desktopTests, '--draw-profile', '--profile') }
         }
         if ($Package) {
+            # Compress the distribution ZIP once. Leave embedded assemblies
+            # file-backed so the single-process desktop owner can map them
+            # on demand rather than expanding the WPF runtime into private RAM.
             $publish = @('publish', 'src/Luma.Windows/Luma.Windows.csproj', '-r', 'win-x64',
                 '--self-contained', $standalone, '/p:PublishSingleFile=true',
-                '/p:IncludeNativeLibrariesForSelfExtract=false', "/p:EnableCompressionInSingleFile=$standalone",
+                '/p:IncludeNativeLibrariesForSelfExtract=false', '/p:EnableCompressionInSingleFile=false',
                 '-o', (Join-Path $staging $flavor))
             Invoke-LumaProcess 4 $sdk ($publish + $buildArgs)
             if ($SignThumbprint) {
@@ -119,9 +122,9 @@ try {
         }
         Invoke-LumaProcess 1 $pwshPath $archive
         if ($Offline) {
-            # Exercise the shipped files, including offline extraction, without starting the engine.
+            # Verify only the shipped driver and the embedded native manifest.
             $components = Join-Path $root 'dist/full/Components'
-            Invoke-LumaProcess 4 $sdk @($desktopTests, '--verify-components', $components)
+            Invoke-LumaProcess 4 $sdk @($desktopTests, '--verify-components', $components, '--driver-only')
         }
     }
     Write-Host 'Luma checks passed.'

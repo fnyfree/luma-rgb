@@ -15,8 +15,13 @@ public static class AuraProtocol
 {
     public const int Size = 65;
     public const byte Report = 0xEC;
+    internal static int MinSpacing(int packets) => packets >= 10 ? Math.Min(150, 4 * packets) : 0;
+    internal static int Window(int spacing) => spacing == 0 ? 0 : spacing + Math.Max(5, spacing / 10);
     public const ushort Vendor = 0x0B05, UsagePage = 0xFF72, Usage = 0x00A1;
     public static bool Supported(ushort pid) => pid is 0x18F3 or 0x1939 or 0x19AF or 0x1AA6 or 0x1BED;
+    // Dedicated addressable controllers are a separate transport. They
+    // have no fixed RGB zone and their mode byte is at a different offset.
+    internal static bool Addressable(ushort pid) => pid is 0x1867 or 0x1872 or 0x18A3 or 0x18A5;
 
     public static byte[] QueryFirmware() => Create(0x82);
     public static byte[] QueryLayout() => Create(0xB0);
@@ -56,6 +61,16 @@ public static class AuraProtocol
         var report = Create(0x35);
         report[2] = zone.EffectChannel;
         report[5] = 0xFF;
+        return report;
+    }
+
+    internal static byte[] AddressableMode(AuraZone zone)
+    {
+        if (zone.DirectChannel >= 4 || zone.DirectChannel != zone.EffectChannel)
+            throw new InvalidDataException("独立 ARGB 灯口编号不匹配。");
+        var report = Create(0x3B);
+        report[2] = zone.DirectChannel;
+        report[4] = 0xFF;
         return report;
     }
 

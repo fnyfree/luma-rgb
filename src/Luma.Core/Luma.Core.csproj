@@ -4,5 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Luma.Tests" />
+    <InternalsVisibleTo Include="Luma" />
+    <InternalsVisibleTo Include="Luma.DesktopTests" />
   </ItemGroup>
 </Project>

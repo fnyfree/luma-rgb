@@ -7,7 +7,7 @@ using System.Threading.Channels;
 namespace Luma.Core.Hardware;
 
 /// <summary>IPv4 loopback only. SDK 6 uses stable wire IDs and per-request results. Older peers use indices.</summary>
-public sealed partial class OpenRgbOutput : IHeaderOutput
+public sealed partial class OpenRgbOutput : IHeaderOutput, IAnimatedOutput
 {
     private readonly TcpClient _socket = new() { NoDelay = true };
     private readonly List<Endpoint> _endpoints = [];
@@ -34,14 +34,17 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     private long _pendingDirect;
     // Use the same monotonic source as the animation clock. A low-resolution
     // tick counter can round a pair of short intervals below the board gate.
-    internal static long ClockMs => System.Diagnostics.Stopwatch.GetElapsedTime(0).Ticks / TimeSpan.TicksPerMillisecond;
+    internal static long ClockMs => IAnimatedOutput.ClockMs;
     internal Func<long> ModeClock { get; set; } = static () => ClockMs;
     private Endpoint[]? _mixedOrder;
     public const int ModeIntervalMs = 100;
     internal bool ModePending { get; private set; }
     internal long PendingAt => ModePending ? _nextModeWrite : _pendingDirect;
+    long IAnimatedOutput.PendingAt => PendingAt;
     private int _resendReceiver;
     internal bool NeedsWrite => ModePending || _pendingDirect != 0 || Volatile.Read(ref _resendReceiver) != 0;
+    bool ILightOutput.NeedsWrite => NeedsWrite;
+    bool ILightOutput.ReuseWriteDeadline => true;
 
     // A sleeping receiver can miss its first frame even though the server
     // acknowledged it. Invalidate its cache only on the normal writer thread.
@@ -227,11 +230,11 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         for (int i = 0; i < _endpoints.Count; i++)
         {
             var endpoint = _endpoints[i];
-            var info = endpoint.Info;
+            var info = endpoint.Info with { Command = new() };
             // An identity collision cannot be resolved safely on a later, fresh SDK connection.
             if (info.Headers.Length != 0 && keyCounts[info.Id] > 1) info = info with { Headers = [] };
             if (mixed) info = info with { Delivery = new() };
-            if (!ReferenceEquals(info, endpoint.Info)) _endpoints[i] = endpoint with { Info = info };
+            _endpoints[i] = endpoint with { Info = info };
         }
         _inactiveBoards.RemoveAll(board => keyCounts[board.Info.Id] > 1);
         for (int i = 0; i < _skipped.Count; i++)
@@ -249,7 +252,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
         // Include the observed transfer overhead in the scheduling window,
         // leaving a little tolerance above the minimum acceptance interval.
         Devices = _endpoints.Where(e => !e.Failed).Select(e => _canBatch && e.MinSpacing > 0
-            ? e.Info with { BreathWindowMs = e.MinSpacing + Math.Max(5, e.MinSpacing / 10) }
+            ? e.Info with { BreathWindowMs = AuraProtocol.Window(e.MinSpacing) }
             : e.Info).ToArray();
         Skipped = _skipped.ToArray();
         // Only change command order for automatic ticks. Keep UI topology,
@@ -269,6 +272,10 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     internal ValueTask ApplyAnimationAsync(Rgb color, string[] excluded, HeaderPhase phase,
         CancellationToken cancellation, AnimationSample sample) =>
         ApplyFrameAsync(color, excluded, phase, null, cancellation, sample);
+
+    ValueTask IAnimatedOutput.ApplyAnimationAsync(Rgb color, string[] excluded, HeaderPhase phase,
+        CancellationToken cancellation, AnimationSample sample) =>
+        ApplyAnimationAsync(color, excluded, phase, cancellation, sample);
 
     /// <summary>Address one known controller without sending a mode, color or blackout to its peers.</summary>
     public ValueTask ApplyDeviceAsync(string deviceId, Rgb color, CancellationToken cancellation)
@@ -385,6 +392,8 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                             await SendWriteAsync(endpoint.Index, write, cancellation).ConfigureAwait(false);
                         }
                     }
+                    endpoint.Info.Command!.Completed(current, test != HeaderPhase.None ? CommandKind.HeaderTest :
+                        mask != 0 && current != Rgb.Black ? CommandKind.PartialColor : CommandKind.Color);
                     endpoint.Info.Delivery?.Written(started, animation);
                     if (endpoint.MinSpacing != 0)
                         endpoint.AvailableAt = ModeClock() + endpoint.MinSpacing;
@@ -470,7 +479,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
     {
         int reports = 0;
         foreach (var section in sections) reports += (section.Count + 19) / 20;
-        return reports >= 10 ? Math.Min(150, 4 * reports) : 0;
+        return AuraProtocol.MinSpacing(reports);
     }
 
     private readonly record struct Batch(int Size, int Slots, int Count, long Start, long Tick, bool Animation, Rgb BoardColor);
@@ -538,6 +547,7 @@ public sealed partial class OpenRgbOutput : IHeaderOutput
                 else
                 {
                     e.Last = e.MinSpacing > 0 ? plan.BoardColor : color;
+                    e.Info.Command!.Completed(e.Last.Value);
                     e.LastExclusions = excluded;
                     e.AvailableAt = plan.Tick + e.MinSpacing;
                     // A late board response must not be counted as RAM or GPU latency.

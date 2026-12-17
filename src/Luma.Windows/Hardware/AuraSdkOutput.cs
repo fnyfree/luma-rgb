@@ -118,12 +118,14 @@ internal sealed class AuraSdkOutput : ILightOutput
             int index = unique.GetValueOrDefault(key) + 1;
             unique[key] = index;
             string label = index == 1 ? name : $"{name} {index}";
-            var info = new LightDevice(LightDevice.Key("asus", $"{key}|{index}"), label, "ASUS Aura SDK", lights.Count, category);
+            var info = new LightDevice(LightDevice.Key("asus", $"{key}|{index}"), label, "ASUS Aura SDK", lights.Count, category)
+                    { Command = new() };
             _zones.Add(new(device, lights.ToArray(), info));
         }
         if (_zones.Count == 0 && _skipped.Count == 0)
             throw new OutputIOException(OutputProblem.NoDevices, "Aura SDK 没有可写入的 LED。");
-        Devices = _zones.Select(z => z.Info).ToArray();
+        var cadence = new TransferCadence();
+        Devices = _zones.Select(z => z.Info with { Cadence = cadence }).ToArray();
     }
 
     internal static DeviceClass Category(uint type) => type switch
@@ -151,6 +153,7 @@ internal sealed class AuraSdkOutput : ILightOutput
                     light.Color = value;
                 }
                 ((dynamic)zone.Device).Apply();
+                zone.Info.Command!.Completed(next);
                 zone.Last = next;
             }
             return ValueTask.CompletedTask;

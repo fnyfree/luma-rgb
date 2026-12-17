@@ -14,6 +14,7 @@ internal sealed class OwnedEngine : IDisposable
     private readonly IDisposable _files;
     private readonly DirectoryInfo _session;
     public bool Exited => _child.HasExited;
+    internal bool PreservingMsi { get; private init; }
     internal int Id => _child.Id;
     public int ExitCode => _child.ExitCode;
 
@@ -70,7 +71,7 @@ internal sealed class OwnedEngine : IDisposable
         "7D78 7D86 7D88 7D89 7D90 7D91 7D93 7D96 7D97 7D98 7D99 7E01 7E03 7E06 7E07 7E09 " +
         "7E10 7E20 7E30 7E32 7E34 7E59 7E66 7E70 7E76 7E80 7E81 7E86 B926";
 
-    // The bundled engine is for locally attached lights. Do not inherit a user's
+    // The optional engine is for locally attached lights. Do not inherit a user's
     // bridge list or probe household lights when scanning the PC. The keys match
     // the detector registrations in the pinned 1.1 release.
     internal static void PrepareProfile(string session, bool reserveAura = false, bool? preserveMsi = null)
@@ -134,7 +135,7 @@ internal sealed class OwnedEngine : IDisposable
     {
         using var identity = WindowsIdentity.GetCurrent();
         if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
-            throw new IOException("请以普通用户打开 Luma。需要管理权限的内存请用官方服务接入。");
+            throw new IOException("仅可在普通权限下启动临时兼容引擎。");
         token.ThrowIfCancellationRequested();
         var session = Directory.CreateTempSubdirectory("LumaEngine-");
         IDisposable? files = null;
@@ -153,7 +154,7 @@ internal sealed class OwnedEngine : IDisposable
             child = Process.Start(command) ?? throw new IOException("无法启动扩展引擎。");
             if (!AssignProcessToJobObject(job, child.SafeHandle))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            return new(job, child, files, session);
+            return new(job, child, files, session) { PreservingMsi = preserveMsi == true };
         }
         catch
         {

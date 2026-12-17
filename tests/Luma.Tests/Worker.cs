@@ -21,6 +21,9 @@ internal static class Worker
         internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError, BatchTimeout, AbortAsInvalidData,
             FailDisposal, FailDisposalAsCom, FailDisposalAsTimeout, ReservedBoard;
         internal int Opens, Disposals, Conflicts;
+        internal bool Reusable;
+        internal bool UnsupportedMemory;
+        internal Action<CancellationToken>? OnToken;
         internal readonly ConcurrentQueue<Rgb> Colors = [];
         internal readonly ConcurrentQueue<HeaderPhase> Phases = [];
         internal readonly TaskCompletionSource Wait = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -36,6 +39,12 @@ internal static class Worker
         public async Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken cancellation)
         {
             Interlocked.Increment(ref Opens);
+            if (UnsupportedMemory)
+                throw new OutputIOException(OutputProblem.MemoryUnsupported, "unrecognized firmware")
+                {
+                    Skipped = [SkippedLight.Known(new("ene-71", "ENE", "", 9, DeviceClass.Memory),
+                        SkipCause.MemoryLayout)]
+                };
             if (WaitForConnection)
             {
                 Entered.TrySetResult();
@@ -50,6 +59,7 @@ internal static class Worker
             public IReadOnlyList<SkippedLight> Skipped { get; } = parent.ReservedBoard ?
                 [SkippedLight.Known(new("b", "Board", "MSI", 0, DeviceClass.Motherboard), SkipCause.ReservedMsi)] : [];
             public string Description => "Mock";
+            public bool ReuseWriteDeadline => parent.Reusable;
             public bool IsAvailable => true;
             public ValueTask ApplyAsync(Rgb color, string[] excluded, HeaderPhase phase, CancellationToken cancellation)
             {
@@ -58,6 +68,7 @@ internal static class Worker
             }
             public async ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
             {
+                parent.OnToken?.Invoke(cancellation);
                 if (parent.BatchTimeout) throw new OpenRgbOutput.BatchTimeout(new OperationCanceledException());
                 if (parent.Fail) throw new IOException("connection unavailable");
                 if (parent.Block)
@@ -114,9 +125,95 @@ internal static class Worker
         }
     }
 
+    private sealed class FilteredRoutes : IOutputFactory, IOutputPlanner
+    {
+        internal readonly Backend Lamp = new(), Receiver = new();
+        internal volatile bool Native;
+        public string? Conflict(OutputKind kind) => null;
+        public OutputPlan Plan(Preferences settings, bool refresh) => Native ?
+            new([OutputKind.Windows, OutputKind.SteelSeries]) : new([OutputKind.Windows]);
+        internal bool Overlap;
+        public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken token)
+        {
+            bool radio = settings.Output == OutputKind.SteelSeries;
+            if (radio && Lamp.Disposals == 0 || !radio && Lamp.Opens == 2 && Receiver.Disposals == 0)
+                Overlap = true;
+            return (radio ? Receiver : Lamp).ConnectAsync(settings, token);
+        }
+    }
+
     public static void Register(Action<string, Func<Task>> test)
     {
         var settings = new Preferences();
+        test("Recognized incompatible ENE layouts are reported once and retried only on explicit reconnect", async () =>
+        {
+            var transport = new Backend { UnsupportedMemory = true };
+            var target = settings with { Output = OutputKind.Ene };
+            await using var worker = new OutputWorker(transport, transport.Reports.Enqueue, transport.Time);
+            worker.Send(target, Rgb.Black);
+            await Until(() => transport.Reports.Any(r => r.Fault is
+                { Problem: OutputProblem.MemoryUnsupported, RetrySeconds: 0 } &&
+                r.Skipped.Single().Cause == SkipCause.MemoryLayout));
+            transport.Time.Advance(600);
+            int reads = transport.Time.Reads;
+            worker.Send(target, Rgb.White);
+            await Until(() => transport.Time.Reads > reads);
+            transport.UnsupportedMemory = false;
+            worker.Send(target, Rgb.Black, refresh: true);
+            await Until(() => transport.Colors.Count == 1);
+            True(transport.Opens == 2 && transport.Colors.Single() == Rgb.Black);
+        });
+        test("Slow ENE first-frame verification can finish beyond the normal write timeout and still end dark", async () =>
+        {
+            var memory = new Backend { Block = true, Reusable = true };
+            var target = settings with { Output = OutputKind.Ene };
+            await using var worker = new OutputWorker(memory, memory.Reports.Enqueue, memory.Time);
+            worker.Send(target, Rgb.Black);
+            await memory.Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await Task.Delay(2150);
+            memory.Wait.TrySetResult();
+            await Until(() => memory.Reports.Any(r => r.State == ConnectionState.Ready));
+            var activity = memory.Reports.Last(r => r.State == ConnectionState.Ready).Activity!;
+            True(activity.ConnectTime != null && activity.FirstWriteTime?.TotalSeconds >= 2 &&
+                activity.Failures == 0 && memory.Colors.Single() == Rgb.Black);
+        });
+        test("Write deadlines are isolated by default and reused only inside opted-in live connections", async () =>
+        {
+            foreach (bool reuse in new[] { false, true })
+            {
+                var tokens = new ConcurrentQueue<CancellationToken>();
+                var transport = new Backend { Reusable = reuse, OnToken = tokens.Enqueue };
+                var target = settings with { Output = OutputKind.Ene };
+                await using var worker = new OutputWorker(transport, transport.Reports.Enqueue, transport.Time);
+                worker.Send(target, Rgb.Black);
+                await Until(() => transport.Colors.Count == 1);
+                worker.Send(target, Rgb.White);
+                await Until(() => transport.Colors.Count == 2);
+                worker.Send(target, Rgb.Black, refresh: true);
+                await Until(() => transport.Colors.Count == 3);
+                var writes = tokens.ToArray();
+                Equal(reuse, writes[0] == writes[1]);
+                True(writes[2] != writes[1] && writes.All(t => t.CanBeCanceled));
+            }
+        });
+        test("LampArray leases are released before adopting or returning a direct USB receiver", async () =>
+        {
+            var routes = new FilteredRoutes();
+            var time = new FakeTime();
+            await using var router = new OutputRouter(routes, _ => { }, time);
+            router.Send(settings, Rgb.Black);
+            await Until(() => routes.Lamp.Colors.Count == 1);
+            routes.Native = true;
+            time.Advance(4);
+            router.Send(settings, Rgb.White);
+            await Until(() => routes.Lamp.Colors.Count == 2 && routes.Receiver.Colors.Count == 1);
+            routes.Native = false;
+            time.Advance(4);
+            router.Send(settings, Rgb.Black);
+            await Until(() => routes.Lamp.Colors.Count == 3);
+            True(!routes.Overlap && routes.Lamp.Opens == 3 && routes.Lamp.Disposals == 2 &&
+                routes.Receiver.Disposals == 1);
+        });
         test("An intentionally reserved MSI-only connection stays idle without polling the board, flashing or retrying", async () =>
         {
             var b = new Backend { ReservedBoard = true };
@@ -183,6 +280,46 @@ internal static class Worker
             finally { await router.DisposeAsync(); }
             Equal(0, routes.Board.Opens);
             Equal(Rgb.Black, routes.Gpu.Colors.Last());
+        });
+        test("A stable group fans out until the route changes and never reuses a retired writer", async () =>
+        {
+            var routes = new Routes();
+            var time = new FakeTime();
+            var router = new OutputRouter(routes, routes.Reports.Enqueue, time);
+            try
+            {
+                router.Send(settings, Rgb.Black);
+                await Until(() => routes.Board.Colors.Count == 1 && routes.Gpu.Colors.Count == 1);
+                for (byte i = 1; i <= 8; i++)
+                {
+                    router.Send(settings, new Rgb(0, 0, i), animation: Effect.Breathe);
+                    await Until(() => routes.Gpu.Colors.Count == i + 1 && routes.Board.Colors.Count == i + 1);
+                }
+                Equal(1, routes.Scans);
+                routes.SkipBoard = true;
+                time.Advance(3);
+                router.Send(settings, Rgb.White, animation: Effect.Breathe);
+                await Until(() => routes.Board.Disposals == 1 && routes.Gpu.Colors.Count == 10);
+                Equal(9, routes.Board.Colors.Count);
+                routes.SkipBoard = false;
+                time.Advance(3);
+                router.Send(settings, new Rgb(10, 20, 30), animation: Effect.Breathe);
+                await Until(() => routes.Board.Colors.Count == 10 && routes.Gpu.Colors.Count == 11);
+                Equal(2, routes.Board.Opens);
+                Equal(1, routes.Gpu.Opens);
+                using (await router.PauseAsync("switch", default))
+                {
+                    router.Send(settings, new Rgb(1, 2, 3), animation: Effect.Breathe);
+                    Equal(2, routes.Board.Disposals);
+                    Equal(1, routes.Gpu.Disposals);
+                }
+                await Until(() => routes.Board.Colors.Count == 11 && routes.Gpu.Colors.Count == 12);
+                for (int n = 0; n < 2500; n++) router.Send(settings, new Rgb(1, 2, (byte)n), animation: Effect.Fade);
+                router.Send(settings, Rgb.Black);
+            }
+            finally { await router.DisposeAsync(); }
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+            Equal(Rgb.Black, routes.Board.Colors.Last());
         });
         test("Direct ARGB receives diagnostic phases while the independent GPU keeps its color", async () =>
         {

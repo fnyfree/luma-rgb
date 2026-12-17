@@ -2,22 +2,26 @@
 
 在 Windows 11 上统一管理主板、内存、显卡、风扇灯和利民水冷屏。选一套配色，设好工作时段和空闲规则，关上窗口就能在托盘里运行。无需登录，日常可离线使用。
 
-**[下载最新版完整离线包 · Windows x64](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-full.zip)**　[最新版本与更新说明](https://github.com/fnyfree/luma-rgb/releases/latest)　[硬件兼容表](docs/HARDWARE.md)　[快速开始](docs/快速开始.md)
+**[下载最新版完整离线包 · Windows x64](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-full.zip)**　[最新版本与更新说明](https://github.com/fnyfree/luma-rgb/releases/latest)　[硬件兼容表](docs/HARDWARE.md)　[查主板型号](docs/BOARDS.md)　[快速开始](docs/快速开始.md)
 
 ![Luma RGB 灯光面板，冰川蓝常亮 75%](docs/images/home.png)
 
-[为什么做 Luma RGB](docs/为什么开发Luma.md) · [历史版本](https://github.com/fnyfree/luma-rgb/releases) · [1.2.6 性能实测](docs/PERFORMANCE.md) · [源码构建](#从源码构建) · C# / WPF · MIT
+[为什么做 Luma RGB](docs/为什么开发Luma.md) · [历史版本](https://github.com/fnyfree/luma-rgb/releases) · [实测与测量方法](docs/PERFORMANCE-1.3.md) · [源码构建](#从源码构建) · C# / WPF · MIT
 
 ## 选择下载包
 
-**新电脑或发给朋友，选 `full`。** 它包含 .NET 桌面运行时、OpenRGB 1.1 和 PawnIO 2.2.0 官方安装包。打开 Luma 不会自动安装驱动或系统服务。已有可用接口时，可以直接调色。
+**新电脑或发给朋友，选 `full`。** 1.3.0 支持进程内直连，自带 .NET 桌面运行时和可选的 PawnIO 驱动安装包。支持直连的设备可在没有 OpenRGB 的情况下使用。启动时不联网、不安装驱动，也不启动 OpenRGB。
 
-| Windows x64 下载 | 下载大小（约） | .NET 10 桌面运行时 | OpenRGB 和 PawnIO 安装包 |
-| --- | ---: | --- | --- |
-| [**完整离线版** `full`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-full.zip) | 92 MiB | 自带 | 自带 |
-| [便携版 `portable`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-portable.zip) | 67 MiB | 自带 | 按需获取 |
-| [精简离线版 `integrated`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-integrated.zip) | 25 MiB | 需预装 | 自带 |
-| [精简版 `compact`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-compact.zip) | 0.56 MiB | 需预装 | 按需获取 |
+主板、显卡和水冷屏优先用普通权限。需要 ENE 内存直连时，先安装 PawnIO，在「设备 → 硬件扩展」点「以管理员身份重启」，确认 Windows 提示。Luma 会保存设置、释放设备，再由单个管理员进程接管。已有 OpenRGB 在运行时，自动模式优先连接它的本机 SDK。[切换权限和版本](docs/HARDWARE.md#切换权限和版本)
+
+| Windows x64 下载 | ZIP 大小 | 解压后约占 | .NET 10 桌面运行时 | PawnIO 2.2.0 安装包 |
+| --- | ---: | ---: | --- | --- |
+| [**完整离线版** `full`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-full.zip) | 71.7 MiB | 170 MiB | 自带 | 自带 |
+| [便携版 `portable`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-portable.zip) | 68.8 MiB | 166 MiB | 自带 | 按需获取 |
+| [精简离线版 `integrated`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-integrated.zip) | 3.7 MiB | 4.7 MiB | 需预装 | 自带 |
+| [精简版 `compact`](https://github.com/fnyfree/luma-rgb/releases/latest/download/Luma-RGB-win-x64-compact.zip) | 0.7 MiB | 1.4 MiB | 需预装 | 按需获取 |
+
+自带运行时的两个版本在磁盘上保留可直接映射的 .NET 程序集，减少后台进程的内存占用。已装运行时的电脑可选精简版节省磁盘空间。
 
 四种包的灯控功能相同。精简版可单独使用 `Luma.exe`，需安装 [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0)。[ZIP 校验值](https://github.com/fnyfree/luma-rgb/releases/latest/download/SHA256SUMS.txt) · [主程序校验值](https://github.com/fnyfree/luma-rgb/releases/latest/download/EXECUTABLES.sha256) · [第三方说明](NOTICE.md)
 
@@ -27,19 +31,26 @@
 
 1. **完整解压**到固定目录，保留随包提供的 DLL 和 `Components` 文件夹。双击 `Luma.exe`，查看左下角的连接状态。只想看界面时可以运行 `Luma.exe --preview`，本次不连接设备、不保存设置。
 2. **选择灯效**。在「灯光」调整颜色和亮度。若显示「输出已暂停」，请从 SignalRGB 的托盘菜单正常退出，再点「设备 → 重新连接」。
-3. **收到托盘**。关闭窗口后灯光与水冷屏继续工作。点任务栏右侧的 ∧ 查找图标，或再运行同一版本打开面板。要停止输出，在「设置」或托盘菜单选择「完全退出」。
+3. **收到托盘**。关闭窗口后灯光与水冷屏继续工作。点任务栏右侧的 ∧ 查找 Luma 图标，或用相同权限再次打开原来的 `Luma.exe`。要停止输出，在「设置」或托盘菜单选择「完全退出」。
 
-**从旧版升级**　先在「设置 → 配置目录」备份设置和水冷屏素材，特别是程序旁的 `Data`。完全退出旧版后再换包。如果更换了程序路径，重新设置登录启动。「设备 → 设备报告」首行显示「完整离线版」即表示两个随包组件都已通过校验。
+**从旧版升级**　先在「设置 → 配置目录」备份设置和水冷屏素材，特别是程序旁的 `Data`。完全退出旧版后再换包。1.3.0 起可用 [`--prepare-update`](docs/HARDWARE.md#切换权限和版本) 让托盘中的程序保存设置并退出。如果更换了程序路径，重新设置登录启动。旧的「随 Luma 启动扩展引擎」设置失效。升级不会卸载或停用系统里已有的 OpenRGB 服务。需要迁移时请看[从旧服务切换到直连](docs/HARDWARE.md#从旧服务切换到直连)。
 
 ### 没有灯区，或只有部分设备跟随
 
-1. 打开「设备 → 硬件扩展」。已有 OpenRGB 服务时点「检查接口」。没有引擎时，完整离线版可直接点「启动引擎」。扫描可能短暂改变灯效。
-2. 已找到主板、灯口还未启用时，在「设备 → 设置灯口」填写实际连接的灯珠数，未接的口保留 0。保存后点「测试风扇灯」检查接线。
-3. 复现问题后打开「设备 → 硬件扩展 → 脱敏日志」。先看各接口下的**跳过原因**、灯口长度和单独关闭的分区，再看「事件记录」里的失败阶段、错误码和重试间隔。可刷新、选中几行复制或另存为 `.log`。[排查示例](docs/HARDWARE.md#怎么看脱敏日志)
+1. 打开「设备 → 硬件扩展」，查看已连接灯区、内存直连开关和驱动状态。内存按照总线、灯控签名、固件和灯珠布局匹配，支持的 DDR4 / DDR5 型号可以共用同一条连接路径。
+2. 已有 OpenRGB 时用「检查接口」确认它返回的灯区。需要额外适配的设备，可以在普通权限下手动取得兼容引擎再启动。首次获取需要联网或另备官方 MSI。扫描可能短暂改变灯效。
+3. 在「脱敏日志」比较上次和本次成功输出的接口，检查权限、灯口长度、色序、失败阶段和写入耗时。要核对型号、接口和实际提交的颜色或亮度，可手动勾选「附带适配参数」，预览后再复制。内存缓冲区回读成功会单独标明。若本机保存了 OpenRGB 设置，还能核对原来的灯口长度、总线等待方式和关闭的检测项。[排查示例](docs/HARDWARE.md#怎么看脱敏日志)
 
-从 1.2.7 开始，当前状态和最近 80 条事件一起导出。完全退出会清空记录。日志不含设备型号、名称、序列号、账户或路径。需要核对型号时，再单独检查并分享「设备报告」。
+默认日志不包含用户名、硬件型号编号、序列号或路径。事件仅保留本次最近 80 条。完全退出后，在本地保留各设备类别最后成功的接口、区域和灯珠数量，便于下次断连时比对。
 
-微星主板切回 Mystic Light 后能亮，可以开启「由微星控制主板灯光」，让 Luma 只同步其他设备。赛睿无线键鼠唤醒后不跟随时，先看接收器是否有灯区，再试「重发灯效」。呼吸有停顿时，保持呼吸运行几秒后查看日志里的动态输出间隔和写入耗时。[微星主板](docs/HARDWARE.md#微星接管后灯光恢复) · [赛睿无线接收器](docs/HARDWARE.md#赛睿无线接收器)
+<details>
+<summary>查看脱敏日志示例，定位被跳过的灯区</summary>
+
+![模拟日志，显示微星四个灯口长度为零、内存和键鼠的输出状态](docs/images/diagnostics.png)
+
+</details>
+
+微星主板切回 Mystic Light 后能亮，可以开启「由微星控制主板灯光」，让 Luma 只同步其他设备。赛睿无线键鼠唤醒后不跟随时，先看接收器是否有灯区，再试「重发灯效」。部分 Aerox 3 / 5 接收器还可选择实验性 2.4 GHz 直连。呼吸有停顿时，保持呼吸运行几秒后查看日志里的动态输出间隔和写入耗时。[微星主板](docs/HARDWARE.md#微星接管后灯光恢复) · [赛睿无线接收器](docs/HARDWARE.md#赛睿无线接收器)
 
 <details>
 <summary>查看微星 B850 灯口设置示例</summary>
@@ -54,10 +65,11 @@
 
 ![设备页示例。两条内存、显卡、主板分区和水冷屏使用模拟清单展示。](docs/images/devices.png)
 
-- 「设备」上半部分列出接受了首帧的灯区，可单独开关。下方列出已识别、尚未取得灯控的内存或显卡。系统能读到型号，不代表一定有可用的 RGB 接口。
-- 自动连接可以同时使用华硕 USB 和显卡灯控。内存可通过已安装的 ASUS Aura SDK 或支持该型号的本机 OpenRGB 接入。部分第三方接口需要额外的驱动或权限，Luma 不会自动安装或提权。
-- 外部 OpenRGB 已经运行时，默认由其 SDK 统一控制。若它只接管内存，可在「设备 → 连接选项」启用「OpenRGB 仅接入内存」。由 Luma 启动引擎时，自动连接可以保留华硕主板直连，让其他设备使用 OpenRGB。
-- 实测两条光威 DDR5 经 PawnIO 和 OpenRGB 1.1 系统服务接入，每条有 8 个可写位置。设备页用控制器地址区分同名内存，地址不能代表物理插槽。主板、显卡和内存可同时使用一个场景，也可以逐项关灯。
+- 「设备」列出实际接受首帧的灯区。Windows 只能读到型号的硬件会单列，便于判断还缺哪个接口。
+- 自动连接可组合华硕 Aura USB、七彩虹 iGame、NVIDIA 驱动灯区、Windows 动态照明和 ENE 内存。匹配的华硕独立 ARGB、技嘉 IT5702 / IT5711 和赛睿 Aerox 3 / 5 无线接收器可手动开启实验性 USB 直连。
+- [Windows 动态照明](docs/HARDWARE.md#windows-动态照明)可以同步微软系统接口支持的不同品牌外设。每台设备单独控制更新间隔，可在日志查看写入次数和帧间隔。
+- 内存直连支持 AMD PIIX4 和 Intel i801 两种主总线适配。固件清单、硬件实测范围和共享灯区限制见[内存与更多品牌](docs/HARDWARE.md#内存与更多品牌)。其他内存可以通过现有 ASUS Aura SDK 或 OpenRGB 接入。
+- 外部 OpenRGB 已运行时，默认由 SDK 统一控制。若它只接管内存，可在「设备 → 连接选项」启用「OpenRGB 仅接入内存」。手动临时引擎支持保留华硕主板直连。
 - 风扇开机时亮、进入 Windows 后熄灭，先看「设备」上方有无华硕 Aura 提示。在 X870-A 实机上，原厂工作状态灯效从「黑暗（关闭）」改为「恒亮」后，风扇恢复了 Luma 渐变。详见[华硕风扇排查步骤](docs/HARDWARE.md#风扇不跟随时)。
 - 风扇不跟随时，在「设备」里点「测试风扇灯」。华硕直连和兼容的 OpenRGB 主板都可测试。第 1 至 4 路分别显示红、绿、蓝、黄 30 秒，再一起熄灭 10 秒，随后恢复。测试不调整转速。
 - 华硕、微星和技嘉部分主板可在「设置灯口」填写各接口的灯珠数。已接入 OpenRGB 且所有灯口都为 0 时，匹配的主板仍可设置。只有确认后才会更改长度。新增型号的验证范围见[灯口兼容表](docs/HARDWARE.md#主板灯口兼容表)。
@@ -138,7 +150,7 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Render
 
 ## 如果 Luma 帮到了你
 
-这个项目是我在业余时间一点点写出来的：每一条兼容性都要翻协议文档，每一处修复都要在实机上反复验证。如果 Luma 让你的桌面安静了一点、灯效省心了一点，欢迎到[项目主页](https://github.com/fnyfree/luma-rgb)点一颗 ⭐ Star——不用留言，也不用做别的。这颗星会告诉我，这些夜晚值得。
+如果 Luma 让你少开了几套灯控软件，欢迎在 [GitHub](https://github.com/fnyfree/luma-rgb) 点一颗 Star。也欢迎带上核对过的脱敏日志，分享你的设备型号、接线和实际灯效。这些反馈能让下一位使用相同硬件的人少走弯路。
 
 也欢迎把 Luma 分享给同样被灯控软件困扰的朋友，这就是最好的支持。
 

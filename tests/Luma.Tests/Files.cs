@@ -161,6 +161,20 @@ internal static class Files
                 ok with { Current = null! }, ok with { Current = Scene.Default with { Name = new string('a', 33) } } };
             foreach (var item in invalid) Throws<InvalidDataException>(() => item.Validate());
         });
+        test("Migration diagnostic belongs to the chosen settings file and cannot re-enable a legacy engine", () => WithTemp(folder =>
+        {
+            var store = new SettingsStore(folder);
+            store.Save(new Preferences { Power = false });
+            var old = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(store.FilePath))!.AsObject();
+            old["startHardwareEngine"] = true;
+            File.WriteAllText(store.FilePath + ".bak", old.ToJsonString());
+            True(!store.Load().Settings.Power && !store.LegacyEngineRequested);
+            File.WriteAllText(store.FilePath, old.ToJsonString());
+            var loaded = store.Load().Settings;
+            True(!loaded.Power && !loaded.StartHardwareEngine && store.LegacyEngineRequested);
+            store.Save(loaded);
+            True(!store.Load().Settings.StartHardwareEngine && !store.LegacyEngineRequested);
+        }));
         test("Older preferences keep automatic MSI protection and both explicit choices survive restart", () => WithTemp(folder =>
         {
             var store = new SettingsStore(folder);

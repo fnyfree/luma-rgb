@@ -11,7 +11,7 @@ namespace Luma.Windows.Pages;
 internal sealed partial class DevicesPage
 {
     private sealed record ExtensionState(PackageState Engine, PackageState Driver, ServiceState Service,
-        ServiceState Pawn, bool OtherEngine);
+        ServiceState Pawn, bool OtherEngine, PawnLibrary? Library = null);
     private bool _hardware, _checking;
     private ExtensionState? _components;
     private string? _transferStatus;
@@ -38,7 +38,8 @@ internal sealed partial class DevicesPage
             var store = Model.Engine.Store;
             _components = await Task.Run(() => new ExtensionState(
                 store.Inspect(ComponentStore.Engine), store.Inspect(ComponentStore.Driver),
-                OutputFactory.EngineService(), OutputFactory.Service("PawnIO"), OutputFactory.Inspect().OpenRgb));
+                OutputFactory.EngineService(), OutputFactory.Service("PawnIO"), OutputFactory.Inspect().OpenRgb,
+                PawnBus.InspectLibrary()));
             Model.Record(LogEvent.Package(LogArea.OpenRgbFile, _components.Engine));
             Model.Record(LogEvent.Package(LogArea.PawnIoFile, _components.Driver));
             Model.Record(LogEvent.Service(LogArea.OpenRgbService, _components.Service));
@@ -74,7 +75,7 @@ internal sealed partial class DevicesPage
         if (Model.IsPackaged)
         {
             _stack.Children.Add(Header("硬件扩展", back, log));
-            AddMsiControl();
+            AddDeviceOptions();
             _stack.Children.Add(Card(Row("Plug", "连接已有的本机 OpenRGB",
                 "在设备页选择「自动连接」或「OpenRGB SDK」。")));
             var probe = Button(_testing ? "检查中…" : "检查接口", "Refresh", CheckSdk);
@@ -86,7 +87,7 @@ internal sealed partial class DevicesPage
         var detect = Button(_checking ? "检测中…" : "重新检测", "Refresh", InspectComponents);
         detect.IsEnabled = !preview && !Working;
         _stack.Children.Add(Header("硬件扩展", back, log, detect));
-        AddMsiControl();
+        AddDeviceOptions();
 
         var status = _components;
         bool haveEngine = status?.Engine is PackageState.Bundled or PackageState.Downloaded;
@@ -96,8 +97,66 @@ internal sealed partial class DevicesPage
         bool ready = !preview && status != null && !Working && !Model.ChangingHeaders;
         bool manual = Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb);
         bool canInstall = ready && !external && !live;
+        var modules = _machine?.Memory ?? [];
+        bool eligible = EneMemory.SupportedSlots(modules);
+        bool selected = Settings.Output == OutputKind.Ene ||
+            Settings.Output == OutputKind.Auto && OutputFactory.UseMemory(modules, Settings.DirectMemory);
+        var memory = new StackPanel();
+        int direct = Model.Report.Devices.Count(d => d.Id.StartsWith("ene-", StringComparison.Ordinal));
+        string hint = Model.Report.Devices.Any(d => d.Id == "ene-77") ? "已直连共享灯区  ·  PawnIO" :
+            direct > 0 ? $"已直连 {direct} / {modules.Length} 条  ·  PawnIO" :
+            !eligible ? "支持匹配 ENE 灯控的 DDR4 / DDR5。" :
+            Settings.Output is not (OutputKind.Auto or OutputKind.Ene) ? "切换至「自动连接」后可用。" :
+            !selected ? "仅连接能识别固件与灯珠布局的 ENE 内存。" :
+            live || external ? "OpenRGB 正在运行，已暂停直连。" :
+            status?.Pawn == ServiceState.Absent ? "需先安装 PawnIO 驱动。" :
+            status?.Library is { } lib && lib != PawnLibrary.Verified ?
+                $"PawnIO {ControlEvidence.LibraryLabel(lib)}，请核对 {ComponentStore.Driver.Version} x64 安装版本。" :
+            !PawnBus.Elevated ? "需要管理员权限访问内存灯控。" :
+            "未连上内存，请查看脱敏日志。";
+        var toggle = Switch("内存灯光直连", selected, on =>
+            Model.Set(Settings with { DirectMemory = on }));
+        toggle.IsEnabled = ready && eligible && Settings.Output == OutputKind.Auto;
+        memory.Children.Add(Row("Dimm", "内存灯光直连", hint, toggle));
+        memory.Children.Add(Line());
+        var driver = haveDriver ? Button("安装驱动", "Open", SetupDriver) :
+            Button("获取驱动", "Down", () => Download(ComponentStore.Driver));
+        driver.IsEnabled = haveDriver ? canInstall : ready;
+        bool needDriver = status?.Pawn is not (ServiceState.Running or ServiceState.Changing or ServiceState.Stopped) ||
+            status is { Pawn: ServiceState.Running or ServiceState.Stopped, Library: PawnLibrary.Missing };
+        memory.Children.Add(Row("Settings", $"PawnIO  ·  {HardwareSummary.ServiceLabel(status?.Pawn)}",
+            needDriver ? $"SMBus 驱动  ·  {Source(status?.Driver)}" :
+            status?.Pawn == ServiceState.Stopped ? "直连时按需启动" :
+            status?.Library is { } library ? ControlEvidence.LibraryLabel(library) : null, needDriver ? driver : null));
+        if (!preview && eligible && selected && !live && !external && !needDriver &&
+            status?.Library == PawnLibrary.Verified && !PawnBus.Elevated)
+        {
+            var elevate = Button("以管理员身份重启", "Refresh", async () =>
+            {
+                if (Working || !Model.CanRetire) return;
+                Model.Flush();
+                var result = await UpdateGate.ElevateAsync(LaunchIntent.Switch, UpdateGate.CurrentScope());
+                if (result != Handoff.Ready) _window.ToastMessage(UpdateGate.Explain(result));
+            });
+            elevate.IsEnabled = ready && Model.CanRetire;
+            memory.Children.Add(Line());
+            memory.Children.Add(Row("Dimm", "管理员权限", "确认后保存当前设置并重新连接。", elevate));
+        }
+        _stack.Children.Add(Card(memory));
+
+        string? message = _transferStatus ?? engine?.Status;
+        if (message != null)
+        {
+            var cancel = _transfer == null ? null : Button(_importing ? "取消导入" : "取消下载", "", () => _transfer?.Cancel());
+            _stack.Children.Add(Card(Row("Info", message, null, cancel), new(18, 9, 18, 9)));
+        }
+        if (Model.Report.Skipped.Any(s => Session.IsInactiveBoard(s.Device)) && !Working)
+            _stack.Children.Add(Card(Row("Strip", "已找到主板，灯口长度为 0",
+                "返回「设备 → 设置灯口」，填写已接线接口的灯珠数。")));
+
+        _stack.Children.Add(Text("其他设备", "Heading", new(0, 4, 0, 10)));
         var general = new StackPanel();
-        Button action;
+        Button? action;
         if (engine is { Busy: true, Installing: false }) action = Button("取消切换", "", engine.Cancel);
         else if (live)
         {
@@ -109,6 +168,7 @@ internal sealed partial class DevicesPage
             action = Button("重新连接", "Refresh", Reconnect);
             action.IsEnabled = ready && !manual;
         }
+        else if (PawnBus.Elevated && !preview) action = null;
         else if (!haveEngine && !preview)
         {
             action = Button("获取引擎", "Down", () => Download(ComponentStore.Engine));
@@ -116,58 +176,21 @@ internal sealed partial class DevicesPage
         }
         else
         {
-            action = Button("启动引擎", "Start", () => ChangeEngine(true), "Primary");
+            action = Button("启动引擎", "Start", () => ChangeEngine(true));
             action.IsEnabled = ready && !manual;
         }
         string? info = preview ? "仅预览" :
             manual ? "请先切换到「自动连接」或「OpenRGB SDK」。" :
-            live ? "随 Luma 退出" : !external && !haveEngine ? "可在线下载，也可选择本机安装包。" : null;
-        var engineTitle = external ? "OpenRGB  ·  已在运行" :
-            $"OpenRGB {ComponentStore.Engine.Version}  ·  {(live ? "运行中" : Source(status?.Engine))}";
+            live ? "随 Luma 退出" : external ? "可连接本机接口" :
+            PawnBus.Elevated ? "临时兼容引擎仅可在普通权限下启动。" : "按需启动，随 Luma 退出。";
+        string engineTitle = external ? "OpenRGB  ·  已在运行" : "OpenRGB 兼容模式" +
+            (live ? "  ·  运行中" : haveEngine ? $"  ·  {Source(status?.Engine)}" : "");
         general.Children.Add(Row("Plug", engineTitle, info, action));
         general.Children.Add(Line());
-        var launch = Switch("随 Luma 启动扩展引擎", Settings.StartHardwareEngine, on =>
-            Model.Set(Settings with { StartHardwareEngine = on }));
-        launch.IsEnabled = ready && (Settings.StartHardwareEngine || (haveEngine && live && !manual));
-        general.Children.Add(Row("Power", "随 Luma 启动扩展引擎",
-            external ? "已有引擎，自动跳过" : !live && !launch.IsEnabled ? "请先启动一次引擎" : null, launch));
-        _stack.Children.Add(Card(general));
-
-        string? message = _transferStatus ?? engine?.Status;
-        if (Model.Report.Skipped.Any(s => Session.IsInactiveBoard(s.Device)) && !Working)
-            _stack.Children.Add(Card(Row("Strip", "已找到主板，灯口长度为 0",
-                "返回「设备 → 设置灯口」，填写已接线接口的灯珠数。")));
-        if (message != null)
-        {
-            var cancel = _transfer == null ? null : Button(_importing ? "取消导入" : "取消下载", "", () => _transfer?.Cancel());
-            _stack.Children.Add(Card(Row("Info", message, null, cancel), new(18, 9, 18, 9)));
-        }
-
-        int ram = Model.Report.Devices.Count(d => d.Category == DeviceClass.Memory);
-        _stack.Children.Add(Text(ram > 0 ? $"内存灯光  ·  已连接 {ram} 个灯区" : "内存灯光", "Heading", new(0, 4, 0, 10)));
-        var memory = new StackPanel();
-        var driver = haveDriver ? Button("安装驱动", "Open", () => Setup(ComponentStore.Driver)) :
-            Button("获取驱动", "Down", () => Download(ComponentStore.Driver));
-        driver.IsEnabled = haveDriver ? canInstall : ready;
-        memory.Children.Add(Row("Dimm", $"PawnIO  ·  {HardwareSummary.ServiceLabel(status?.Pawn)}",
-            status?.Pawn == ServiceState.Running ? null : $"SMBus 驱动  ·  {Source(status?.Driver)}",
-            status?.Pawn is ServiceState.Running or ServiceState.Changing ? null : driver));
-        memory.Children.Add(Line());
-        var service = haveEngine ? Button("安装服务", "Open", () => Setup(ComponentStore.Engine)) :
-            Button("获取安装包", "Down", () => Download(ComponentStore.Engine));
-        service.IsEnabled = haveEngine ? canInstall : ready;
-        memory.Children.Add(Row("Settings", $"OpenRGB 系统服务  ·  {HardwareSummary.ServiceLabel(status?.Service)}",
-            status?.Service == ServiceState.Running ? ram > 0 ? null : "未发现内存灯区，请检查 PawnIO 和接口。" :
-            "需要 SMBus 时，先安装 PawnIO，再在向导中选择系统服务。",
-            status?.Service is ServiceState.Running or ServiceState.Changing ? null : service));
-        memory.Children.Add(Line());
         var check = Button(_testing ? "检查中…" : "检查接口", "Refresh", CheckSdk);
         check.IsEnabled = !_testing && !preview && !Working;
-        memory.Children.Add(Row("Device", $"检查灯区  ·  127.0.0.1:{Settings.SdkPort}",
-            _probe, check));
-        _stack.Children.Add(Card(memory));
-        if ((live || external) && (driver.Parent != null || service.Parent != null))
-            _stack.Children.Add(Text("安装前请先停止引擎。", "Hint", new(2, 0, 2, 10)));
+        general.Children.Add(Row("Device", $"检查灯区  ·  127.0.0.1:{Settings.SdkPort}", _probe, check));
+        _stack.Children.Add(Card(general));
     }
 
     private async void ChangeEngine(bool start)
@@ -181,25 +204,18 @@ internal sealed partial class DevicesPage
             $"其他本机程序也能连接 127.0.0.1:{Settings.SdkPort}。找不到可用设备或可配置的灯口时会退回原连接。", "启动引擎")) return;
         _transferStatus = null;
         if (start) await engine.StartAsync();
-        else
-        {
-            if (Settings.StartHardwareEngine) Model.Set(Settings with { StartHardwareEngine = false });
-            await engine.StopAsync();
-        }
+        else await engine.StopAsync();
         InspectComponents();
     }
 
-    private async void Setup(ComponentPackage component)
+    private async void SetupDriver()
     {
         if (Model.Engine is not { Running: false } engine || Working) return;
-        bool driver = component == ComponentStore.Driver;
-        var text = driver
-            ? "PawnIO 2.2.0 系统驱动由 namazso 签名，安装需要管理员确认。"
-            : "OpenRGB 1.1 官方 MSI 未签名，已核对 SHA-256。请选择系统服务组件。此服务需要管理员权限，退出 Luma 后仍会运行。";
-        if (!Prompt.Ask(_window, driver ? "打开驱动安装向导？" : "打开服务安装向导？",
-            text + "\n\n安装期间将暂停灯光输出。", "打开官方向导")) return;
+        if (!Prompt.Ask(_window, "打开驱动安装向导？",
+            "PawnIO 2.2.0 系统驱动由 namazso 签名，安装需要管理员确认。\n\n安装期间将暂停灯光输出。",
+            "打开官方向导")) return;
         _transferStatus = null;
-        await engine.InstallAsync(component);
+        await engine.InstallAsync(ComponentStore.Driver);
         InspectComponents();
     }
 
@@ -276,6 +292,7 @@ internal sealed partial class DevicesPage
     }
 
     private bool _readingLog;
+    private Inventory? _logInventory;
 
     private async Task<string> ReadDiagnostics()
     {
@@ -292,7 +309,9 @@ internal sealed partial class DevicesPage
             or System.ComponentModel.Win32Exception or System.Security.SecurityException) { }
         if (background != null && !_checking && _components is { } checkedFiles)
             background = background with { Engine = checkedFiles.Engine, Driver = checkedFiles.Driver };
-        return DiagnosticSnapshot.WithEnvironment(await Model.ReadLogAsync(), machine, background, Model.Report);
+        var log = await Model.ReadLogAsync();
+        _logInventory = machine;
+        return DiagnosticSnapshot.WithEnvironment(log, machine, background, Model.Report, Settings, Model.IsPackaged);
     }
 
     private async void ShowLog(Window owner)
@@ -303,23 +322,30 @@ internal sealed partial class DevicesPage
         {
             string log = await ReadDiagnostics();
             if (!owner.IsVisible) return;
-            var prompt = LogPrompt(owner, log, ReadDiagnostics, Model.Inform, out var content);
+            var prompt = LogPrompt(owner, log, ReadDiagnostics, Model.Inform, out var content,
+                async () =>
+                {
+                    string values;
+                    try { values = await Model.ReadOutputValuesAsync(); }
+                    catch (TimeoutException) { values = "暂未取得最近输出值，请刷新重试。"; }
+                    return await AdapterReport.WithInterfacesAsync(_logInventory, values, Settings, Model.State, Model.DisplayHid);
+                });
             if (prompt.ShowDialog() != true) return;
             try { Clipboard.SetText(content.Text); Model.Inform("已复制脱敏日志。"); }
             catch (System.Runtime.InteropServices.ExternalException) { Model.Inform("剪贴板正忙，请稍后重试。"); }
         }
         catch (TimeoutException) { Model.Inform("托盘暂未响应，请稍后重试。"); }
-        finally { _readingLog = false; }
+        finally { _readingLog = false; _logInventory = null; }
     }
 
     internal static Prompt LogPrompt(Window owner, string log, Func<Task<string>> read, Action<string> inform,
-        out TextBox viewer)
+        out TextBox viewer, Func<Task<string>>? details = null)
     {
         var prompt = new Prompt(owner, "脱敏日志", "复制日志", Math.Min(694, SystemParameters.WorkArea.Width - 24));
         var content = viewer = new TextBox
         {
             Text = log, IsReadOnly = true, IsUndoEnabled = false, TextWrapping = TextWrapping.Wrap, FontSize = 14,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = Math.Max(168, prompt.MaxHeight - 216),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = Math.Max(148, prompt.MaxHeight - 276),
             Padding = new(12, 10, 12, 10)
         };
         System.Windows.Automation.AutomationProperties.SetName(content, "脱敏日志内容");
@@ -342,29 +368,61 @@ internal sealed partial class DevicesPage
         }, "Quiet");
         DockPanel.SetDock(save, Dock.Right);
         actions.Children.Add(save);
-        string description = $"当前设备与最近 {DiagnosticLog.Capacity} 条事件。完全退出后清空。";
+        string description = $"保留上次成功接口和本次最近 {DiagnosticLog.Capacity} 条事件。";
         var hint = Text(description, "Hint");
         hint.VerticalAlignment = VerticalAlignment.Center;
+        bool include = false;
+        FrameworkElement? options = null;
         var refresh = Button("刷新", "Refresh", RefreshLog, "Quiet");
+        void Busy(bool busy)
+        {
+            prompt.Accept.IsEnabled = actions.IsEnabled = !busy;
+            if (options != null) options.IsEnabled = !busy;
+            hint.Text = busy ? "正在读取最新状态…" : description;
+        }
+        void IncludeDetails(bool value)
+        {
+            include = value;
+            // Re-sample both views on opt-in. Remove all extra data immediately
+            // on opt-out even if the tray is unavailable.
+            if (value) RefreshLog();
+            else
+            {
+                content.Text = log;
+                content.ScrollToHome();
+            }
+        }
         async void RefreshLog()
         {
-            hint.Text = "正在读取最新状态…";
-            prompt.Accept.IsEnabled = actions.IsEnabled = false;
+            Busy(true);
+            bool timeout = false;
             try
             {
                 var updated = await read();
-                if (!prompt.IsVisible) return;
-                content.Text = updated;
+                string prefix = include && details != null
+                    ? await details() + Environment.NewLine + Environment.NewLine : "";
+                log = updated;
+                content.Text = prefix + log;
                 content.ScrollToHome();
-                hint.Text = description;
             }
-            catch (TimeoutException) { hint.Text = "刷新超时，仍显示上次的日志。"; }
-            finally { prompt.Accept.IsEnabled = actions.IsEnabled = true; }
+            catch (TimeoutException) { timeout = true; }
+            finally
+            {
+                Busy(false);
+                if (timeout) hint.Text = "刷新超时，仍显示上次的日志。";
+            }
         }
         DockPanel.SetDock(refresh, Dock.Right);
         actions.Children.Add(refresh);
         actions.Children.Add(hint);
         prompt.Body.Children.Add(actions);
+        if (details != null)
+        {
+            var attach = Switch("附带适配参数", false, IncludeDetails);
+            options = Row("Device", "附带适配参数", "包含 USB / PCI 编号、固件、色值及本机 OpenRGB 的灯口、总线和检测设置。", attach);
+            options.Margin = new(0, 0, 0, 12);
+            prompt.Body.Children.Add(options);
+        }
         prompt.Body.Children.Add(content);
         return prompt;
     }

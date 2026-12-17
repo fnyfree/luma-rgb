@@ -5,9 +5,12 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Luma.Windows.Hardware;
 
+internal readonly record struct ScreenTransfer(byte Model, byte Variant, int GroupSize, HidShape? Hid = null);
+
 internal interface IScreenPanel : IDisposable
 {
     byte Model { get; }
+    ScreenTransfer? LastTransfer => null;
     void Display(byte[] frame, CancellationToken cancellation);
 }
 
@@ -35,6 +38,8 @@ internal sealed class CoolerHid : IScreenPanel
     private static volatile int _depth = FrameWindow.Depth;
     public byte Model { get; private set; }
     public byte Variant { get; private set; }
+    public ScreenTransfer? LastTransfer { get; private set; }
+    private HidShape _shape;
 
     private CoolerHid(SafeFileHandle file)
     {
@@ -56,7 +61,7 @@ internal sealed class CoolerHid : IScreenPanel
 
     internal static bool OtherApp() => OutputFactory.Controllers().Trcc;
 
-    private static void Check(SafeFileHandle file)
+    private static HidShape Check(SafeFileHandle file)
     {
         var product = new StringBuilder(256);
         if (!HidD_GetProductString(file, product, 512) ||
@@ -66,10 +71,11 @@ internal sealed class CoolerHid : IScreenPanel
         try
         {
             if (HidP_GetCaps(data, out var caps) < 0 ||
-                caps is not { Usage: 1, Page: 0xff06, Input: 37, Output: 513, Feature: 9 } ||
+                !HidProfile.Screen.Matches(new HidShape(caps.Page, caps.Usage, caps.Input, caps.Output, caps.Feature)) ||
                 HidP_InitializeReportForID(1, 0, data, new byte[513], 513) < 0 ||
                 HidP_InitializeReportForID(0, 0, data, new byte[37], 37) < 0)
                 throw new InvalidDataException("屏幕的 HID 报告规格不匹配，未写入。");
+            return new(caps.Page, caps.Usage, caps.Input, caps.Output, caps.Feature);
         }
         finally { HidD_FreePreparsedData(data); }
     }
@@ -89,8 +95,8 @@ internal sealed class CoolerHid : IScreenPanel
         CoolerHid? panel = null;
         try
         {
-            Check(file);
-            panel = new(file);
+            var shape = Check(file);
+            panel = new(file) { _shape = shape };
             // Every operation waits on its own explicit event. Ask Windows to skip the
             // redundant file-object signal. Unsupported handles keep the default mode.
             const byte skipFileEvent = 0x02;
@@ -147,6 +153,7 @@ internal sealed class CoolerHid : IScreenPanel
             try
             {
                 (_window ??= new FrameWindow()).Send(_file, frame, cancellation, depth);
+                LastTransfer = new(Model, Variant, depth, _shape);
                 return;
             }
             catch (IOException e) when (RejectsQueuedWrites(e.HResult))
@@ -169,6 +176,7 @@ internal sealed class CoolerHid : IScreenPanel
             frame.AsSpan(offset, TrccProtocol.Block).CopyTo(_packet.AsSpan(1));
             Transfer(false, 513, 650);
         }
+        LastTransfer = new(Model, Variant, 1, _shape);
     }
 
     internal static bool SupportsWindow(byte model, byte variant) => model == 51 && variant == 0;

@@ -7,6 +7,7 @@ namespace Luma.Windows.Hardware;
 /// <summary>Only positively identified iGame light controllers use the non-DDC driver extension.</summary>
 internal sealed class ColorfulOutput : ILightOutput
 {
+    bool ILightOutput.ReuseWriteDeadline => true;
     private sealed record Card(PhysicalGpu Gpu, LightDevice Light, byte[] Frame)
     {
         internal Rgb? Last;
@@ -54,13 +55,14 @@ internal sealed class ColorfulOutput : ILightOutput
                 var key = LightDevice.Key("igame", gpu.Key);
                 var label = gpu.Subsystem >> 16 == 0x2000 ? "七彩虹" : "七彩虹 iGame";
                 var light = new LightDevice(key, $"{label} {gpu.Name}", "显卡  ·  NVIDIA 驱动直连",
-                    length == 11 ? 1 : 38, DeviceClass.Graphics) { PciDevice = gpu.Device };
+                    length == 11 ? 1 : 38, DeviceClass.Graphics) { PciDevice = gpu.Device, Command = new() };
                 _cards.Add(new(gpu, light, new byte[length]));
             }
             catch (IOException e) { failure = e.Message; }
         }
         if (_cards.Count == 0) throw new IOException(failure ?? "没有找到已适配的七彩虹 iGame 显卡。");
-        Devices = _cards.Select(c => c.Light).ToArray();
+        var cadence = new TransferCadence();
+        Devices = _cards.Select(c => c.Light with { Cadence = cadence }).ToArray();
     }
 
     public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
@@ -73,6 +75,7 @@ internal sealed class ColorfulOutput : ILightOutput
             if (card.Last == target) continue;
             ColorfulProtocol.Encode(card.Frame, target);
             Transfer(card.Gpu.Handle, card.Frame, false);
+            card.Light.Command!.Completed(target);
             card.Last = target;
         }
         return ValueTask.CompletedTask;

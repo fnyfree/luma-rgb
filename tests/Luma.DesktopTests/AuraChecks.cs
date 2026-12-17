@@ -108,6 +108,7 @@ internal static class AuraChecks
                 "master off clears all 363 simulated LEDs");
         }
         check(!stream.CanWrite, "disposal closes the HID transport");
+        await Addressable(device, settings, firmware, config, check);
         var layout = AuraProtocol.Parse(firmware, config, 120);
         check(AuraProtocol.HeaderInitialization(0x1AA6, layout) == null &&
             AuraProtocol.HeaderInitialization(0x19AF, layout with { Firmware = "AULA3-AR32-9999" }) == null &&
@@ -141,5 +142,60 @@ internal static class AuraChecks
         }
         catch (OperationCanceledException) { }
         check(!canceled.CanWrite && canceled.Writes.Count == 0, "cancelled handshake closes without issuing queries");
+    }
+
+    private static async Task Addressable(AuraInterface main, Preferences settings, byte[] firmware, byte[] board,
+        Action<bool, string> check)
+    {
+        var mode = settings with { Output = OutputKind.AuraAddressable, HeaderLeds = 21 };
+        var state = new OutputFactory.EnvironmentState(false, false, false, false, false);
+        OutputKind[] Route(OutputFactory.EnvironmentState apps, bool primary = false) =>
+            OutputFactory.Automatic(apps, primary, false, false, addressable: true).Kinds;
+        check(!settings.DirectAddressable && Route(state).SequenceEqual([OutputKind.AuraAddressable]) &&
+            Route(state, true).SequenceEqual([OutputKind.Aura]) &&
+            Route(state with { OpenRgb = true }).SequenceEqual([OutputKind.OpenRgb]) &&
+            Route(state with { Lighting = true }).SequenceEqual([OutputKind.AuraSdk]),
+            "experimental addressable output is independent and yields to existing motherboard and SDK owners");
+        var header = Report(0x30);
+        header[6] = 2;
+        foreach (ushort product in new ushort[] { 0x1867, 0x1872, 0x18A3, 0x18A5 })
+        {
+            string path = $@"\\?\HID#VID_0b05&PID_{product:X4}&MI_02#private";
+            var machine = new Inventory("Test", [], [], false).WithUsb([path], []);
+            check(machine.HasAddressable && !machine.Aura && LampOutput.Claimed(path, UsbOwner.Addressable) &&
+                !LampOutput.Claimed(path, UsbOwner.Aura | UsbOwner.Steel) && !AuraProtocol.Supported(product),
+                $"separate ASUS {product:X4} USB collection is filtered only for its own native route");
+            var device = main with { Product = product };
+            using var stream = new Replay(firmware, header);
+            using var output = await AuraOutput.HandshakeAsync(device, "Test", stream, mode, default);
+            string[] excluded = [output.Devices[1].Id];
+            await output.ApplyAsync(new(5, 6, 7), excluded, default);
+            await output.ApplyAsync(new(5, 6, 7), excluded, default);
+            var packets = stream.Writes;
+            check(output.Devices.Count == 2 && output.Devices.All(d => d.Category == DeviceClass.Strip) &&
+                output.Devices[1].ArgbPort == 2 && packets.Count == 8 &&
+                packets[2].AsSpan(0, 6).SequenceEqual(new byte[] { 0xec, 0x3b, 0, 0, 0xff, 0 }) &&
+                packets[3].AsSpan(1, 7).SequenceEqual(new byte[] { 0x40, 0, 0, 20, 6, 5, 7 }) &&
+                packets[4][2] == 0x80 && packets[4][4] == 1 && packets[5][2] == 1 &&
+                packets[7][2] == 0x81 && packets.Skip(6).All(p => p.Skip(5).All(b => b == 0)),
+                $"ASUS {product:X4} addressable report mode, GRB ordering, excluded port and unchanged-frame suppression");
+            await output.ApplyAsync(Rgb.Black, excluded, default);
+            check(packets.Count == 10 && packets.Skip(8).All(p => p[1] == 0x40 && p.Skip(5).All(b => b == 0)) &&
+                packets.All(p => p[1] is not (0x35 or 0x52)), "addressable blackout skips all mainboard-only commands");
+        }
+        var legacy = main with { Product = 0x1867 };
+        foreach (var (device, preference, reads) in new[] { (main, mode, 0), (legacy, settings, 0),
+            (legacy with { Product = 0x1889 }, mode, 0), (legacy with { Usage = 0 }, mode, 0), (legacy, mode, 2) })
+        {
+            using var invalid = new Replay(firmware, board);
+            try
+            {
+                using var output = await AuraOutput.HandshakeAsync(device, "Test", invalid, preference, default);
+                throw new InvalidOperationException("Accepted mismatched addressable descriptor or layout");
+            }
+            catch (InvalidDataException) { }
+            check(!invalid.CanWrite && invalid.Writes.Count == reads && invalid.Writes.All(p => p[1] is 0x82 or 0xb0),
+                "controller family, usage, identity and layout must be validated before mode selection");
+        }
     }
 }

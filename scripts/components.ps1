@@ -1,7 +1,7 @@
 #Requires -Version 7.2
 # An opt-in fetch for build machines. No installers are launched by this script.
 [CmdletBinding()]
-param([string] $Cache = (Join-Path $PSScriptRoot '../.tools/official'), [switch] $Fetch, [switch] $Sources)
+param([string] $Cache = (Join-Path $PSScriptRoot '../.tools/official'), [switch] $Fetch, [switch] $Sources, [switch] $IncludeEngine)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $env:DOTNET_PROCESSOR_COUNT = '1'
@@ -9,15 +9,9 @@ $cacheRoot = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Cache)).Ful
 if ((Get-Item -LiteralPath $cacheRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw 'Refusing to write into a linked component directory.'
 }
-$manifest = Join-Path $PSScriptRoot '../src/Luma.Windows/Hardware/Components.json'
+$manifest = Join-Path $PSScriptRoot '../src/Luma.Windows/Hardware/Native.json'
 $data = Get-Content -LiteralPath $manifest -Encoding utf8 -Raw | ConvertFrom-Json
 $files = @{}
-$license = [pscustomobject]@{
-    Name = 'LICENSE'
-    Size = 18042
-    Hash = '7687B2F71C25336B0273F5C175286EBBC12D89ADD925B2F6C333E51FA3B1782D'
-    Url = 'https://raw.githubusercontent.com/CalcProgrammer1/OpenRGB/8e16de27858cf2be6af54a33ce003df74cb9fd3e/LICENSE'
-}
 
 function Confirm-LumaAsset([string] $File, $Info) {
     $item = Get-Item -LiteralPath $File
@@ -27,12 +21,18 @@ function Confirm-LumaAsset([string] $File, $Info) {
     }
 }
 
-$entries = @($data.Engine, $data.Driver, $license)
-$origins = @('github.com', 'codeberg.org', 'raw.githubusercontent.com')
+$entries = @($data.Driver)
+$origins = @('github.com')
+if ($IncludeEngine) {
+    if ($Sources) { throw 'Choose either the optional compatibility MSI or the driver sources.' }
+    $optional = Join-Path $PSScriptRoot '../src/Luma.Windows/Hardware/Components.json'
+    $entries += (Get-Content -LiteralPath $optional -Encoding utf8 -Raw | ConvertFrom-Json).Engine
+    $origins += 'codeberg.org'
+}
 if ($Sources) {
     $manifest = Join-Path $PSScriptRoot 'third-party-sources.json'
     $entries = Get-Content -LiteralPath $manifest -Encoding utf8 -Raw | ConvertFrom-Json -NoEnumerate
-    $origins = @('codeload.github.com', 'gitlab.com', 'download.qt.io')
+    $origins = @('codeload.github.com')
     if (-not $entries.Count) { throw 'Empty upstream source manifest.' }
 }
 
@@ -66,7 +66,6 @@ foreach ($entry in $entries) {
         }
     }
     if ($Sources) { $files[$entry.Name] = $file }
-    elseif ($entry.Name -eq $license.Name) { $files['licenses/OpenRGB-GPL-2.0.txt'] = $file }
     else { $files["Components/$($entry.Name)"] = $file }
     Write-Host "Verified $($entry.Name) $($entry.Size) bytes"
 }

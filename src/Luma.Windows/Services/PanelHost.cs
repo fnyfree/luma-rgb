@@ -17,6 +17,8 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     private bool _stopping, _show, _hidden;
     private string? _message;
     private int _revision;
+    private int _handoffVersion;
+    private TaskCompletionSource<bool>? _handoff;
     // Observed during Serve, so an exception after the panel was ready cannot lose it.
     private bool _panelReady, _panelRetired;
     // Server state versions let the owner learn which state the view has really seen.
@@ -162,7 +164,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     }
 
     private EngineView? EngineSnapshot() => model.Engine is { } engine
-        ? new(engine.Busy, engine.Installing, engine.Running, engine.Status) : null;
+        ? new(engine.Busy, engine.Installing, engine.Running, engine.Status, engine.PreservingMsi) : null;
 
     /// <summary>
     /// A panel edit writes back the whole view it holds, which may be older than the tray's
@@ -197,7 +199,12 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             SdkPort = Changed(edited.SdkPort, known.SdkPort) ? edited.SdkPort : current.SdkPort,
             OpenRgbMemoryOnly = Changed(edited.OpenRgbMemoryOnly, known.OpenRgbMemoryOnly) ? edited.OpenRgbMemoryOnly : current.OpenRgbMemoryOnly,
             PreserveMsiBoard = Changed(edited.PreserveMsiBoard, known.PreserveMsiBoard) ? edited.PreserveMsiBoard : current.PreserveMsiBoard,
-            StartHardwareEngine = Changed(edited.StartHardwareEngine, known.StartHardwareEngine) ? edited.StartHardwareEngine : current.StartHardwareEngine,
+            DirectMemory = Changed(edited.DirectMemory, known.DirectMemory) ? edited.DirectMemory : current.DirectMemory,
+            DirectFusion = Changed(edited.DirectFusion, known.DirectFusion) ? edited.DirectFusion : current.DirectFusion,
+            DirectAddressable = Changed(edited.DirectAddressable, known.DirectAddressable)
+                ? edited.DirectAddressable : current.DirectAddressable,
+            DirectSteelSeries = Changed(edited.DirectSteelSeries, known.DirectSteelSeries)
+                ? edited.DirectSteelSeries : current.DirectSteelSeries,
             Screen = Changed(edited.Screen, known.Screen) ? edited.Screen : current.Screen,
             HeaderLeds = Changed(edited.HeaderLeds, known.HeaderLeds) ? edited.HeaderLeds : current.HeaderLeds,
             Order = Changed(edited.Order, known.Order) ? edited.Order : current.Order,
@@ -301,10 +308,27 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
         model.ScreenChanged -= Screen;
     }
 
+    internal async Task<bool> CanRetireAsync()
+    {
+        if (_wire == null) return _lifetime == null || _panelRetired;
+        if (!_panelReady || _handoff != null) return false;
+        var reply = _handoff = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            _wire.Send(new(PanelOp.CheckHandoff, ++_handoffVersion));
+            return await reply.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        catch (TimeoutException) { return false; }
+        finally { _handoff = null; }
+    }
+
     private void Handle(PanelPacket packet)
     {
         switch (packet.Op)
         {
+            case PanelOp.ReadyHandoff or PanelOp.BusyHandoff when packet.Number == _handoffVersion:
+                _handoff?.TrySetResult(packet.Op == PanelOp.ReadyHandoff);
+                break;
             case PanelOp.Edit when packet.Settings != null && packet.Number > _revision:
                 var edited = packet.Settings.Validate();
                 // The merge base is the state the panel confirms having seen. Two edits on
@@ -358,6 +382,10 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             case PanelOp.Record when packet.Event is { } entry:
                 model.Record(entry);
                 break;
+            case PanelOp.ReadOutputValues:
+                _wire?.Send(new(PanelOp.ReadOutputValues, packet.Number, model.OutputValues())
+                    { DisplayHid = model.DisplayHid });
+                break;
             case PanelOp.ReadLog:
                 _wire?.Send(new(PanelOp.ReadLog, packet.Number, model.LocalLog()));
                 break;
@@ -368,7 +396,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             case PanelOp.ToggleClip: model.ToggleClip(); break;
             case PanelOp.RestartClip: model.RestartClip(); break;
             case PanelOp.CancelEngine: model.Engine?.Cancel(); break;
-            case PanelOp.StartEngine or PanelOp.StopEngine or PanelOp.InstallEngine or PanelOp.InstallDriver:
+            case PanelOp.StartEngine or PanelOp.StopEngine or PanelOp.InstallDriver:
                 if (_wire != null) _ = EngineAction(_wire, packet.Op);
                 break;
         }
@@ -383,7 +411,6 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             {
                 PanelOp.StartEngine => engine.StartAsync(),
                 PanelOp.StopEngine => engine.StopAsync(),
-                PanelOp.InstallEngine => engine.InstallAsync(ComponentStore.Engine),
                 PanelOp.InstallDriver => engine.InstallAsync(ComponentStore.Driver),
                 _ => Task.CompletedTask
             });

@@ -229,5 +229,9 @@ internal sealed partial class Session
     }
 
     internal Task<string> ReadLogAsync() => _client?.ReadLogAsync() ?? Task.FromResult(LocalLog());
+    internal Task<string> ReadOutputValuesAsync() => _client?.ReadLogAsync(outputValues: true)
+        ?? Task.FromResult(OutputValues());
+    internal string OutputValues() => AdapterReport.LightValues(Report, Screen.LastTransfer);
+    internal HidShape? DisplayHid => Screen.Connected ? _client?.DisplayHid ?? Screen.LastTransfer?.Hid : null;
     internal string LocalLog() => _log.Format(this);
 }

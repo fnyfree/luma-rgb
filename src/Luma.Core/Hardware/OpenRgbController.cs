@@ -72,6 +72,18 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
         };
     }
 
+    internal static DeviceClass Category(uint type) => type switch
+    {
+        0 => DeviceClass.Motherboard, 1 => DeviceClass.Memory, 2 => DeviceClass.Graphics,
+        3 => DeviceClass.Cooler, 4 => DeviceClass.Strip, 5 => DeviceClass.Keyboard,
+        6 => DeviceClass.Mouse, 7 => DeviceClass.Mousemat, 8 => DeviceClass.Headset,
+        9 => DeviceClass.HeadsetStand, 10 => DeviceClass.Gamepad, 11 => DeviceClass.Light,
+        12 => DeviceClass.Speaker, 13 => DeviceClass.Virtual, 14 => DeviceClass.Storage,
+        15 => DeviceClass.Case, 16 => DeviceClass.Microphone, 17 => DeviceClass.Accessory,
+        18 => DeviceClass.Keypad, 19 => DeviceClass.Laptop, 20 => DeviceClass.Monitor,
+        _ => DeviceClass.Other
+    };
+
     internal static OpenRgbController Parse(byte[] bytes, int version, string? localBoard = null)
     {
         if (version is < 1 or > 6) throw new InvalidDataException("OpenRGB 协议版本无效。");
@@ -148,17 +160,7 @@ internal sealed record OpenRgbController(LightDevice Device, SdkWrite[] Writes, 
             return new(zone.HasValue ? 1103 : 1101, body, mode.Stream ? body.Length : prefix + length + 2, mode.Stream);
         }
         if (reader.ReadUInt32() != bytes.Length) throw new InvalidDataException("设备数据长度错误。");
-        var category = reader.ReadUInt32() switch
-        {
-            0 => DeviceClass.Motherboard, 1 => DeviceClass.Memory, 2 => DeviceClass.Graphics,
-            3 => DeviceClass.Cooler, 4 => DeviceClass.Strip, 5 => DeviceClass.Keyboard,
-            6 => DeviceClass.Mouse, 7 => DeviceClass.Mousemat, 8 => DeviceClass.Headset,
-            9 => DeviceClass.HeadsetStand, 10 => DeviceClass.Gamepad, 11 => DeviceClass.Light,
-            12 => DeviceClass.Speaker, 13 => DeviceClass.Virtual, 14 => DeviceClass.Storage,
-            15 => DeviceClass.Case, 16 => DeviceClass.Microphone, 17 => DeviceClass.Accessory,
-            18 => DeviceClass.Keypad, 19 => DeviceClass.Laptop, 20 => DeviceClass.Monitor,
-            _ => DeviceClass.Other
-        };
+        var category = Category(reader.ReadUInt32());
         var name = Text();
         var vendor = Text();
         var description = Text();
