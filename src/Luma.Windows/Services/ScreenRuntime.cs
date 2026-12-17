@@ -255,7 +255,16 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _sample = default;
             _nextSensor = 0;
             _preview = null;
-            if (_panel != null) SendBlack();
+            int wait = _panel != null ? ScreenRefresh.StaticInterval(_panel.LastTransfer) : wants ? 1500 : 45000;
+            if (_panel != null)
+            {
+                // A blackout goes out at once when it is new. A hidden one that has not
+                // changed keeps its own keep-alive deadline instead of resending the whole
+                // frame on every early wake, such as each power toggle.
+                int hold = _refresh.HoldStill(now, _panel.LastTransfer, _brightness != 0);
+                if (hold == 0) SendBlack();
+                else wait = hold;
+            }
             if (_clip != null)
             {
                 if (!wants || opt.Face != ScreenFace.Motion || opt.ClipHash != _clip.Info.Hash) CloseClip();
@@ -267,7 +276,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _last = null;
             if (_panel == null) _frame = null;
             Report(label);
-            return _panel != null ? ScreenRefresh.StaticInterval(_panel.LastTransfer) : wants ? 1500 : 45000;
+            return wait;
         }
 
         bool needSamples = opt.Face == ScreenFace.Monitor || opt.Overlay && opt.Face is ScreenFace.Picture or ScreenFace.Motion;

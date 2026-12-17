@@ -1,5 +1,7 @@
 using System.IO;
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Luma.Core;
 using Luma.Core.Hardware;
 using Luma.Windows.Hardware;
@@ -335,5 +337,107 @@ internal static class PanelChecks
         await peer.WriteAsync(new byte[] { 42, 0, 0, 0, 5, 0, 0, 0 }, deadline.Token);
         try { _ = await channel.Receive(deadline.Token); throw new Exception("Invalid frame width accepted."); }
         catch (InvalidDataException) { }
+    }
+
+    // An elevated view loads every assembly beside the image again on each launch. Only a
+    // location that a standard user can neither own nor alter may start one; anything else
+    // keeps the in-process view.
+    internal static void Location()
+    {
+        const string installer = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        string[] standard = ["S-1-5-21-1-2-3-1001", "WD", "BU", "AU", "S-1-15-2-1"];
+        // Security descriptors from SDDL keep generic rights (GA, GW) as the generic bits a
+        // stored entry may carry instead of specific rights.
+        static DirectorySecurity Folder(string descriptor)
+        {
+            var raw = new RawSecurityDescriptor(descriptor);
+            var binary = new byte[raw.BinaryLength];
+            raw.GetBinaryForm(binary, 0);
+            var security = new DirectorySecurity();
+            security.SetSecurityDescriptorBinaryForm(binary);
+            return security;
+        }
+        string Owned(string owner, params string[] entries) => $"O:{owner}D:{string.Concat(entries)}";
+        string Allow(string rights, string sid, string flags = "") => $"(A;{flags};{rights};;;{sid})";
+        bool Guarded(FileSystemSecurity entry) =>
+            !PanelHost.Alterable(entry, PanelHost.Replaceable) && !PanelHost.Alterable(entry, PanelHost.Writable);
+        bool Open(FileSystemSecurity entry) =>
+            PanelHost.Alterable(entry, PanelHost.Replaceable) && PanelHost.Alterable(entry, PanelHost.Writable);
+        // A denied grant can only restrict. CREATOR OWNER (inherit-only or not) and OWNER RIGHTS
+        // apply to the owner alone, who is judged on its own.
+        var guarded = Folder(Owned("BA", "(D;;GA;;;WD)", Allow("FA", "SY", "OICI"), Allow("FA", "BA"), Allow("GA", installer),
+            Allow("GA", "CO", "OICIIO"), Allow("GA", "S-1-3-4"), Allow("0x1200a9", "BU", "OICI"),
+            Allow("0x1200a9", "AU", "OICIIO"), Allow("0x1200a9", "S-1-15-2-1")));
+        if (!Guarded(guarded))
+            throw new Exception("A folder owned and changed only by administrators, SYSTEM and TrustedInstaller was refused.");
+        foreach (string sid in standard)
+            // Write (0x100116), Modify (0x1301bf), delete, delete child, write attributes, write DAC, write owner.
+            foreach (string rights in new[] { "FW", "0x1301bf", "SD", "FA", "GW", "GA", "WD", "WO", "0x100", "0x40" })
+                if (!Open(Folder(Owned("BA", Allow(rights, sid)))))
+                    throw new Exception($"A grant of {rights} to {sid} did not refuse the location.");
+        // Creating a sibling above the folder changes nothing the view loads. Inside it, a
+        // planted library or folder would.
+        foreach (string rights in new[] { "0x2", "0x4" })
+        {
+            var above = Folder(Owned("BA", Allow(rights, "AU")));
+            if (PanelHost.Alterable(above, PanelHost.Replaceable) || !PanelHost.Alterable(above, PanelHost.Writable))
+                throw new Exception($"Creating an entry ({rights}) must only matter inside the application folder.");
+        }
+        if (Guarded(Folder(Owned(standard[0], Allow("FA", "SY"), Allow("FA", "BA")))) ||
+            Guarded(Folder(Owned("BA", Allow("FA", "CG")))) ||
+            !Guarded(Folder(Owned("BA", Allow("GA", standard[0], "OICIIO"), Allow("FA", "CO"), Allow("GA", "S-1-3-4")))))
+            throw new Exception("The owner or CREATOR GROUP must decide; an inherit-only or owner-only grant must not.");
+
+        // Real permissions, read without elevation. The reference location is a protected
+        // system folder that every supported Windows has; its walk also covers the ancestors.
+        string systemFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "Common Files", "System");
+        string[] systemFiles =
+        [
+            Path.Combine(systemFolder, "ado", "msado15.dll"), Path.Combine(systemFolder, "wab32.dll")
+        ];
+        if (systemFiles.FirstOrDefault(File.Exists) is not { } sample)
+            throw new Exception("This machine lacks the reference system folder for the elevated view check.");
+        if (PanelHost.Unprotected(sample) != null)
+            throw new Exception("A protected system location was refused for the elevated view.");
+
+        // A folder the current account extracted stays in-process: its image, assemblies and
+        // runtime belong to a principal that a standard user can hold.
+        var area = Directory.CreateTempSubdirectory("luma-location-");
+        try
+        {
+            string folder = area.FullName;
+            string image = Path.Combine(folder, "Luma.exe");
+            string component = Path.Combine(folder, "Components", "PawnIO_setup.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(component)!);
+            foreach (string file in new[] { image, Path.Combine(folder, "wpfgfx_cor3.dll"), component })
+                File.WriteAllBytes(file, [1, 2, 3]);
+            if (PanelHost.Unprotected(image) != folder)
+                throw new Exception("A user-writable application folder was accepted for the elevated view.");
+            // Drive the real walk with a known verdict: one altered dependency deep inside an
+            // otherwise clean location must refuse it. The folder and everything in it, the
+            // image included, get the wide rule; only the chain above the folder gets the
+            // narrow one, up to the root.
+            var seen = new List<(string Entry, FileSystemRights Rule)>();
+            if (PanelHost.Unprotected(image, (entry, rule) =>
+                {
+                    seen.Add((entry.FullName, rule));
+                    return entry.Name == "PawnIO_setup.exe";
+                }) != component || seen.Count != seen.Distinct().Count())
+                throw new Exception("The walk for the elevated view skipped or repeated an entry.");
+            var inside = seen.Where(e => e.Entry.StartsWith(folder + Path.DirectorySeparatorChar)).Select(e => e.Entry).ToList();
+            var above = seen.Where(e => !e.Entry.StartsWith(folder + Path.DirectorySeparatorChar)).ToList();
+            if (above.Count < 2 || above[0].Entry != folder || above[0].Rule != PanelHost.Writable ||
+                above.Skip(1).Any(e => e.Rule != PanelHost.Replaceable) ||
+                new DirectoryInfo(above[^1].Entry).Parent != null ||
+                seen.Any(e => e.Entry.StartsWith(folder + Path.DirectorySeparatorChar) && e.Rule != PanelHost.Writable) ||
+                !inside.Order().SequenceEqual(new[]
+                {
+                    component, Path.Combine(folder, "Components"), Path.Combine(folder, "Luma.exe"),
+                    Path.Combine(folder, "wpfgfx_cor3.dll")
+                }.Order()))
+                throw new Exception("The walk for the elevated view judged an entry by the wrong rule.");
+        }
+        finally { area.Delete(true); }
     }
 }

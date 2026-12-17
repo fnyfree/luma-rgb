@@ -121,14 +121,19 @@ internal sealed class AuraOutput : IHeaderOutput
                 _io is FileStream { IsAsync: true } file)
             {
                 HidWriteWindow.Reclaim();
-                if (HidWriteWindow.HasRoom())
+                if (HidWriteWindow.HasRoom(header: true))
                 {
-                    _window ??= new HidWriteWindow(header: true);
+                    // A retired window keeps its pinned buffers for the kernel until every
+                    // stuck operation completes; a later frame needs a fresh one.
+                    if (_window is not { Usable: true }) _window = new HidWriteWindow(header: true);
                     try { offset = _window.StageHeader(file.SafeFileHandle, zone, rgb, cancellation); }
-                    catch (IOException e) when (_window.Usable && HidWriteWindow.RejectsQueuedWrites(e.HResult))
+                    catch (IOException e) when (_window.Usable && HidWriteWindow.ReplaysSerially(e.HResult))
                     {
-                        // A bounded, fully drained refusal is safe to replay.
-                        // The final packet is the only one that applies the color.
+                        // Nothing of a drained group reached the lights: the final packet is the
+                        // only one that applies the color, so this frame is replayed report by
+                        // report and this connection keeps that path. A refusal proves the
+                        // controller cannot queue reports; one cut short or left pending only
+                        // shows that this group failed. A new connection tries a window again.
                         _serial = true;
                     }
                 }

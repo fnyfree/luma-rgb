@@ -86,13 +86,28 @@ try {
     Assert-Plan 'false'
     [File]::WriteAllText((Join-Path $notes 'v1.3.0.md'), "# Luma RGB 1.2.9`n`n旧版")
     Assert-Rejected { & $release -Mode Plan } 'Missing title'
-    [File]::WriteAllText((Join-Path $notes 'v1.3.0.md'), "# Luma RGB 1.3.0 · 测试`n`n测试发布")
+    $notesFile = Join-Path $notes 'v1.3.0.md'
+    [File]::WriteAllText($notesFile, "# Luma RGB 1.3.0 · 测试`n`n测试发布")
     $mock.latest = 'v1.10.0'
     Assert-Plan 'false'
     $mock.latest = 'v1.2.9'
     $mock.head = 'b' * 40
     Assert-Plan 'false'
     $mock.head = $sha
+    # The notes are the release page: no download section, an incomplete one or links to an
+    # older tag are refused before anything is built.
+    $assets = 'Luma-RGB-win-x64-full.zip', 'Luma-RGB-win-x64-portable.zip', 'Luma-RGB-win-x64-integrated.zip',
+        'Luma-RGB-win-x64-compact.zip', 'SHA256SUMS.txt', 'EXECUTABLES.sha256',
+        'Luma-RGB-1.3.0-source.zip', 'Luma-RGB-1.3.0-third-party-sources.zip'
+    $page = { param([string[]] $Files = $assets, $tag = 'v1.3.0')
+        "# Luma RGB 1.3.0 · 测试`n`n测试发布`n`n" + (($Files | ForEach-Object {
+            "https://github.com/fnyfree/luma-rgb/releases/download/$tag/$_" }) -join ' ') }
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    [File]::WriteAllText($notesFile, (& $page $assets[1..7]))
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link for Luma-RGB-win-x64-full.zip'
+    [File]::WriteAllText($notesFile, (& $page -tag 'v1.2.9'))
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    [File]::WriteAllText($notesFile, (& $page))
     Assert-Plan 'true'
 
     $bytes = [byte[]](1,2,3)

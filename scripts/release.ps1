@@ -69,6 +69,15 @@ if ($heading -cnotmatch ('^# Luma RGB ' + [regex]::Escape($version) + '( |$)') -
     [string]::IsNullOrWhiteSpace($text)) { throw "Missing title or release notes for $tag." }
 $title = $heading.Substring(2).Replace("Luma RGB $version", "Luma RGB $tag")
 $text = $text.Trim()
+# The notes are the release page. Every file this release publishes must be linked
+# from the current tag, so none goes out with an empty, incomplete or stale download section.
+$linkPattern = 'https://github\.com/fnyfree/luma-rgb/releases/download/([^/]+)/([^\s)]+)'
+$links = @([regex]::Matches($body, $linkPattern) | ForEach-Object { $_.Groups[1].Value + '/' + $_.Groups[2].Value })
+foreach ($asset in 'Luma-RGB-win-x64-full.zip', 'Luma-RGB-win-x64-portable.zip', 'Luma-RGB-win-x64-integrated.zip',
+        'Luma-RGB-win-x64-compact.zip', 'SHA256SUMS.txt', 'EXECUTABLES.sha256',
+        "Luma-RGB-$version-source.zip", "Luma-RGB-$version-third-party-sources.zip") {
+    if ($links -cnotcontains "$tag/$asset") { throw "Missing download link for $asset in docs/releases/$tag.md." }
+}
 if ($Mode -eq 'Plan') {
     'ready=true' >> $env:GITHUB_OUTPUT
     Write-Host "Preparing $tag for $sha."
@@ -110,7 +119,7 @@ $expected = @{}
 foreach ($file in $files) {
     $expected[$file.Name] = 'sha256:' + (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
 }
-foreach ($link in [regex]::Matches($body, 'https://github\.com/fnyfree/luma-rgb/releases/download/([^/]+)/([^\s)]+)')) {
+foreach ($link in [regex]::Matches($body, $linkPattern)) {
     if ($link.Groups[1].Value -cne $tag -or $link.Groups[2].Value -cnotin $expected.Keys) {
         throw "Outdated download in release notes: $($link.Value)"
     }

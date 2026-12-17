@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Luma.Core.Hardware;
 using Luma.Windows.Hardware;
 
@@ -30,9 +32,11 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     private int _lastEditVersion;
     private Preferences? _lastEdited;
 
-    // An elevated owner may start only another view of its own executable.
-    // Keep the image open without delete/write sharing until the owner exits.
-    // If it cannot be pinned the existing in-process view remains available.
+    // An elevated owner may start only another view of its own executable, and only
+    // from a location a standard user cannot alter: the view loads every assembly
+    // beside the image again on each launch. Keep the image open without
+    // delete/write sharing until the owner exits. If the image or its location
+    // cannot be verified the existing in-process view remains available.
     internal static bool CanLaunch(string? executable, bool elevated, out FileStream? pin)
     {
         pin = null;
@@ -45,14 +49,80 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
                 !string.Equals(Environment.ProcessPath, executable, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(Path.GetDirectoryName(executable),
                 Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), StringComparison.OrdinalIgnoreCase)) return false;
-            for (FileSystemInfo? entry = new FileInfo(executable); entry != null;
-                entry = entry is FileInfo file ? file.Directory : ((DirectoryInfo)entry).Parent)
-                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+            if (Unprotected(executable) != null) return false;
             pin = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         { return false; }
+    }
+
+    // Only an administrator, SYSTEM or TrustedInstaller may own or change the image,
+    // its folder and everything in it. Everyone, Users, Authenticated Users,
+    // application packages and personal accounts are all within a standard user's reach.
+    private static readonly SecurityIdentifier[] Privileged =
+    [
+        new(WellKnownSidType.LocalSystemSid, null), new(WellKnownSidType.BuiltinAdministratorsSid, null),
+        new("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+    ];
+    // These two only ever apply to the owner, who is checked on its own.
+    private static readonly SecurityIdentifier[] OwnerOnly =
+        [new(WellKnownSidType.CreatorOwnerSid, null), new("S-1-3-4")];
+    // Above the application folder only replacing, redirecting or re-permitting an entry
+    // matters. Inside it, adding or appending a file matters just as much. A stored
+    // entry may carry FILE_GENERIC_ALL and FILE_GENERIC_WRITE instead of specific rights.
+    private const FileSystemRights Generic = (FileSystemRights)0x50000000;
+    internal const FileSystemRights Replaceable = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+        FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes | FileSystemRights.ChangePermissions |
+        FileSystemRights.TakeOwnership | Generic;
+    internal const FileSystemRights Writable = Replaceable | FileSystemRights.WriteData | FileSystemRights.AppendData;
+
+    // True when a standard user can change this entry. The owner may always rewrite the
+    // permissions, so the owner matters as much as the granted rights. An inherit-only
+    // grant applies to entries created later, never to this one.
+    internal static bool Alterable(FileSystemSecurity entry, FileSystemRights risky)
+    {
+        if (entry.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !Privileged.Contains(owner)) return true;
+        foreach (FileSystemAccessRule rule in entry.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+        {
+            if (rule.AccessControlType != AccessControlType.Allow || (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0 ||
+                (rule.FileSystemRights & risky) == 0) continue;
+            if (rule.IdentityReference is not SecurityIdentifier sid || !Privileged.Contains(sid) && !OwnerOnly.Contains(sid))
+                return true;
+        }
+        return false;
+    }
+
+    // The first entry at or above an image that a standard user can alter, or null.
+    // A reparse point is refused unread: its target is not this path.
+    internal static string? Unprotected(string executable) => Unprotected(executable, Alterable);
+
+    private static bool Alterable(FileSystemInfo entry, FileSystemRights risky)
+    {
+        FileSystemSecurity security = entry is FileInfo file
+            ? file.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access)
+            : ((DirectoryInfo)entry).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+        return Alterable(security, risky);
+    }
+
+    // The verdict is a parameter so desktop checks can drive the walk over a known tree.
+    internal static string? Unprotected(string executable, Func<FileSystemInfo, FileSystemRights, bool> alterable)
+    {
+        static bool Linked(FileSystemInfo entry) => (entry.Attributes & FileAttributes.ReparsePoint) != 0;
+        var application = new DirectoryInfo(Path.GetDirectoryName(executable)!);
+        DirectoryInfo? folder = application;
+        // The application folder must also refuse new files; its ancestors need not.
+        for (bool inside = true; folder != null; folder = folder.Parent, inside = false)
+            if (Linked(folder) || alterable(folder, inside ? Writable : Replaceable)) return folder.FullName;
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(application);
+        while (pending.TryPop(out DirectoryInfo? current))
+            foreach (var entry in current.EnumerateFileSystemInfos())
+            {
+                if (Linked(entry) || alterable(entry, Writable)) return entry.FullName;
+                if (entry is DirectoryInfo child) pending.Push(child);
+            }
+        return null;
     }
 
     internal void Show(string? notice)

@@ -16,20 +16,34 @@ internal sealed class HidWriteWindow : IDisposable
     // whole shutdown. Retired windows are never reused: their pinned buffers stay
     // valid for the kernel, and Reclaim frees them once every stuck operation has
     // completed. Windows still stuck also count against a reopen limit, so one
-    // wedged controller cannot accumulate unbounded pinned memory.
+    // wedged controller cannot accumulate unbounded pinned memory. The LCD and Aura
+    // each hold a single window, so each keeps its own list: one stuck controller
+    // cannot spend the other's limit or turn that device serial.
+    private const uint GroupMilliseconds = 650;
     private const int DrainMilliseconds = 2000, PendingLimit = 3;
-    private static readonly List<HidWriteWindow> _retired = [];
+    private static readonly List<HidWriteWindow> _retiredDisplays = [], _retiredHeaders = [];
     private readonly byte[] _data;
     private readonly NativeOverlapped[] _ops;
     private readonly EventWaitHandle[] _events;
     private readonly nint[] _handles;
     private readonly nint _start;
+    private WaitHandle[]? _signals;
     private int _issued;
     internal bool Usable { get; private set; } = true;
+
+    private List<HidWriteWindow> Retired => _header ? _retiredHeaders : _retiredDisplays;
 
     // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER
     // and ERROR_INVALID_USER_BUFFER explicitly reject this submission type.
     internal static bool RejectsQueuedWrites(int hresult) => hresult is 1 or 50 or 87 or 1784;
+
+    // ERROR_TIMEOUT left a report pending when the budget of its group ended and
+    // ERROR_BAD_LENGTH transferred only part of one. Neither says the controller
+    // refuses queued reports. The final packet of a frame is the only one that
+    // applies it, so once every issued operation has completed the caller may send
+    // the frame again report by report instead of reconnecting.
+    internal static bool IncompleteTransfer(int hresult) => hresult is 258 or 24;
+    internal static bool ReplaysSerially(int hresult) => RejectsQueuedWrites(hresult) || IncompleteTransfer(hresult);
 
     internal HidWriteWindow(bool header = false)
     {
@@ -57,29 +71,35 @@ internal sealed class HidWriteWindow : IDisposable
 
     // Frees every retired window whose stuck operations have all completed. Runs on
     // each frame, serial ones included, so completed windows never linger.
-    internal static void Reclaim() => ReclaimCore();
-
-    // A queued window may open when the retire limit has room. While it does not,
-    // Display simply uses the serial path and retries grouping on a later frame:
-    // local throttling, never a device verdict.
-    internal static bool HasRoom()
+    internal static void Reclaim()
     {
-        lock (_retired) return _retired.Count < PendingLimit;
+        Reclaim(_retiredDisplays);
+        Reclaim(_retiredHeaders);
+    }
+
+    // A queued window may open when its own device's retire list has room. While it
+    // does not, that device simply uses the serial path and retries grouping on a
+    // later frame: local throttling, never a device verdict. Only the single owner
+    // of that device ever adds to its list, so the limit is exact.
+    internal static bool HasRoom(bool header = false)
+    {
+        var retired = header ? _retiredHeaders : _retiredDisplays;
+        lock (retired) return retired.Count < PendingLimit;
     }
 
     // Each stuck operation signals its event as the driver finally completes it.
     // Once every event of a retired window has fired, its resources are released.
-    private static void ReclaimCore()
+    private static void Reclaim(List<HidWriteWindow> retired)
     {
-        lock (_retired)
+        lock (retired)
         {
-            for (int i = _retired.Count - 1; i >= 0; i--)
+            for (int i = retired.Count - 1; i >= 0; i--)
             {
-                var window = _retired[i];
+                var window = retired[i];
                 bool done = true;
                 for (int j = 0; done && j < window._issued; j++) done = window._events[j].WaitOne(0);
                 if (!done) continue;
-                _retired.RemoveAt(i);
+                retired.RemoveAt(i);
                 window.Release();
             }
         }
@@ -99,7 +119,7 @@ internal sealed class HidWriteWindow : IDisposable
             int count = Math.Min(_ops.Length, (zone.LedCount - led - 1) / 20);
             for (int i = 0; i < count; i++)
                 led += AuraProtocol.Fill(_data.AsSpan(i * _size, _size), zone, led, color);
-            WriteGroup(file, count);
+            WriteGroup(file, count, cancellation);
         }
         return led;
     }
@@ -120,11 +140,15 @@ internal sealed class HidWriteWindow : IDisposable
                 frame.Slice(offset, TrccProtocol.Block).CopyTo(_data.AsSpan(i * _size + 1));
                 offset += TrccProtocol.Block;
             }
-            WriteGroup(file, count);
+            WriteGroup(file, count, cancellation);
         }
     }
 
-    private void WriteGroup(SafeFileHandle file, int count)
+    // One budget covers the whole group. Every report is settled in wire order, but
+    // none is judged by a zero wait: a driver may complete a later report first, so
+    // an earlier one simply waits for its turn with whatever budget is left. The
+    // caller's token ends a wait at once.
+    private void WriteGroup(SafeFileHandle file, int count, CancellationToken cancellation)
     {
         int posted = 0;
         try
@@ -141,19 +165,8 @@ internal sealed class HidWriteWindow : IDisposable
                     throw new IOException("USB 传输中断。", code);
                 posted++;
             }
-            // Wait once, then check every preceding result without blocking.
-            // An incomplete earlier operation also forces the conservative path.
-            for (int i = posted - 1; i >= 0; i--)
-            {
-                if (!GetOverlappedResultEx(file, ref _ops[i], out uint length, i == posted - 1 ? 650u : 0u, false))
-                {
-                    int error = Marshal.GetLastWin32Error();
-                    throw new IOException($"USB 未完成传输（{error}）。", error);
-                }
-                // A short write is an incomplete transfer, not a refusal of queued
-                // reports: reconnect serially for this frame but never latch.
-                if (length != _size) throw new IOException("USB 数据长度不匹配。", 996);
-            }
+            Settle(posted, _size, Environment.TickCount64 + GroupMilliseconds,
+                (slot, wait) => Await(file, slot, wait, cancellation));
             posted = 0;
         }
         finally
@@ -171,10 +184,49 @@ internal sealed class HidWriteWindow : IDisposable
                 {
                     Usable = false;
                     _issued = posted;
-                    lock (_retired) _retired.Add(this);
+                    var retired = Retired;
+                    lock (retired) retired.Add(this);
                 }
             }
             GC.KeepAlive(this);
+        }
+    }
+
+    // The order and deadline policy of one group, apart from any transport. `wait`
+    // returns the bytes a report finally transferred, or throws for a report still
+    // pending when the group's budget ends, for a cancelled caller or for a failed
+    // transfer. A short transfer leaves part of a report on the wire: it is neither
+    // a pending report nor a refusal of queued ones and must not look like either.
+    internal static void Settle(int count, int size, long deadline, Func<int, int, uint> wait)
+    {
+        for (int slot = 0; slot < count; slot++)
+            if (wait(slot, (int)Math.Max(0, deadline - Environment.TickCount64)) != size)
+                throw new IOException("USB 数据长度不匹配。", 24);
+    }
+
+    // Waits up to `wait` milliseconds for one report, in steps the caller's token can
+    // interrupt at once. A report that has already completed returns without waiting.
+    private uint Await(SafeFileHandle file, int slot, int wait, CancellationToken cancellation)
+    {
+        while (true)
+        {
+            if (GetOverlappedResultEx(file, ref _ops[slot], out uint length, 0, false)) return length;
+            int error = Marshal.GetLastWin32Error();
+            // ERROR_IO_INCOMPLETE is the only code that still means pending here.
+            if (error != 996) throw new IOException($"USB 未完成传输（{error}）。", error);
+            cancellation.ThrowIfCancellationRequested();
+            if (wait <= 0) throw new IOException("USB 未完成传输（258）。", 258);
+            long until = Environment.TickCount64 + wait;
+            if (!cancellation.CanBeCanceled) _events[slot].WaitOne(wait);
+            else
+            {
+                _signals ??= new WaitHandle[2];
+                _signals[0] = _events[slot];
+                _signals[1] = cancellation.WaitHandle;
+                WaitHandle.WaitAny(_signals, wait);
+            }
+            // The event, the token or the budget: look again and let the loop decide.
+            wait = (int)Math.Max(0, until - Environment.TickCount64);
         }
     }
 

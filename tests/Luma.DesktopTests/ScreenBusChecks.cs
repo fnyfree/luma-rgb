@@ -151,6 +151,40 @@ internal static class ScreenBusChecks
             throw new Exception("LCD writes moved across workers during a reconnect or shutdown");
     }
 
+    // A hidden blackout is woken by every differing request. The first frame goes out at
+    // once; an unchanged one must then keep its keep-alive deadline instead of being
+    // resent in full on each of those wakes.
+    public static async Task HiddenBlackout()
+    {
+        var usb = new SimulatedBus();
+        ScreenReport report = ScreenReport.Initial;
+        await using var worker = new ScreenRuntime(r => Volatile.Write(ref report, r), usb);
+        var options = new ScreenSettings { Enabled = true, Face = ScreenFace.Clock, Brightness = 0, FollowPower = true };
+        var request = new ScreenRequest(options, "", true, true, false, false, 0, 0, 1);
+        worker.Update(request);
+        var watch = Stopwatch.StartNew();
+        while (Volatile.Read(ref usb.Writes) < 1 || !Volatile.Read(ref report).Connected)
+        {
+            if (watch.ElapsedMilliseconds > 3000) throw new Exception("The blackout never reached the screen.");
+            await Task.Delay(10).ConfigureAwait(false);
+        }
+        int first = Volatile.Read(ref usb.Writes);
+        bool lights = true;
+        // About twenty early wakes inside two keep-alive intervals.
+        while (watch.ElapsedMilliseconds < 1300)
+        {
+            lights = !lights;
+            worker.Update(request with { LightsOn = lights });
+            await Task.Delay(60).ConfigureAwait(false);
+        }
+        int resends = Volatile.Read(ref usb.Writes) - first;
+        ScreenReport Read() => Volatile.Read(ref report);
+        if (resends is < 1 or > 3 || !usb.Black || Read().Diagnostic?.State != LogState.Dark ||
+            Read().LastTransfer != new ScreenTransfer(51, 0, 32))
+            throw new Exception($"{resends} blackout resends for unchanged power toggles.");
+        await worker.CloseAsync(true);
+    }
+
     // A controller wedged inside its driver must not hang the shutdown: the closing wait
     // is bounded and leaves the stuck worker to process teardown. No real USB involved.
     public static async Task WedgedExit()
