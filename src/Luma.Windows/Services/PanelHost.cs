@@ -30,6 +30,31 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     private int _lastEditVersion;
     private Preferences? _lastEdited;
 
+    // An elevated owner may start only another view of its own executable.
+    // Keep the image open without delete/write sharing until the owner exits.
+    // If it cannot be pinned the existing in-process view remains available.
+    internal static bool CanLaunch(string? executable, bool elevated, out FileStream? pin)
+    {
+        pin = null;
+        if (executable == null || !Path.IsPathFullyQualified(executable) ||
+            !Path.GetFileName(executable).Equals("Luma.exe", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!elevated) return true;
+        try
+        {
+            if (!Environment.Is64BitProcess ||
+                !string.Equals(Environment.ProcessPath, executable, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(Path.GetDirectoryName(executable),
+                Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), StringComparison.OrdinalIgnoreCase)) return false;
+            for (FileSystemInfo? entry = new FileInfo(executable); entry != null;
+                entry = entry is FileInfo file ? file.Directory : ((DirectoryInfo)entry).Parent)
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+            pin = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        { return false; }
+    }
+
     internal void Show(string? notice)
     {
         if (_stopping) return;
@@ -79,6 +104,9 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             Unlisten();
             _watchScreen = false;
             _lastScreen = null;
+            // Edits and their merge bases belong to one authenticated view.
+            _snapshots.Clear();
+            _lastEdited = _sent = null;
             model.WatchScreen(false);
             model.SetPreviewVisible(false);
             model.Flush();

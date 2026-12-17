@@ -6,6 +6,7 @@ internal sealed partial class Session
 {
     private readonly ScreenRuntime? _screen;
     internal int ScreenFrames => _screen?.Frames ?? 0;
+    internal int ScreenRepeats => _screen?.RepeatedFrames ?? 0;
     internal Core.Hardware.OutputActivity? ScreenTransfers => _screen?.Transfers;
     private ScreenReport? _screenDelivery;
     private bool _watchScreen;

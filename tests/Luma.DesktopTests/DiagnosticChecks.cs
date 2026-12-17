@@ -236,6 +236,9 @@ internal static class DiagnosticChecks
 
     internal static void Run(Action<bool, string> verify)
     {
+        verify(DiagnosticSnapshot.SensorStatus(new(41, null, null, 0, Secret, true)) ==
+            "CPU 温度 有 / 占用 缺  ·  显卡温度 缺 / 占用 有",
+            "monitor diagnostics show availability, including real zeros, without vendor text or readings");
         Sample(verify);
         SavedLayouts(verify);
         var orderTest = new DeviceReport(ConnectionState.Ready, "", [

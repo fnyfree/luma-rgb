@@ -131,7 +131,7 @@ internal static class Program
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
     }
 
-    // Elevated users keep the same process when a hidden window retires.
+    // Exercise the in-process fallback when a separate view cannot start.
     // Hold its Session alive, as the tray does. Never start the app or open a
     // device. Explicit collections are confined to this opt-in leak check.
     private static void PanelRetention()

@@ -43,9 +43,11 @@ PM 51、SUB 0 的一帧分成 301 份 USB 报告。从 1.2.7 测试版起，每�
 
 排查卡顿时，在「设备 → 硬件扩展 → 脱敏日志」查看最近的屏幕传输间隔和 USB 耗时。勾选「附带适配参数」可核对最近一次成功发送的型号、子型号、每帧报告数和每组上限。显示「每组最多 1 份」时使用逐份传输。让出给 TRCC 或断连后，这条记录会清空。
 
-关闭灯光且屏幕跟随关灯时，隐藏窗口会释放绘图缓冲和图片缓存。黑屏数据复用已编码的帧，继续按原频率保活。重新显示时会按所选内容重绘。
+关闭灯光且屏幕跟随关灯时，隐藏窗口会释放绘图缓冲和图片缓存。黑屏复用已编码的帧。重新显示时会按所选内容重绘。
 
-可对照 TRCC Linux 的 [HID Type 2 帧格式](https://github.com/Lexonight1/thermalright-trcc-linux/blob/main/src/trcc/adapters/device/hid_lcd.py#L446-L478)和[按设备缓存、重发最近画面](https://github.com/Lexonight1/thermalright-trcc-linux/blob/main/src/trcc/services/device_sender.py#L138-L179)的实现。Luma 在 Windows 上由独立的屏幕线程按序交付整帧。监控画面不变或联动黑屏时沿用已测试的 250 毫秒保活间隔，避免设备切回内置画面。
+可对照 TRCC Linux 的 [HID Type 2 帧格式](https://github.com/Lexonight1/thermalright-trcc-linux/blob/main/src/trcc/adapters/device/hid_lcd.py#L446-L478)和[按设备缓存、重发最近画面](https://github.com/Lexonight1/thermalright-trcc-linux/blob/main/src/trcc/services/device_sender.py#L138-L179)的实现。Luma 在 Windows 上由独立的屏幕线程按序交付整帧。
+
+从 1.3.1 起，PM 51、SUB 0 在分组传输成功后，每 500 毫秒重发一次未变化的静态画面或联动黑屏。其他面板和逐份传输仍用 250 毫秒。监控读数、分钟或设置变化时会提交更新后的画面。视频和 GIF 保留原播放节奏。脱敏日志可核对传输、重复帧以及温度和占用率是否可读，不记录具体传感器读数。
 
 本功能只发送屏幕查询和画面，不调节风扇、水泵或温控策略，不刷固件。选中「仅预览」不会向面板写入。连接失败可尝试「重新连接」。实际拔插时请遵循设备说明，避免带电操作机箱内部接口。
 

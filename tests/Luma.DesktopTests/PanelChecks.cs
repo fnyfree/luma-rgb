@@ -307,6 +307,14 @@ internal static class PanelChecks
 
     internal static async Task Guard()
     {
+        string executable = Path.Combine(AppContext.BaseDirectory, "Luma.exe");
+        if (PanelHost.CanLaunch(null, true, out _) ||
+            PanelHost.CanLaunch("Luma.exe", true, out _) ||
+            PanelHost.CanLaunch(Path.Combine(AppContext.BaseDirectory, "Other.exe"), true, out _) ||
+            PanelHost.CanLaunch(Path.Combine(Path.GetTempPath(), "Luma.exe"), true, out _) ||
+            PanelHost.CanLaunch(executable, true, out _) ||
+            !PanelHost.CanLaunch(executable, false, out var pin) || pin != null)
+            throw new Exception("A privileged view must be pinned to the running Luma image.");
         using var deadline = new CancellationTokenSource(5000);
         var id = Guid.NewGuid();
         using var listener = PanelWire.Listen(id);

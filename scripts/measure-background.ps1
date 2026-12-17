@@ -50,7 +50,8 @@ namespace Luma {
 }
 
 $clock = [Diagnostics.Stopwatch]::new()
-$fields = @('IDProcess','ElapsedTime','Timestamp_Sys100NS','PercentProcessorTime','IOWriteOperationsPersec','PrivateBytes','WorkingSet')
+$fields = @('IDProcess','ElapsedTime','Timestamp_Sys100NS','PercentProcessorTime','IOWriteOperationsPersec',
+    'PrivateBytes','WorkingSet','WorkingSetPrivate')
 function Get-LumaCounters {
     $rows = Get-CimInstance -ClassName Win32_PerfRawData_PerfProc_Process -Verbose:$false -Filter "Name LIKE 'Luma%' OR Name LIKE 'OpenRGB%'" -Property (@('Name') + $fields)
     $app = @($rows | Where-Object Name -Match '^Luma(#\d+)?$')
@@ -74,12 +75,14 @@ function Get-LumaCounters {
         Writes = $app[0].IOWriteOperationsPersec
         Private = $app[0].PrivateBytes
         Working = $app[0].WorkingSet
+        ResidentPrivate = $app[0].WorkingSetPrivate
         Engine = if ($engine.Count) { $engine[0].IDProcess } else { 0 }
         EngineStarted = if ($engine.Count) { $engine[0].ElapsedTime } else { 0 }
         EngineCpu = if ($engine.Count) { $engine[0].PercentProcessorTime } else { 0 }
         EngineWrites = if ($engine.Count) { $engine[0].IOWriteOperationsPersec } else { 0 }
         EnginePrivate = if ($engine.Count) { $engine[0].PrivateBytes } else { 0 }
         EngineWorking = if ($engine.Count) { $engine[0].WorkingSet } else { 0 }
+        EngineResidentPrivate = if ($engine.Count) { $engine[0].WorkingSetPrivate } else { 0 }
     }
 }
 
@@ -106,8 +109,10 @@ function Measure-LumaInterval($Start, $End, $Label) {
         OpenRGBPrivateMiB = [math]::Round($End.EnginePrivate / 1MB, 2)
         CombinedPrivateMiB = [math]::Round(($End.Private + $End.EnginePrivate) / 1MB, 2)
         CombinedWorkingSetMiB = [math]::Round(($End.Working + $End.EngineWorking) / 1MB, 2)
+        CombinedPrivateWorkingSetMiB = [math]::Round(($End.ResidentPrivate + $End.EngineResidentPrivate) / 1MB, 2)
         MeanCombinedPrivateMiB = [math]::Round($privateTotal / $sampleCount / 1MB, 2)
         MeanCombinedWorkingSetMiB = [math]::Round($workingTotal / $sampleCount / 1MB, 2)
+        MeanCombinedPrivateWorkingSetMiB = [math]::Round($residentPrivateTotal / $sampleCount / 1MB, 2)
     }
 }
 
@@ -117,6 +122,7 @@ try {
     $sampleCount = 1
     $privateTotal = $first.Private + $first.EnginePrivate
     $workingTotal = $first.Working + $first.EngineWorking
+    $residentPrivateTotal = $first.ResidentPrivate + $first.EngineResidentPrivate
     Write-Verbose "Logical processors $logical, Luma PID $($process.Id), OpenRGB PID $($first.Engine)"
     for ($i = 1; $i -le $Rounds; ++$i) {
         $remaining = $Interval * $i - $clock.Elapsed.TotalSeconds
@@ -125,6 +131,7 @@ try {
         $sampleCount++
         $privateTotal += $current.Private + $current.EnginePrivate
         $workingTotal += $current.Working + $current.EngineWorking
+        $residentPrivateTotal += $current.ResidentPrivate + $current.EngineResidentPrivate
         Measure-LumaInterval $last $current $i
         $last = $current
     }

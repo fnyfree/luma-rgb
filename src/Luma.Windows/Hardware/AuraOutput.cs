@@ -10,6 +10,8 @@ internal sealed class AuraOutput : IHeaderOutput
     private readonly AuraLayout _layout;
     private readonly ColorOrder _order;
     private readonly Rgb?[] _previous;
+    private HidWriteWindow? _window;
+    private bool _serial;
     private byte[]? _initialization;
     private readonly byte[] _packet = new byte[AuraProtocol.Size];
 
@@ -114,8 +116,26 @@ internal sealed class AuraOutput : IHeaderOutput
             if (_previous[i] == null)
                 await _io.WriteAsync(_addressable ? AuraProtocol.AddressableMode(zone) : AuraProtocol.DirectMode(zone),
                     cancellation).ConfigureAwait(false);
-            for (var offset = 0; offset < zone.LedCount;)
+            int offset = 0;
+            if (!_serial && !_addressable && !zone.IsBoard && zone.LedCount > 40 &&
+                _io is FileStream { IsAsync: true } file)
             {
+                HidWriteWindow.Reclaim();
+                if (HidWriteWindow.HasRoom())
+                {
+                    _window ??= new HidWriteWindow(header: true);
+                    try { offset = _window.StageHeader(file.SafeFileHandle, zone, rgb, cancellation); }
+                    catch (IOException e) when (_window.Usable && HidWriteWindow.RejectsQueuedWrites(e.HResult))
+                    {
+                        // A bounded, fully drained refusal is safe to replay.
+                        // The final packet is the only one that applies the color.
+                        _serial = true;
+                    }
+                }
+            }
+            while (offset < zone.LedCount)
+            {
+                cancellation.ThrowIfCancellationRequested();
                 offset += AuraProtocol.Fill(_packet, zone, offset, rgb);
                 await _io.WriteAsync(_packet, cancellation).ConfigureAwait(false);
             }
@@ -124,5 +144,9 @@ internal sealed class AuraOutput : IHeaderOutput
         }
     }
 
-    public void Dispose() => _io.Dispose();
+    public void Dispose()
+    {
+        _window?.Dispose();
+        _io.Dispose();
+    }
 }

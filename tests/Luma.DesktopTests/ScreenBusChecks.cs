@@ -85,7 +85,9 @@ internal static class ScreenBusChecks
         await Until("follow black", () => usb.Black && Read().Diagnostic?.State == LogState.Dark);
         int darkRenders = worker.Renders;
         int darkFrames = usb.Writes;
-        await Until("black keep-alive", () => usb.Writes >= darkFrames + 2);
+        int repeats = worker.RepeatedFrames;
+        await Until("black keep-alive", () => usb.Writes >= darkFrames + 2 && worker.RepeatedFrames >= repeats + 2);
+        if (worker.RepeatedFrames > worker.Frames - 2) throw new Exception("First clock or blackout counted as repeat");
         if (!usb.Black || worker.Renders != darkRenders) throw new Exception("Hidden black display rendered pixels");
         worker.Update(request with { LightsOn = false, Options = options with { FollowPower = false } });
         await Until("independent", () => !usb.Black);

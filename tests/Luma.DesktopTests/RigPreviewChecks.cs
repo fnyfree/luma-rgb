@@ -1,3 +1,4 @@
+using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Luma.Core;
@@ -57,5 +58,66 @@ internal static class RigPreviewChecks
                 throw new InvalidOperationException("The retained preview differed from a full redraw.");
         }
         Console.WriteLine("PASS  live preview recolors the fans and restores lights after resize and blackout");
+        CheckBreathLayers();
+    }
+
+    private static void CheckBreathLayers()
+    {
+        // Odd lengths exercise the scalar tail on every supported vector width.
+        byte[] first = new byte[513], last = new byte[513], result = new byte[513];
+        var random = new Random(113);
+        random.NextBytes(first);
+        random.NextBytes(last);
+        first[0] = last[0] = 255;
+        for (int mix = 0; mix <= 256; mix++)
+        {
+            RigPreview.MixPixels(first, last, result, mix);
+            for (int i = 0; i < result.Length; ++i)
+                if (result[i] != ((first[i] * (256 - mix) + last[i] * mix + 128) >> 8))
+                    throw new Exception("Vector and scalar preview interpolation disagree.");
+        }
+        const int width = 760, height = 210;
+        var preview = new RigPreview();
+        preview.Measure(new Size(width, height));
+        preview.Arrange(new Rect(0, 0, width, height));
+        byte[] Pixels(RigPreview source)
+        {
+            var visual = new DrawingVisual();
+            using (var dc = visual.RenderOpen()) source.Paint(dc, width, height);
+            var pix = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+            pix.Render(visual);
+            byte[] bytes = new byte[width * height * 4];
+            pix.CopyPixels(bytes, width * 4, 0);
+            return bytes;
+        }
+        var vector = new RigPreview();
+        double worstMean = 0;
+        foreach (var (tint, level) in new (Rgb, int)[] { (new(137, 255, 202), 40), (new(86, 183, 255), 75),
+                     (Rgb.White, 100), (new(255, 28, 10), 58) })
+        {
+            var scene = Scene.Default with { Effect = Effect.Breathe, Color = tint };
+            var state = new LightingState(scene, level, Reason.Manual, null);
+            for (int i = 0; i < 9; i++)
+                preview.Display(state.ColorAt(i * .12), state, false);
+            if (!preview.UsingLayers) throw new Exception("Stable breathing did not cache its artwork.");
+            foreach (double scale in new[] { .08, .21, .48, .82, 1 })
+            {
+                vector.Color = tint.Scale(scale * level / 100d);
+                preview.Display(vector.Color, state, false);
+                var a = Pixels(vector);
+                var b = Pixels(preview);
+                long total = 0;
+                for (int i = 0; i < a.Length; i++) total += Math.Abs(a[i] - b[i]);
+                worstMean = Math.Max(worstMean, (double)total / a.Length);
+                if (b[3] != 0 || b[(width * 80 + 5) * 4 + 3] != 255 || worstMean > 1.5)
+                    throw new Exception($"Breath preview drifted from the original vectors ({worstMean:F3}).");
+            }
+            preview.Display(vector.Color, state, true);
+            if (preview.UsingLayers) throw new Exception("Reduced motion kept the animation layers.");
+        }
+        preview.Color = Rgb.Black;
+        vector.Color = Rgb.Black;
+        if (!Pixels(preview).AsSpan().SequenceEqual(Pixels(vector))) throw new Exception("Stale breathing after blackout.");
+        Console.WriteLine($"PASS  bounded breathing artwork, max mean channel error {worstMean:F3} / 255");
     }
 }

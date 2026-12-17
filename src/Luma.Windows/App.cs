@@ -11,12 +11,16 @@ using Luma.Windows.Services;
 
 namespace Luma.Windows;
 
-public partial class App : Application
+public sealed partial class App
 {
+    private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
+    private Application? _desktop;
+    private int _exitCode;
     private Session? _session;
     private Tray? _tray;
     private MainWindow? _window;
     private PanelHost? _panels;
+    private FileStream? _panelImage;
     private PanelClient? _view;
     private EventWaitHandle? _activation;
     private RegisteredWaitHandle? _registration;
@@ -30,23 +34,37 @@ public partial class App : Application
     private Rect _placement = Rect.Empty;
     private bool _maximized;
 
-    protected override async void OnStartup(StartupEventArgs e)
+    // A tray needs an STA message pump but no WPF Application or resource
+    // dictionaries. Build the visual environment only in a real window.
+    [STAThread]
+    public static int Main(string[] args)
     {
-        base.OnStartup(e);
-        if (e.Args.Length != 0 && e.Args[0] == "--panel")
+        var app = new App();
+        try
         {
-            if (!PawnBus.Elevated && e.Args.Length == 3 && Guid.TryParseExact(e.Args[1], "N", out var id) &&
-                int.TryParse(e.Args[2], out int parent) && parent > 0) _ = Present(id, parent);
+            app._dispatcher.BeginInvoke(() => app.Start(args));
+            Dispatcher.Run();
+            return app._exitCode;
+        }
+        finally { app.Cleanup(); }
+    }
+
+    private async void Start(string[] args)
+    {
+        if (args.Length != 0 && args[0] == "--panel")
+        {
+            if (args.Length == 3 && Guid.TryParseExact(args[1], "N", out var id) &&
+                int.TryParse(args[2], out int parent) && parent > 0) _ = Present(id, parent);
             else Shutdown(1);
             return;
         }
-        _preview = e.Args.Contains("--preview", StringComparer.OrdinalIgnoreCase);
-        var silent = e.Args.Contains("--tray", StringComparer.OrdinalIgnoreCase);
+        _preview = args.Contains("--preview", StringComparer.OrdinalIgnoreCase);
+        var silent = args.Contains("--tray", StringComparer.OrdinalIgnoreCase);
         // Keep a preview isolated from the user's running lighting session.
         using var identity = WindowsIdentity.GetCurrent();
         var channel = _preview ? "Preview" : "Show";
         var owner = $@"Local\LumaRGB-{channel}-{identity.User?.Value}";
-        var intent = UpdateGate.Parse(e.Args, e.Args.Length > 1 ? UpdateGate.CurrentScope() : "", PawnBus.Elevated);
+        var intent = UpdateGate.Parse(args, args.Length > 1 ? UpdateGate.CurrentScope() : "", PawnBus.Elevated);
         if (intent == LaunchIntent.Invalid || DesktopPackage.Installed && intent != LaunchIntent.Normal)
         {
             Shutdown((int)Handoff.Invalid);
@@ -54,7 +72,7 @@ public partial class App : Application
         }
         if (!await AcquireOwnerAsync(owner, intent, silent)) return;
         _registration = ThreadPool.RegisterWaitForSingleObject(_activation!,
-            (_, _) => Dispatcher.BeginInvoke(ShowWindow), null, Timeout.Infinite, false);
+            (_, _) => _dispatcher.BeginInvoke(ShowWindow), null, Timeout.Infinite, false);
 
         var store = _preview ? null : DesktopPackage.OpenSettings();
         var load = store?.Load() ?? new LoadResult(new Preferences
@@ -75,8 +93,7 @@ public partial class App : Application
             _tray = new Tray(_session, ShowWindow, ExitApp);
             _tray.Unavailable += TrayUnavailable;
         }
-        if (!_preview && !PawnBus.Elevated && Environment.ProcessPath is { } program &&
-            Path.GetFileName(program).Equals("Luma.exe", StringComparison.OrdinalIgnoreCase))
+        if (!_preview && PanelHost.CanLaunch(Environment.ProcessPath, PawnBus.Elevated, out _panelImage))
             _panels = new PanelHost(_session, _tray!.NotifyMinimized, ExitApp, LocalFallback);
         _retire.Tick += (_, _) => ReleaseHiddenPanel();
         if (!_preview && !DesktopPackage.Installed)
@@ -89,7 +106,7 @@ public partial class App : Application
     {
         // A delayed UI thread must not exit later on a stale update request.
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
-        return await Dispatcher.InvokeAsync(() => RetireAsync(deadline.Token),
+        return await _dispatcher.InvokeAsync(() => RetireAsync(deadline.Token),
             DispatcherPriority.Normal, deadline.Token).Task.Unwrap().ConfigureAwait(false);
     }
 
@@ -211,20 +228,32 @@ public partial class App : Application
             _notice = null;
             return;
         }
+        ShowLocalPanel();
+    }
+
+    private void ShowLocalPanel()
+    {
+        if (_session == null) return;
         _retire.Stop();
         if (_window == null)
         {
-            // The long-lived hardware owner normally never creates the desktop visual tree.
-            if (Resources.MergedDictionaries.Count == 0)
+            if (_desktop == null)
             {
                 RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
-                Resources.MergedDictionaries.Add(new ResourceDictionary
+                _desktop = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                _desktop.SessionEnding += (_, _) => _session.Flush();
+                _desktop.Exit += (_, e) =>
+                {
+                    _exitCode = e.ApplicationExitCode;
+                    _dispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
+                };
+                _desktop.Resources.MergedDictionaries.Add(new ResourceDictionary
                     { Source = new Uri("pack://application:,,,/Luma;component/Controls/Styles.xaml") });
                 Theme.TrayOnly = false;
                 Theme.Apply(_session.Settings.Theme);
             }
             _window = new MainWindow(_session) { RequestExit = ExitApp, ShowActivated = !_preview };
-            MainWindow = _window;
+            _desktop.MainWindow = _window;
             _window.HiddenToTray += OnHidden;
             if (!_placement.IsEmpty && SystemParameters.WorkArea.Contains(_placement))
             {
@@ -249,6 +278,8 @@ public partial class App : Application
     private void LocalFallback()
     {
         _panels = null;
+        _panelImage?.Dispose();
+        _panelImage = null;
         _notice = "独立窗口暂不可用，已切换到单进程显示。";
         DisplayPanel();
     }
@@ -328,7 +359,7 @@ public partial class App : Application
         _maximized = _window.WindowState == WindowState.Maximized;
         _window.ClosePanel();
         _window = null;
-        MainWindow = null;
+        _desktop!.MainWindow = null;
     }
 
     private async void ExitApp()
@@ -352,19 +383,20 @@ public partial class App : Application
         finally { Shutdown(); }
     }
 
-    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    private void Shutdown(int code = 0)
     {
-        _session?.Flush();
-        base.OnSessionEnding(e);
+        _exitCode = code;
+        if (_desktop != null) _desktop.Shutdown(code);
+        else _dispatcher.BeginInvokeShutdown(DispatcherPriority.Normal);
     }
 
-    protected override void OnExit(ExitEventArgs e)
+    private void Cleanup()
     {
         _updates?.Dispose();
+        _panelImage?.Dispose();
         _registration?.Unregister(null);
         _activation?.Dispose();
         _tray?.Dispose();
         _session?.Flush();
-        base.OnExit(e);
     }
 }

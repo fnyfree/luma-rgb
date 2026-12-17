@@ -38,14 +38,24 @@ internal sealed record ScreenReport(bool Found, bool Connected, string Message, 
 internal sealed record ScreenRequest(ScreenSettings Options, string Folder, bool AllowOutput,
     bool LightsOn, bool Observe, bool Paused, int Seek, long SeekVersion, long Generation);
 
-// PM51 has sustained a full static frame every 250 ms. Coalesce only repeated motion frames,
-// keeping the original playback poll rate and a deadline relative to the last successful send.
+// Only coalesce identical frames on a known transport. The media clock,
+// sensor reads and changed packets have their own deadlines.
 internal struct ScreenRefresh
 {
     internal const int KeepAlive = 250, PlaybackPoll = 125;
     private long _due;
 
     internal void Sent(long start) => _due = start + KeepAlive;
+
+    internal static int StaticInterval(ScreenTransfer? transfer) =>
+        transfer is { Model: 51, Variant: 0, GroupSize: > 1 } ? 500 : KeepAlive;
+
+    internal readonly int HoldStill(long now, ScreenTransfer? transfer, bool changed)
+    {
+        int interval = StaticInterval(transfer);
+        if (changed || interval == KeepAlive || _due == 0) return 0;
+        return (int)Math.Clamp(_due - KeepAlive + interval - now, 0, interval);
+    }
 
     internal readonly int HoldMilliseconds(long now, byte model, bool playing, bool changed) =>
         model == 51 && playing && !changed && now < _due ? (int)Math.Min(PlaybackPoll, _due - now) : 0;
@@ -82,6 +92,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     private LogArea _stage;
     private string _panelLabel = "";
     internal int Frames { get; private set; }
+    internal int RepeatedFrames { get; private set; }
     internal int Renders { get; private set; }
     internal long TransferMilliseconds { get; private set; }
     internal OutputActivity? Transfers => Volatile.Read(ref _transfers);
@@ -256,7 +267,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _last = null;
             if (_panel == null) _frame = null;
             Report(label);
-            return _panel != null ? ScreenRefresh.KeepAlive : wants ? 1500 : 45000;
+            return _panel != null ? ScreenRefresh.StaticInterval(_panel.LastTransfer) : wants ? 1500 : 45000;
         }
 
         bool needSamples = opt.Face == ScreenFace.Monitor || opt.Overlay && opt.Face is ScreenFace.Picture or ScreenFace.Motion;
@@ -317,7 +328,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             int hold = _refresh.HoldMilliseconds(now, _panel.Model, true, _loop.LastSent != index);
             if (hold == 0)
             {
-                Transfer(_panel, packet, now);
+                Transfer(_panel, packet, now, _loop.LastSent == index);
                 _loop.LastSent = index;
             }
             Report(label, clip: _clip.Info);
@@ -353,7 +364,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         // Never show a stale image after the user switches off or changes the source during import.
         if (request != _pending || _closing) return 1;
         bool playing = opt.Face == ScreenFace.Motion && !ended && !request.Paused;
-        int interval = playing ? ScreenRefresh.PlaybackPoll : _panel == null ? 500 : ScreenRefresh.KeepAlive;
+        int interval = playing ? ScreenRefresh.PlaybackPoll : 500;
         if (_panel != null)
         {
             _frame ??= new byte[TrccProtocol.FrameBytes];
@@ -364,10 +375,19 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                 TrccProtocol.Encode(_pixels, _frame, opt.Angle, brightness);
                 _brightness = brightness;
             }
-            int hold = _refresh.HoldMilliseconds(now, _panel.Model, playing, changed);
-            if (hold == 0) Transfer(_panel, _frame, now);
+            int hold = playing ? _refresh.HoldMilliseconds(now, _panel.Model, true, changed)
+                : _refresh.HoldStill(now, _panel.LastTransfer, changed);
+            if (hold == 0)
+            {
+                Transfer(_panel, _frame, now, !changed);
+                if (!playing) interval = ScreenRefresh.StaticInterval(_panel.LastTransfer);
+            }
             else interval = hold;
         }
+        if (!playing && needSamples)
+            interval = (int)Math.Clamp(_nextSensor - now, 1, interval);
+        if (!playing && showTime)
+            interval = Math.Min(interval, 60000 - clock.Second * 1000 - clock.Millisecond);
         Report(label, _sample, _preview, _clip?.Info, view ? position : 0, ended);
         return interval;
     }
@@ -396,15 +416,16 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     private void SendBlack()
     {
         _frame ??= new byte[TrccProtocol.FrameBytes];
-        if (_brightness != 0)
+        bool repeated = _brightness == 0;
+        if (!repeated)
         {
             TrccProtocol.EncodeBlack(_frame);
             _brightness = 0;
         }
-        if (_panel != null) Transfer(_panel, _frame, Environment.TickCount64);
+        if (_panel != null) Transfer(_panel, _frame, Environment.TickCount64, repeated);
     }
 
-    private void Transfer(IScreenPanel panel, byte[] packet, long tick)
+    private void Transfer(IScreenPanel panel, byte[] packet, long tick, bool repeated)
     {
         _stage = LogArea.ScreenWrite;
         var start = Stopwatch.GetTimestamp();
@@ -413,6 +434,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         _refresh.Sent(tick);
         TransferMilliseconds += (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         Frames++;
+        if (repeated) RepeatedFrames++;
     }
 
     private void CloseClip()
@@ -428,6 +450,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         Volatile.Write(ref _transfers, null);
         _panel?.Dispose();
         _panel = null;
+        _refresh = default;
         _brightness = -1;
     }
 
