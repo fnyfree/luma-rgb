@@ -490,9 +490,10 @@ internal static class PanelChecks
             }
             async Task<PanelWire> Start(Guid id, CancellationToken token)
             {
-                // Nothing starts before the verdict of this view is in.
+                // Nothing starts before the verdict of this view is in, nor with an ended token.
                 if (Volatile.Read(ref verdicts) != Volatile.Read(ref launches) + 1)
                     throw new InvalidOperationException("A view was started before its location was judged.");
+                if (token.IsCancellationRequested) throw new IOException("A view was started with an ended token.");
                 launches++;
                 // A real authenticated pair stands in for the view process.
                 var server = PanelWire.Listen(id);
@@ -534,6 +535,10 @@ internal static class PanelChecks
             unreadable = true;
             host.Show(null);
             await Until(4);
+            // The real launch ends at once for a token that ended before it, before a
+            // pipe or a process exists.
+            try { await host.Launch(Guid.NewGuid(), new CancellationToken(true)); throw new Exception("An ended token still launched a view."); }
+            catch (OperationCanceledException) { }
             await host.StopAsync();
             if (verdicts != 4 || launches != 1 || fallbacks != 4)
                 throw new Exception($"{verdicts} verdicts, {launches} launches and {fallbacks} fallbacks.");
@@ -593,6 +598,7 @@ internal static class PanelChecks
                 model.Start();
                 if (!lights.Seen(lit: true, 5000)) throw new Exception("The lights never came on.");
                 int verdicts = 0, returned = 0, launches = 0, fallbacks = 0;
+                bool usable = false;
                 var host = new PanelHost(model, () => { }, () => throw new Exception("unexpected exit"),
                     () => Interlocked.Increment(ref fallbacks),
                     token =>
@@ -600,6 +606,12 @@ internal static class PanelChecks
                         // A file system that neither answers nor notices the token.
                         Interlocked.Increment(ref verdicts);
                         gate.Wait();
+                        // The owner has let go of the token's source by now. The token
+                        // itself must still say so instead of reporting the source gone.
+                        usable = token.IsCancellationRequested;
+                        try { token.ThrowIfCancellationRequested(); usable = false; }
+                        catch (OperationCanceledException) { }
+                        catch (ObjectDisposedException) { usable = false; }
                         Interlocked.Increment(ref returned);
                         return true;
                     },
@@ -641,6 +653,8 @@ internal static class PanelChecks
                 if (verdicts != 1 || launches != 0 || fallbacks != (exiting ? 0 : 1))
                     throw new Exception($"{verdicts} verdicts, {launches} launches and {fallbacks} fallbacks " +
                         $"after the verdict returned (exit {exiting}).");
+                if (!usable)
+                    throw new Exception("The token handed to an abandoned verdict stopped reporting its cancellation.");
             }
             finally
             {
@@ -648,6 +662,79 @@ internal static class PanelChecks
                 await model.DisposeAsync();
                 area.Delete(true);
             }
+        }
+    }
+
+    // A thread that keeps what is posted to it until a check lets it go, like a UI thread
+    // that is busy. What it runs, it runs under its own context again, so whatever that
+    // code awaits comes back here too.
+    private sealed class HeldThread : SynchronizationContext
+    {
+        private readonly Queue<(SendOrPostCallback Call, object? State)> _queue = new();
+        private readonly object _gate = new();
+        internal int Pending { get { lock (_gate) return _queue.Count; } }
+        public override void Post(SendOrPostCallback call, object? state) { lock (_gate) _queue.Enqueue((call, state)); }
+        internal void Run()
+        {
+            var previous = Current;
+            SetSynchronizationContext(this);
+            try
+            {
+                while (true)
+                {
+                    (SendOrPostCallback Call, object? State) work;
+                    lock (_gate) { if (!_queue.TryDequeue(out work)) break; }
+                    work.Call(work.State);
+                }
+            }
+            finally { SetSynchronizationContext(previous); }
+        }
+    }
+
+    // A verdict that came back in time is of no use if the thread that acts on it is busy
+    // past the verdict's own budget: its token has ended by then and a later deadline
+    // does not revive it. Nothing may be started with such a token. The view falls back
+    // once, like any other late verdict.
+    internal static async Task LateContinuation()
+    {
+        var area = Directory.CreateTempSubdirectory("luma-late-");
+        var model = new Session(new Preferences { Output = OutputKind.Preview, IdleEnabled = false },
+            new SettingsStore(area.FullName), new NoHardware());
+        var held = new HeldThread();
+        var previous = SynchronizationContext.Current;
+        try
+        {
+            using var proceed = new ManualResetEventSlim(false);
+            int verdicts = 0, launches = 0, fallbacks = 0;
+            var host = new PanelHost(model, () => { }, () => throw new Exception("unexpected exit"),
+                () => Interlocked.Increment(ref fallbacks),
+                _ => { Interlocked.Increment(ref verdicts); proceed.Wait(); return true; },
+                (id, token) => { launches++; throw new IOException("A view was started with an ended token."); },
+                verdictMilliseconds: 500);
+            SynchronizationContext.SetSynchronizationContext(held);
+            host.Show(null);
+            SynchronizationContext.SetSynchronizationContext(previous);
+            // Up to the verdict: its work is running and its wait is pending.
+            held.Run();
+            var watch = Stopwatch.StartNew();
+            while (Volatile.Read(ref verdicts) == 0 && watch.ElapsedMilliseconds < 3000) await Task.Delay(5);
+            // The verdict returns at once. What follows it has to come back to the held
+            // thread, which stays busy until the budget of the verdict has ended.
+            proceed.Set();
+            while (held.Pending == 0 && watch.ElapsedMilliseconds < 3000) await Task.Delay(5);
+            await Task.Delay(700);
+            held.Run();
+            held.Run();
+            if (verdicts != 1 || launches != 0 || fallbacks != 1)
+                throw new Exception($"{verdicts} verdicts, {launches} launches and {fallbacks} fallbacks " +
+                    "for a verdict that was acted on late.");
+            await host.StopAsync();
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+            await model.DisposeAsync();
+            area.Delete(true);
         }
     }
 }

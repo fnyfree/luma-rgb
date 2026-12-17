@@ -188,13 +188,19 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             // decide the fallback. Returning here leaves the panel not ready, and the
             // cleanup below keeps this and the following views in-process.
             using var setup = _starting = new CancellationTokenSource(verdictMilliseconds);
+            // Taken while the source is alive: a verdict still queued when this has let
+            // go is dropped before it starts, and never reads the disposed source.
+            var token = setup.Token;
             bool permitted;
-            try { permitted = await Task.Run(() => Permitted(setup.Token)).WaitAsync(setup.Token); }
+            try { permitted = await Task.Run(() => Permitted(token), token).WaitAsync(token); }
             catch (OperationCanceledException) { return; }
-            if (!permitted || _stopping) return;
+            // The dispatcher may only get back to a verdict that came back in time after
+            // the budget of that verdict has ended. The source is cancelled by then, and
+            // a later deadline does not revive it, so this counts as a late verdict too.
+            if (!permitted || _stopping || setup.IsCancellationRequested) return;
             setup.CancelAfter(LaunchMilliseconds);
             var id = Guid.NewGuid();
-            using var wire = await (launch ?? Launch)(id, setup.Token);
+            using var wire = await (launch ?? Launch)(id, token);
             await Serve(wire, setup);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -251,8 +257,11 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     }
 
     // Another view of this executable, authenticated over a pipe named for this launch.
-    private async Task<PanelWire> Launch(Guid id, CancellationToken token)
+    // Checked before anything exists: a token that ended before this got to run, by an
+    // exit or by a budget while the dispatcher was busy, must not still start a process.
+    internal async Task<PanelWire> Launch(Guid id, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         var pipe = PanelWire.Listen(id);
         try
         {
