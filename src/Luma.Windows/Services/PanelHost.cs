@@ -7,8 +7,13 @@ namespace Luma.Windows.Services;
 
 /// <summary>The tray is the sole hardware owner. There is at most one local view.</summary>
 internal sealed class PanelHost(Session model, Action notifyTray, Action exit, Action fallback,
-    Func<bool>? verify = null, Func<Guid, CancellationToken, Task<PanelWire>>? launch = null)
+    Func<CancellationToken, bool>? verify = null, Func<Guid, CancellationToken, Task<PanelWire>>? launch = null,
+    int verdictMilliseconds = PanelHost.VerdictMilliseconds)
 {
+    // A view is judged before it starts, and the walk reads every entry of its location.
+    // A file system that does not answer must not keep the view, or an exit, waiting
+    // longer than this. The view itself has its own budget once the verdict is in.
+    private const int VerdictMilliseconds = 3000, LaunchMilliseconds = 14000;
     private PanelWire? _wire;
     private Process? _child;
     private Task? _lifetime;
@@ -38,7 +43,8 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     // beside the image again on each launch. Keep the image open without
     // delete/write sharing until the owner exits. If the image or its location
     // cannot be verified the existing in-process view remains available.
-    internal static bool CanLaunch(string? executable, bool elevated, out FileStream? pin)
+    internal static bool CanLaunch(string? executable, bool elevated, out FileStream? pin,
+        CancellationToken cancellation = default)
     {
         pin = null;
         if (executable == null || !Path.IsPathFullyQualified(executable) ||
@@ -50,7 +56,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
                 !string.Equals(Environment.ProcessPath, executable, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(Path.GetDirectoryName(executable),
                 Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), StringComparison.OrdinalIgnoreCase)) return false;
-            if (Unprotected(executable) != null) return false;
+            if (Unprotected(executable, Alterable, cancellation) != null) return false;
             pin = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
             return true;
         }
@@ -63,9 +69,9 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
 
     // The same verdict for a location whose image the owner already keeps pinned. The
     // short-lived pin of this check is released at once.
-    internal static bool RemainsLaunchable(string? executable, bool elevated)
+    internal static bool RemainsLaunchable(string? executable, bool elevated, CancellationToken cancellation = default)
     {
-        if (!CanLaunch(executable, elevated, out var probe)) return false;
+        if (!CanLaunch(executable, elevated, out var probe, cancellation)) return false;
         probe?.Dispose();
         return true;
     }
@@ -113,8 +119,10 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     }
 
     // The first entry at or above an image that a standard user can alter, or null.
-    // A reparse point is refused unread: its target is not this path.
-    internal static string? Unprotected(string executable) => Unprotected(executable, Alterable);
+    // A reparse point is refused unread: its target is not this path. A walk that has
+    // been given up ends at the next entry it would have read.
+    internal static string? Unprotected(string executable, CancellationToken cancellation = default) =>
+        Unprotected(executable, Alterable, cancellation);
 
     private static bool Alterable(FileSystemInfo entry, FileSystemRights risky)
     {
@@ -125,19 +133,24 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     }
 
     // The verdict is a parameter so desktop checks can drive the walk over a known tree.
-    internal static string? Unprotected(string executable, Func<FileSystemInfo, FileSystemRights, bool> alterable)
+    internal static string? Unprotected(string executable, Func<FileSystemInfo, FileSystemRights, bool> alterable,
+        CancellationToken cancellation = default)
     {
         static bool Linked(FileSystemInfo entry) => (entry.Attributes & FileAttributes.ReparsePoint) != 0;
         var application = new DirectoryInfo(Path.GetDirectoryName(executable)!);
         DirectoryInfo? folder = application;
         // The application folder must also refuse new files; its ancestors need not.
         for (bool inside = true; folder != null; folder = folder.Parent, inside = false)
+        {
+            cancellation.ThrowIfCancellationRequested();
             if (Linked(folder) || alterable(folder, inside ? Writable : Replaceable)) return folder.FullName;
+        }
         var pending = new Stack<DirectoryInfo>();
         pending.Push(application);
         while (pending.TryPop(out DirectoryInfo? current))
             foreach (var entry in current.EnumerateFileSystemInfos())
             {
+                cancellation.ThrowIfCancellationRequested();
                 if (Linked(entry) || alterable(entry, Writable)) return entry.FullName;
                 if (entry is DirectoryInfo child) pending.Push(child);
             }
@@ -168,11 +181,19 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
         {
             if (_stopping) return;
             // The verdict reads every entry of the location, so it stays off the
-            // dispatcher. Returning here leaves the panel not ready, and the cleanup
-            // below keeps this and the following views in-process.
-            if (!await Task.Run(Permitted) || _stopping) return;
+            // dispatcher, and it runs under the startup token from the start: an exit
+            // cancels the wait instead of waiting for a file system that does not
+            // answer, and a verdict that outlives its budget only reads. Once this has
+            // stopped waiting it can no longer reach the session, start a view or
+            // decide the fallback. Returning here leaves the panel not ready, and the
+            // cleanup below keeps this and the following views in-process.
+            using var setup = _starting = new CancellationTokenSource(verdictMilliseconds);
+            bool permitted;
+            try { permitted = await Task.Run(() => Permitted(setup.Token)).WaitAsync(setup.Token); }
+            catch (OperationCanceledException) { return; }
+            if (!permitted || _stopping) return;
+            setup.CancelAfter(LaunchMilliseconds);
             var id = Guid.NewGuid();
-            using var setup = _starting = new CancellationTokenSource(14000);
             using var wire = await (launch ?? Launch)(id, setup.Token);
             await Serve(wire, setup);
         }
@@ -221,10 +242,11 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
 
     // The location was judged when the tray started. Judge it again right before
     // another elevated view would load from it. A refusal, and a state that cannot
-    // be read at all, both keep the view in-process.
-    private bool Permitted()
+    // be read at all, both keep the view in-process. A walk that was given up ends
+    // as a refusal, which nobody is waiting for any more.
+    private bool Permitted(CancellationToken cancellation)
     {
-        try { return verify?.Invoke() ?? true; }
+        try { return verify?.Invoke(cancellation) ?? true; }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
     }
 

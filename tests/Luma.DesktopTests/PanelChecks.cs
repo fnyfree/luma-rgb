@@ -445,6 +445,16 @@ internal static class PanelChecks
                     Path.Combine(folder, "wpfgfx_cor3.dll")
                 }.Order()))
                 throw new Exception("The walk for the elevated view judged an entry by the wrong rule.");
+            // A walk that has been given up ends at the next entry it would have read.
+            using var givenUp = new CancellationTokenSource();
+            int read = 0;
+            try
+            {
+                PanelHost.Unprotected(image, (_, _) => { givenUp.Cancel(); read++; return false; }, givenUp.Token);
+                throw new Exception("A walk that was given up ran to the end.");
+            }
+            catch (OperationCanceledException) { }
+            if (read != 1) throw new Exception($"A walk that was given up read {read} entries.");
         }
         finally { area.Delete(true); }
     }
@@ -469,12 +479,14 @@ internal static class PanelChecks
             bool unreadable = false;
             using var deadline = new CancellationTokenSource(15000);
             var ct = deadline.Token;
-            bool Judge()
+            bool Judge(CancellationToken token)
             {
+                // The verdict runs under the startup token, so an exit can give it up.
+                if (!token.CanBeCanceled) throw new Exception("The location was judged without the startup token.");
                 Interlocked.Increment(ref verdicts);
                 if (unreadable) throw new InvalidOperationException("The permissions of the location cannot be read.");
                 // The real walk over the real tree, with the one entry whose state changed.
-                return PanelHost.Unprotected(image, (entry, _) => entry.FullName == altered) == null;
+                return PanelHost.Unprotected(image, (entry, _) => entry.FullName == altered, token) == null;
             }
             async Task<PanelWire> Start(Guid id, CancellationToken token)
             {
@@ -531,6 +543,111 @@ internal static class PanelChecks
             peer?.Dispose();
             await model.DisposeAsync();
             area.Delete(true);
+        }
+    }
+
+    // Lights in memory. Every frame sets a signal; black is the color zero.
+    private sealed class Lights(AutoResetEvent written) : IOutputFactory, ILightOutput
+    {
+        private long _color = -1;
+        public string? Conflict(OutputKind kind) => null;
+        public string Description => "In memory";
+        public bool IsAvailable => true;
+        public IReadOnlyList<LightDevice> Devices { get; } = [new("verdict", "Simulated strip", "In memory", 30)];
+        public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken cancellation) =>
+            Task.FromResult<ILightOutput>(this);
+        public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
+        {
+            Interlocked.Exchange(ref _color, color.R | color.G << 8 | color.B << 16);
+            written.Set();
+            return ValueTask.CompletedTask;
+        }
+        // True once a lit frame, or a black one, arrived within the time given.
+        internal bool Seen(bool lit, int milliseconds)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < milliseconds)
+                if (written.WaitOne(100) && (Interlocked.Read(ref _color) != 0) == lit) return true;
+            return false;
+        }
+        public void Dispose() { }
+    }
+
+    // A verdict that does not return must not hold up an exit: the lights go out and the
+    // session is released while it is still pending. Once given up it can no longer start
+    // a view or choose the fallback. Without an exit, its own budget ends in the
+    // in-process view exactly once.
+    internal static async Task PendingVerdict()
+    {
+        foreach (bool exiting in new[] { true, false })
+        {
+            var area = Directory.CreateTempSubdirectory("luma-verdict-");
+            using var gate = new ManualResetEventSlim(false);
+            var lights = new Lights(new AutoResetEvent(false));
+            var model = new Session(new Preferences
+            {
+                Current = Scene.Default with { Brightness = 40 }, IdleEnabled = false, OffOnExit = true
+            }, new SettingsStore(area.FullName), lights);
+            try
+            {
+                model.Start();
+                if (!lights.Seen(lit: true, 5000)) throw new Exception("The lights never came on.");
+                int verdicts = 0, returned = 0, launches = 0, fallbacks = 0;
+                var host = new PanelHost(model, () => { }, () => throw new Exception("unexpected exit"),
+                    () => Interlocked.Increment(ref fallbacks),
+                    token =>
+                    {
+                        // A file system that neither answers nor notices the token.
+                        Interlocked.Increment(ref verdicts);
+                        gate.Wait();
+                        Interlocked.Increment(ref returned);
+                        return true;
+                    },
+                    (id, token) => { launches++; throw new IOException("A view started after its verdict was given up."); },
+                    verdictMilliseconds: 3000);
+                using var deadline = new CancellationTokenSource(20000);
+                var ct = deadline.Token;
+                async Task Until(Func<bool> ready, string what, int budget)
+                {
+                    var watch = Stopwatch.StartNew();
+                    while (!ready())
+                    {
+                        if (watch.ElapsedMilliseconds > budget) throw new Exception($"{what} (exit {exiting}).");
+                        await Task.Delay(5, ct);
+                    }
+                }
+
+                host.Show(null);
+                await Until(() => Volatile.Read(ref verdicts) == 1, "The verdict never began", 3000);
+                if (exiting)
+                {
+                    // Well inside the verdict's own budget, so this is the exit and not a timeout.
+                    try { await host.StopAsync().WaitAsync(TimeSpan.FromMilliseconds(1500)); }
+                    catch (TimeoutException) { throw new Exception("An exit waited for a verdict that does not return."); }
+                    await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                    if (!lights.Seen(lit: false, 1000)) throw new Exception("The exit never sent its final blackout.");
+                }
+                else
+                {
+                    // No exit: the verdict's budget ends and falls back, once.
+                    await Until(() => Volatile.Read(ref fallbacks) == 1, "The verdict never timed out", 7000);
+                    await host.StopAsync();
+                    await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                }
+                // The abandoned verdict returns now. It must change nothing.
+                gate.Set();
+                await Until(() => Volatile.Read(ref returned) == 1, "The verdict never returned", 3000);
+                await Task.Delay(150, ct);
+                if (verdicts != 1 || launches != 0 || fallbacks != (exiting ? 0 : 1))
+                    throw new Exception($"{verdicts} verdicts, {launches} launches and {fallbacks} fallbacks " +
+                        $"after the verdict returned (exit {exiting}).");
+            }
+            finally
+            {
+                gate.Set();
+                await model.DisposeAsync();
+                area.Delete(true);
+            }
         }
     }
 }

@@ -484,6 +484,8 @@ internal static class Checks
         Require(true, "an elevated view starts only from a location a standard user can neither own nor alter");
         Task.Run(PanelChecks.Launch).GetAwaiter().GetResult();
         Require(true, "every elevated view re-judges its location and stays in-process when that can no longer be confirmed");
+        Task.Run(PanelChecks.PendingVerdict).GetAwaiter().GetResult();
+        Require(true, "an exit does not wait for a pending panel verdict, and a verdict that times out falls back once");
         Task.Run(PanelPreviewChecks.Run).GetAwaiter().GetResult();
         Require(true, "preview reuse, legacy peers, progress, rotation, clearing and backpressure");
         ScreenChecks.Offline(Require);

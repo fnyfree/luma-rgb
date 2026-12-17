@@ -192,16 +192,18 @@ internal static class HidWindowChecks
                 !HidWriteWindow.ReplaysSerially(109) && !HidWriteWindow.ReplaysSerially(31),
             "a report completed after a later one is awaited, and short, pending and refused transfers are told apart");
         // One budget covers the group: the time an earlier report takes is taken out of
-        // what a later one is still given. Sleep never returns early, so the later
-        // report is bound to have less; the wide budget keeps a collector pause harmless.
-        int later = 0;
+        // what a later one is still given. The tick clock only moves in steps of about
+        // 15 ms, so the two waits are compared with each other instead of with a fixed
+        // elapsed time. Sleep never returns early, so the later one is bound to be smaller;
+        // the wide budget keeps a collector pause harmless.
+        int first = 0, later = 0;
         HidWriteWindow.Settle(2, 65, Environment.TickCount64 + 5000, (slot, wait) =>
         {
-            if (slot == 0) Thread.Sleep(100);
+            if (slot == 0) { first = wait; Thread.Sleep(100); }
             else later = wait;
             return 65;
         });
-        verify(later is > 0 and <= 4900, "a later report only receives the budget left by an earlier one");
+        verify(later > 0 && later < first, "a later report only receives the budget left by an earlier one");
         // Both stalled groups were drained. A full group must still match the protocol byte for byte.
         using var again = Connect(65536, out var fresh);
         using (fresh)
