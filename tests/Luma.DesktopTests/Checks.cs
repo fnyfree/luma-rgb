@@ -482,6 +482,8 @@ internal static class Checks
         Require(true, "wrong window process and invalid frame sizes are rejected");
         PanelChecks.Location();
         Require(true, "an elevated view starts only from a location a standard user can neither own nor alter");
+        Task.Run(PanelChecks.Startup).GetAwaiter().GetResult();
+        Require(true, "startup keeps a verified image pinned and releases late handles after exit or timeout");
         Task.Run(PanelChecks.Launch).GetAwaiter().GetResult();
         Require(true, "every elevated view re-judges its location and stays in-process when that can no longer be confirmed");
         Task.Run(PanelChecks.PendingVerdict).GetAwaiter().GetResult();

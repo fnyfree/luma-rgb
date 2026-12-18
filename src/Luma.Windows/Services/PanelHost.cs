@@ -13,7 +13,8 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     // A view is judged before it starts, and the walk reads every entry of its location.
     // A file system that does not answer must not keep the view, or an exit, waiting
     // longer than this. The view itself has its own budget once the verdict is in.
-    private const int VerdictMilliseconds = 3000, LaunchMilliseconds = 14000;
+    internal const int VerdictMilliseconds = 3000;
+    private const int LaunchMilliseconds = 14000;
     private PanelWire? _wire;
     private Process? _child;
     private Task? _lifetime;
@@ -57,6 +58,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
                 !string.Equals(Path.GetDirectoryName(executable),
                 Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), StringComparison.OrdinalIgnoreCase)) return false;
             if (Unprotected(executable, Alterable, cancellation) != null) return false;
+            cancellation.ThrowIfCancellationRequested();
             pin = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
             return true;
         }
