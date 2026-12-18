@@ -87,6 +87,8 @@ internal sealed class PanelWire : IDisposable
 
     public static string Name(Guid id) => "LumaView-" + id.ToString("N");
 
+    // CurrentUserOnly at BOTH ends checks account and elevation on Windows.
+    // Also bind the connection to the exact launched child and owner PIDs.
     public static NamedPipeServerStream Listen(Guid id) =>
         new(Name(id), PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
             PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 65536, 65536);
@@ -110,7 +112,8 @@ internal sealed class PanelWire : IDisposable
             if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out int actual) || actual != pid)
                 throw new IOException("托盘进程身份不符。");
             using var owner = Process.GetProcessById(pid);
-            if (Environment.ProcessPath == null ||
+            using var self = Process.GetCurrentProcess();
+            if (owner.SessionId != self.SessionId || Environment.ProcessPath == null ||
                 !string.Equals(owner.MainModule?.FileName, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("托盘进程路径不符。");
             return new PanelWire(client);

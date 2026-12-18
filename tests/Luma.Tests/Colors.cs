@@ -161,12 +161,44 @@ internal static class Colors
         test("Fast samples fit the measured Aura window and expand for large brightness changes", () =>
         {
             var breath = Scene.Default with { Effect = Effect.Breathe, Color = new(137, 255, 202) };
-            foreach (var (level, speed, expected) in new[] { (40, 16, 1), (40, 45, 2), (55, 80, 3), (100, 90, 4) })
+            foreach (var (level, speed, expected) in new[] { (40, 16, 2), (40, 45, 2), (55, 80, 3), (100, 90, 4) })
             {
                 var scene = breath with { Speed = speed };
                 double middle = 4 * Math.Pow(.1, (speed - 1) / 99d);
                 Equal(expected, Effects.BreathSlices(scene, level, middle, Effects.Interval(scene, level), 83));
             }
+        });
+        test("Gentle breathing stays smooth across a changing board latency without wasting turn frames", () =>
+        {
+            var scene = Scene.Default with { Effect = Effect.Breathe, Speed = 16, Color = new(137, 255, 202) };
+            var minimum = Effects.Interval(scene, 40);
+            True(Effects.BreathDelay(scene, 40, 2, minimum).TotalMilliseconds is >= 40 and <= 48);
+            for (int window = 76; window <= 94; ++window)
+            {
+                Equal(2, Effects.BreathSlices(scene, 40, 2, minimum, window));
+                Equal(1, Effects.BreathSlices(scene, 40, 0, minimum, window));
+                Equal(1, Effects.BreathSlices(scene, 40, 2, TimeSpan.FromMilliseconds(100), window));
+            }
+            Equal(1, Effects.BreathSlices(scene, 40, 3.6, minimum, 87));
+            Equal(2, Effects.BreathSlices(scene, 40, 3.6, minimum, 94));
+            Equal(2, Effects.BreathSlices(scene, 27, 3.6, Effects.Interval(scene, 27), 92));
+            int count = 0, largest = 0, darkJump = 0;
+            for (int i = 0; i < 1000; i++)
+            {
+                double t = i * .087;
+                int n = Effects.BreathSlices(scene, 40, t, minimum, 87);
+                count += n;
+                int previous = Effects.Sample(scene, 40, t).G;
+                for (int j = 1; j <= n; j++)
+                {
+                    int next = Effects.Sample(scene, 40, t + .087 * j / n).G;
+                    int delta = Math.Abs(next - previous);
+                    largest = Math.Max(largest, delta);
+                    if (Math.Min(next, previous) is >= 24 and < 56) darkJump = Math.Max(darkJump, delta);
+                    previous = next;
+                }
+            }
+            True(count is >= 1300 and <= 1430 && largest <= 2 && darkJump <= 1);
         });
         test("Animation brightness never exceeds configured cap", () =>
         {

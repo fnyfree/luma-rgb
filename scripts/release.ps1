@@ -2,7 +2,6 @@
 # The default mode only checks local files. The main-branch job alone can publish.
 using namespace System.IO
 using namespace System.IO.Compression
-using namespace System.Security.Cryptography
 [CmdletBinding()]
 param(
     [ValidateSet('Plan', 'Check', 'Publish')] [string] $Mode = 'Check',
@@ -51,6 +50,15 @@ function Test-ReleaseCandidate {
     return $true
 }
 
+function Test-LinkLabel($Link) {
+    foreach ($part in [Markdig.Syntax.MarkdownObjectExtensions]::Descendants($Link)) {
+        if ($part -is [Markdig.Syntax.Inlines.LinkInline] -and $part.IsImage) { return $true }
+        if (($part -is [Markdig.Syntax.Inlines.LiteralInline] -or $part -is [Markdig.Syntax.Inlines.CodeInline]) -and
+            -not [string]::IsNullOrWhiteSpace($part.Content)) { return $true }
+    }
+    return $false
+}
+
 if ($Mode -ne 'Check') {
     if ($env:GITHUB_REPOSITORY -cne $repo -or $env:GITHUB_REF -cne 'refs/heads/main' -or
         $env:GITHUB_EVENT_NAME -cnotin 'push','workflow_dispatch' -or $sha -cnotmatch '^[0-9a-f]{40}$') {
@@ -69,6 +77,29 @@ if ($heading -cnotmatch ('^# Luma RGB ' + [regex]::Escape($version) + '( |$)') -
     [string]::IsNullOrWhiteSpace($text)) { throw "Missing title or release notes for $tag." }
 $title = $heading.Substring(2).Replace("Luma RGB $version", "Luma RGB $tag")
 $text = $text.Trim()
+# The notes are the release page. Every file this release publishes must be linked
+# from the current tag, so none goes out with an empty, incomplete or stale download section.
+# PowerShell ships Markdig. Resolve references in the body and include bare URLs,
+# but never count unused definitions, comments, code, images or link labels.
+$pipeline = [Markdig.MarkdownExtensions]::UseAutoLinks([Markdig.MarkdownPipelineBuilder]::new()).Build()
+$document = [Markdig.Markdown]::Parse($text, $pipeline)
+$prefix = "https://github.com/$repo/releases/download/"
+$links = @(foreach ($node in [Markdig.Syntax.MarkdownObjectExtensions]::Descendants($document)) {
+    if ($node -is [Markdig.Syntax.Inlines.LinkInline]) {
+        if ($node.IsImage -or -not (Test-LinkLabel $node)) { continue }
+    } elseif ($node -isnot [Markdig.Syntax.Inlines.AutolinkInline]) { continue }
+    if ($node.Url -and $node.Url.StartsWith($prefix, [StringComparison]::Ordinal)) { $node.Url }
+})
+foreach ($asset in 'Luma-RGB-win-x64-full.zip', 'Luma-RGB-win-x64-portable.zip', 'Luma-RGB-win-x64-integrated.zip',
+        'Luma-RGB-win-x64-compact.zip', 'SHA256SUMS.txt', 'EXECUTABLES.sha256',
+        "Luma-RGB-$version-source.zip", "Luma-RGB-$version-third-party-sources.zip") {
+    if ($links -cnotcontains "$prefix$tag/$asset") { throw "Missing download link for $asset in docs/releases/$tag.md." }
+}
+foreach ($link in $links) {
+    if (-not $link.StartsWith("$prefix$tag/", [StringComparison]::Ordinal)) {
+        throw "Outdated download in release notes: $link"
+    }
+}
 if ($Mode -eq 'Plan') {
     'ready=true' >> $env:GITHUB_OUTPUT
     Write-Host "Preparing $tag for $sha."
@@ -95,7 +126,7 @@ $publicSums = foreach ($suffix in 'win-x64-full','win-x64-portable','win-x64-int
         $zip = [ZipFile]::OpenRead($file)
         try {
             $stream = $zip.GetEntry("$folder/Luma.exe").Open()
-            try { $exeHash = [Convert]::ToHexString([SHA256]::HashData($stream)).ToLowerInvariant() }
+            try { $exeHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() }
             finally { $stream.Dispose() }
             if ($programs -cnotcontains "$exeHash  $variant/Luma.exe") { throw "Wrong executable: $variant" }
         } finally { $zip.Dispose() }
@@ -110,10 +141,9 @@ $expected = @{}
 foreach ($file in $files) {
     $expected[$file.Name] = 'sha256:' + (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
 }
-foreach ($link in [regex]::Matches($body, 'https://github\.com/fnyfree/luma-rgb/releases/download/([^/]+)/([^\s)]+)')) {
-    if ($link.Groups[1].Value -cne $tag -or $link.Groups[2].Value -cnotin $expected.Keys) {
-        throw "Outdated download in release notes: $($link.Value)"
-    }
+$expectedLinks = $expected.Keys | ForEach-Object { "$prefix$tag/$_" }
+foreach ($link in $links) {
+    if ($link -cnotin $expectedLinks) { throw "Outdated download in release notes: $link" }
 }
 Write-Host "Verified release files for $tag in $stage"
 if ($Mode -eq 'Check') { return }

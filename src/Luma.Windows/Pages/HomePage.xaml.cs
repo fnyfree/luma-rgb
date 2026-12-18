@@ -162,7 +162,7 @@ public partial class HomePage : UserControl, IPage
         AutomationProperties.SetName(ConnectionLink, LiveText.Text + "，查看设备");
     }
 
-    internal void ShowFrame(Rgb color) => Preview.Color = color;
+    internal void ShowFrame(Rgb color) => Preview.Display(color, Model.State, Model.Settings.ReduceMotion);
 
     private void UpdateInputs(bool force = false)
     {

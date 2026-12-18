@@ -1,11 +1,20 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Luma.Core.Hardware;
 using Luma.Windows.Hardware;
 
 namespace Luma.Windows.Services;
 
 /// <summary>The tray is the sole hardware owner. There is at most one local view.</summary>
-internal sealed class PanelHost(Session model, Action notifyTray, Action exit, Action fallback)
+internal sealed class PanelHost(Session model, Action notifyTray, Action exit, Action fallback,
+    Func<CancellationToken, bool>? verify = null, Func<Guid, CancellationToken, Task<PanelWire>>? launch = null,
+    int verdictMilliseconds = PanelHost.VerdictMilliseconds)
 {
+    // A view is judged before it starts, and the walk reads every entry of its location.
+    // A file system that does not answer must not keep the view, or an exit, waiting
+    // longer than this. The view itself has its own budget once the verdict is in.
+    internal const int VerdictMilliseconds = 3000;
+    private const int LaunchMilliseconds = 14000;
     private PanelWire? _wire;
     private Process? _child;
     private Task? _lifetime;
@@ -30,6 +39,126 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
     private int _lastEditVersion;
     private Preferences? _lastEdited;
 
+    // An elevated owner may start only another view of its own executable, and only
+    // from a location a standard user cannot alter: the view loads every assembly
+    // beside the image again on each launch. Keep the image open without
+    // delete/write sharing until the owner exits. If the image or its location
+    // cannot be verified the existing in-process view remains available.
+    internal static bool CanLaunch(string? executable, bool elevated, out FileStream? pin,
+        CancellationToken cancellation = default)
+    {
+        pin = null;
+        if (executable == null || !Path.IsPathFullyQualified(executable) ||
+            !Path.GetFileName(executable).Equals("Luma.exe", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!elevated) return true;
+        try
+        {
+            if (!Environment.Is64BitProcess ||
+                !string.Equals(Environment.ProcessPath, executable, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(Path.GetDirectoryName(executable),
+                Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), StringComparison.OrdinalIgnoreCase)) return false;
+            if (Unprotected(executable, Alterable, cancellation) != null) return false;
+            cancellation.ThrowIfCancellationRequested();
+            pin = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+            return true;
+        }
+        // Reading a security descriptor can also fail with argument, not-supported
+        // or invalid-operation errors. Each leaves the location unconfirmed, which
+        // keeps the view in-process; none may break the start of the tray.
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        { return false; }
+    }
+
+    // The same verdict for a location whose image the owner already keeps pinned. The
+    // short-lived pin of this check is released at once.
+    internal static bool RemainsLaunchable(string? executable, bool elevated, CancellationToken cancellation = default)
+    {
+        if (!CanLaunch(executable, elevated, out var probe, cancellation)) return false;
+        probe?.Dispose();
+        return true;
+    }
+
+    // Only an administrator, SYSTEM or TrustedInstaller may own or change the image,
+    // its folder and everything in it. Everyone, Users, Authenticated Users,
+    // application packages and personal accounts are all within a standard user's reach.
+    private static readonly SecurityIdentifier[] Privileged =
+    [
+        new(WellKnownSidType.LocalSystemSid, null), new(WellKnownSidType.BuiltinAdministratorsSid, null),
+        new("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+    ];
+    // These two only ever apply to the owner, who is checked on its own.
+    private static readonly SecurityIdentifier[] OwnerOnly =
+        [new(WellKnownSidType.CreatorOwnerSid, null), new("S-1-3-4")];
+    // Above the application folder only replacing, redirecting or re-permitting an entry
+    // matters. Inside it, adding or appending a file matters just as much. A stored
+    // entry may carry FILE_GENERIC_ALL and FILE_GENERIC_WRITE instead of specific rights.
+    private const FileSystemRights Generic = (FileSystemRights)0x50000000;
+    internal const FileSystemRights Replaceable = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+        FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes | FileSystemRights.ChangePermissions |
+        FileSystemRights.TakeOwnership | Generic;
+    internal const FileSystemRights Writable = Replaceable | FileSystemRights.WriteData | FileSystemRights.AppendData;
+
+    // True when a standard user can change this entry. The owner may always rewrite the
+    // permissions, so the owner matters as much as the granted rights. An inherit-only
+    // grant applies to entries created later, never to this one.
+    internal static bool Alterable(FileSystemSecurity entry, FileSystemRights risky)
+    {
+        if (entry.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !Privileged.Contains(owner)) return true;
+        // GetAccessRules leaves out an entry it cannot represent, such as one bound to
+        // an object GUID. A grant this rule cannot read leaves the entry unjudged.
+        var stored = new RawSecurityDescriptor(entry.GetSecurityDescriptorBinaryForm(), 0);
+        if (stored.DiscretionaryAcl is { } raw)
+            foreach (var ace in raw)
+                if (ace.AceType is not (AceType.AccessAllowed or AceType.AccessDenied)) return true;
+        foreach (FileSystemAccessRule rule in entry.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+        {
+            if (rule.AccessControlType != AccessControlType.Allow || (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0 ||
+                (rule.FileSystemRights & risky) == 0) continue;
+            if (rule.IdentityReference is not SecurityIdentifier sid || !Privileged.Contains(sid) && !OwnerOnly.Contains(sid))
+                return true;
+        }
+        return false;
+    }
+
+    // The first entry at or above an image that a standard user can alter, or null.
+    // A reparse point is refused unread: its target is not this path. A walk that has
+    // been given up ends at the next entry it would have read.
+    internal static string? Unprotected(string executable, CancellationToken cancellation = default) =>
+        Unprotected(executable, Alterable, cancellation);
+
+    private static bool Alterable(FileSystemInfo entry, FileSystemRights risky)
+    {
+        FileSystemSecurity security = entry is FileInfo file
+            ? file.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access)
+            : ((DirectoryInfo)entry).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+        return Alterable(security, risky);
+    }
+
+    // The verdict is a parameter so desktop checks can drive the walk over a known tree.
+    internal static string? Unprotected(string executable, Func<FileSystemInfo, FileSystemRights, bool> alterable,
+        CancellationToken cancellation = default)
+    {
+        static bool Linked(FileSystemInfo entry) => (entry.Attributes & FileAttributes.ReparsePoint) != 0;
+        var application = new DirectoryInfo(Path.GetDirectoryName(executable)!);
+        DirectoryInfo? folder = application;
+        // The application folder must also refuse new files; its ancestors need not.
+        for (bool inside = true; folder != null; folder = folder.Parent, inside = false)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (Linked(folder) || alterable(folder, inside ? Writable : Replaceable)) return folder.FullName;
+        }
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(application);
+        while (pending.TryPop(out DirectoryInfo? current))
+            foreach (var entry in current.EnumerateFileSystemInfos())
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (Linked(entry) || alterable(entry, Writable)) return entry.FullName;
+                if (entry is DirectoryInfo child) pending.Push(child);
+            }
+        return null;
+    }
+
     internal void Show(string? notice)
     {
         if (_stopping) return;
@@ -53,18 +182,27 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
         try
         {
             if (_stopping) return;
+            // The verdict reads every entry of the location, so it stays off the
+            // dispatcher, and it runs under the startup token from the start: an exit
+            // cancels the wait instead of waiting for a file system that does not
+            // answer, and a verdict that outlives its budget only reads. Once this has
+            // stopped waiting it can no longer reach the session, start a view or
+            // decide the fallback. Returning here leaves the panel not ready, and the
+            // cleanup below keeps this and the following views in-process.
+            using var setup = _starting = new CancellationTokenSource(verdictMilliseconds);
+            // Taken while the source is alive: a verdict still queued when this has let
+            // go is dropped before it starts, and never reads the disposed source.
+            var token = setup.Token;
+            bool permitted;
+            try { permitted = await Task.Run(() => Permitted(token), token).WaitAsync(token); }
+            catch (OperationCanceledException) { return; }
+            // The dispatcher may only get back to a verdict that came back in time after
+            // the budget of that verdict has ended. The source is cancelled by then, and
+            // a later deadline does not revive it, so this counts as a late verdict too.
+            if (!permitted || _stopping || setup.IsCancellationRequested) return;
+            setup.CancelAfter(LaunchMilliseconds);
             var id = Guid.NewGuid();
-            using var pipe = PanelWire.Listen(id);
-            var command = new ProcessStartInfo(Environment.ProcessPath!)
-            {
-                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppContext.BaseDirectory
-            };
-            command.ArgumentList.Add("--panel");
-            command.ArgumentList.Add(id.ToString("N"));
-            command.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            _child = Process.Start(command) ?? throw new IOException("无法启动面板。");
-            using var setup = _starting = new CancellationTokenSource(14000);
-            using var wire = await PanelWire.Accept(pipe, _child.Id, setup.Token);
+            using var wire = await (launch ?? Launch)(id, token);
             await Serve(wire, setup);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -79,6 +217,9 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             Unlisten();
             _watchScreen = false;
             _lastScreen = null;
+            // Edits and their merge bases belong to one authenticated view.
+            _snapshots.Clear();
+            _lastEdited = _sent = null;
             model.WatchScreen(false);
             model.SetPreviewVisible(false);
             model.Flush();
@@ -105,6 +246,39 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
                 else if (_show) Show(_message);
             }
         }
+    }
+
+    // The location was judged when the tray started. Judge it again right before
+    // another elevated view would load from it. A refusal, and a state that cannot
+    // be read at all, both keep the view in-process. A walk that was given up ends
+    // as a refusal, which nobody is waiting for any more.
+    private bool Permitted(CancellationToken cancellation)
+    {
+        try { return verify?.Invoke(cancellation) ?? true; }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+    }
+
+    // Another view of this executable, authenticated over a pipe named for this launch.
+    // Checked before anything exists: a token that ended before this got to run, by an
+    // exit or by a budget while the dispatcher was busy, must not still start a process.
+    internal async Task<PanelWire> Launch(Guid id, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var pipe = PanelWire.Listen(id);
+        try
+        {
+            var command = new ProcessStartInfo(Environment.ProcessPath!)
+            {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppContext.BaseDirectory
+            };
+            command.ArgumentList.Add("--panel");
+            command.ArgumentList.Add(id.ToString("N"));
+            command.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            _child = Process.Start(command) ?? throw new IOException("无法启动面板。");
+            // The accepted wire owns the stream from here on.
+            return await PanelWire.Accept(pipe, _child.Id, token);
+        }
+        catch { pipe.Dispose(); throw; }
     }
 
     // The connected phase of a panel lifetime. Split from Run so desktop checks can drive

@@ -1,5 +1,8 @@
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Luma.Core;
 using Luma.Core.Hardware;
 using Luma.Windows.Hardware;
@@ -307,6 +310,18 @@ internal static class PanelChecks
 
     internal static async Task Guard()
     {
+        string executable = Path.Combine(AppContext.BaseDirectory, "Luma.exe");
+        if (PanelHost.CanLaunch(null, true, out _) ||
+            PanelHost.CanLaunch("Luma.exe", true, out _) ||
+            PanelHost.CanLaunch(Path.Combine(AppContext.BaseDirectory, "Other.exe"), true, out _) ||
+            PanelHost.CanLaunch(Path.Combine(Path.GetTempPath(), "Luma.exe"), true, out _) ||
+            PanelHost.CanLaunch(executable, true, out _) ||
+            !PanelHost.CanLaunch(executable, false, out var pin) || pin != null)
+            throw new Exception("A privileged view must be pinned to the running Luma image.");
+        // The verdict before every later view is the same one, without a second pin.
+        if (!PanelHost.RemainsLaunchable(executable, false) || PanelHost.RemainsLaunchable("Luma.exe", true) ||
+            PanelHost.RemainsLaunchable(Path.Combine(Path.GetTempPath(), "Luma.exe"), true))
+            throw new Exception("Re-judging the panel location gave a different verdict.");
         using var deadline = new CancellationTokenSource(5000);
         var id = Guid.NewGuid();
         using var listener = PanelWire.Listen(id);
@@ -327,5 +342,446 @@ internal static class PanelChecks
         await peer.WriteAsync(new byte[] { 42, 0, 0, 0, 5, 0, 0, 0 }, deadline.Token);
         try { _ = await channel.Receive(deadline.Token); throw new Exception("Invalid frame width accepted."); }
         catch (InvalidDataException) { }
+    }
+
+    // An elevated view loads every assembly beside the image again on each launch. Only a
+    // location that a standard user can neither own nor alter may start one; anything else
+    // keeps the in-process view.
+    internal static void Location()
+    {
+        const string installer = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        string[] standard = ["S-1-5-21-1-2-3-1001", "WD", "BU", "AU", "S-1-15-2-1"];
+        // Security descriptors from SDDL keep generic rights (GA, GW) as the generic bits a
+        // stored entry may carry instead of specific rights.
+        static DirectorySecurity Folder(string descriptor)
+        {
+            var raw = new RawSecurityDescriptor(descriptor);
+            var binary = new byte[raw.BinaryLength];
+            raw.GetBinaryForm(binary, 0);
+            var security = new DirectorySecurity();
+            security.SetSecurityDescriptorBinaryForm(binary);
+            return security;
+        }
+        string Owned(string owner, params string[] entries) => $"O:{owner}D:{string.Concat(entries)}";
+        string Allow(string rights, string sid, string flags = "") => $"(A;{flags};{rights};;;{sid})";
+        bool Guarded(FileSystemSecurity entry) =>
+            !PanelHost.Alterable(entry, PanelHost.Replaceable) && !PanelHost.Alterable(entry, PanelHost.Writable);
+        bool Open(FileSystemSecurity entry) =>
+            PanelHost.Alterable(entry, PanelHost.Replaceable) && PanelHost.Alterable(entry, PanelHost.Writable);
+        // A denied grant can only restrict. CREATOR OWNER (inherit-only or not) and OWNER RIGHTS
+        // apply to the owner alone, who is judged on its own.
+        var guarded = Folder(Owned("BA", "(D;;GA;;;WD)", Allow("FA", "SY", "OICI"), Allow("FA", "BA"), Allow("GA", installer),
+            Allow("GA", "CO", "OICIIO"), Allow("GA", "S-1-3-4"), Allow("0x1200a9", "BU", "OICI"),
+            Allow("0x1200a9", "AU", "OICIIO"), Allow("0x1200a9", "S-1-15-2-1")));
+        if (!Guarded(guarded))
+            throw new Exception("A folder owned and changed only by administrators, SYSTEM and TrustedInstaller was refused.");
+        foreach (string sid in standard)
+            // Write (0x100116), Modify (0x1301bf), delete, delete child, write attributes, write DAC, write owner.
+            foreach (string rights in new[] { "FW", "0x1301bf", "SD", "FA", "GW", "GA", "WD", "WO", "0x100", "0x40" })
+                if (!Open(Folder(Owned("BA", Allow(rights, sid)))))
+                    throw new Exception($"A grant of {rights} to {sid} did not refuse the location.");
+        // Creating a sibling above the folder changes nothing the view loads. Inside it, a
+        // planted library or folder would.
+        foreach (string rights in new[] { "0x2", "0x4" })
+        {
+            var above = Folder(Owned("BA", Allow(rights, "AU")));
+            if (PanelHost.Alterable(above, PanelHost.Replaceable) || !PanelHost.Alterable(above, PanelHost.Writable))
+                throw new Exception($"Creating an entry ({rights}) must only matter inside the application folder.");
+        }
+        if (Guarded(Folder(Owned(standard[0], Allow("FA", "SY"), Allow("FA", "BA")))) ||
+            Guarded(Folder(Owned("BA", Allow("FA", "CG")))) ||
+            !Guarded(Folder(Owned("BA", Allow("GA", standard[0], "OICIIO"), Allow("FA", "CO"), Allow("GA", "S-1-3-4")))))
+            throw new Exception("The owner or CREATOR GROUP must decide; an inherit-only or owner-only grant must not.");
+        // An entry the rules cannot represent, such as one bound to an object GUID, is not skipped.
+        if (Guarded(Folder(Owned("BA", Allow("FA", "SY"), Allow("FA", "BA"), "(OA;;GA;bf967aa8-0de6-11d0-a285-00aa003049e2;;BU)"))))
+            throw new Exception("An access entry bound to an object GUID must leave the location unjudged.");
+
+        // Real permissions, read without elevation. The reference location is a protected
+        // system folder that every supported Windows has; its walk also covers the ancestors.
+        string systemFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "Common Files", "System");
+        string[] systemFiles =
+        [
+            Path.Combine(systemFolder, "ado", "msado15.dll"), Path.Combine(systemFolder, "wab32.dll")
+        ];
+        if (systemFiles.FirstOrDefault(File.Exists) is not { } sample)
+            throw new Exception("This machine lacks the reference system folder for the elevated view check.");
+        if (PanelHost.Unprotected(sample) != null)
+            throw new Exception("A protected system location was refused for the elevated view.");
+
+        // A folder the current account extracted stays in-process: its image, assemblies and
+        // runtime belong to a principal that a standard user can hold.
+        var area = Directory.CreateTempSubdirectory("luma-location-");
+        try
+        {
+            string folder = area.FullName;
+            string image = Path.Combine(folder, "Luma.exe");
+            string component = Path.Combine(folder, "Components", "PawnIO_setup.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(component)!);
+            foreach (string file in new[] { image, Path.Combine(folder, "wpfgfx_cor3.dll"), component })
+                File.WriteAllBytes(file, [1, 2, 3]);
+            if (PanelHost.Unprotected(image) != folder)
+                throw new Exception("A user-writable application folder was accepted for the elevated view.");
+            // Drive the real walk with a known verdict: one altered dependency deep inside an
+            // otherwise clean location must refuse it. The folder and everything in it, the
+            // image included, get the wide rule; only the chain above the folder gets the
+            // narrow one, up to the root.
+            var seen = new List<(string Entry, FileSystemRights Rule)>();
+            if (PanelHost.Unprotected(image, (entry, rule) =>
+                {
+                    seen.Add((entry.FullName, rule));
+                    return entry.Name == "PawnIO_setup.exe";
+                }) != component || seen.Count != seen.Distinct().Count())
+                throw new Exception("The walk for the elevated view skipped or repeated an entry.");
+            var inside = seen.Where(e => e.Entry.StartsWith(folder + Path.DirectorySeparatorChar)).Select(e => e.Entry).ToList();
+            var above = seen.Where(e => !e.Entry.StartsWith(folder + Path.DirectorySeparatorChar)).ToList();
+            if (above.Count < 2 || above[0].Entry != folder || above[0].Rule != PanelHost.Writable ||
+                above.Skip(1).Any(e => e.Rule != PanelHost.Replaceable) ||
+                new DirectoryInfo(above[^1].Entry).Parent != null ||
+                seen.Any(e => e.Entry.StartsWith(folder + Path.DirectorySeparatorChar) && e.Rule != PanelHost.Writable) ||
+                !inside.Order().SequenceEqual(new[]
+                {
+                    component, Path.Combine(folder, "Components"), Path.Combine(folder, "Luma.exe"),
+                    Path.Combine(folder, "wpfgfx_cor3.dll")
+                }.Order()))
+                throw new Exception("The walk for the elevated view judged an entry by the wrong rule.");
+            // A walk that has been given up ends at the next entry it would have read.
+            using var givenUp = new CancellationTokenSource();
+            int read = 0;
+            try
+            {
+                PanelHost.Unprotected(image, (_, _) => { givenUp.Cancel(); read++; return false; }, givenUp.Token);
+                throw new Exception("A walk that was given up ran to the end.");
+            }
+            catch (OperationCanceledException) { }
+            if (read != 1) throw new Exception($"A walk that was given up read {read} entries.");
+        }
+        finally { area.Delete(true); }
+    }
+
+    // The tray's first check owns a real file handle, even if Open returns
+    // after exit or after the decision to stay in-process.
+    internal static async Task Startup()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            using var pin = File.OpenRead(path);
+            using (var startup = new PanelStartup(_ => (true, pin), 3000))
+            {
+                if (!await startup.WaitAsync() || !pin.CanRead)
+                    throw new Exception("Startup did not keep the verified image open.");
+            }
+            if (pin.CanRead) throw new Exception("The owner did not release its image.");
+
+            foreach (bool exiting in new[] { true, false })
+            {
+                using var gate = new ManualResetEventSlim();
+                var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var opened = new TaskCompletionSource<FileStream>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var startup = new PanelStartup(token =>
+                {
+                    entered.SetResult(token);
+                    if (!gate.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                    var late = File.OpenRead(path);
+                    opened.SetResult(late);
+                    return (true, late);
+                }, exiting ? 10000 : 1000);
+                try
+                {
+                    var wait = startup.WaitAsync();
+                    var token = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    if (exiting) startup.Dispose();
+                    if (await wait.WaitAsync(TimeSpan.FromSeconds(4)) || !token.IsCancellationRequested)
+                        throw new Exception("Startup accepted an abandoned image check.");
+                    startup.Dispose();
+                    gate.Set();
+                    using var late = await opened.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    if (!SpinWait.SpinUntil(() => !late.CanRead, TimeSpan.FromSeconds(3)))
+                        throw new Exception("A late startup check leaked its image handle.");
+                }
+                finally { gate.Set(); }
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
+    // The location is judged again before every view. A folder or a library that is no
+    // longer protected, and permissions that cannot be read at all, keep the view
+    // in-process: every verdict after the first starts nothing.
+    internal static async Task Launch()
+    {
+        var area = Directory.CreateTempSubdirectory("luma-launch-");
+        var model = new Session(new Preferences { Output = OutputKind.Preview, IdleEnabled = false },
+            new SettingsStore(area.FullName), new NoHardware());
+        PanelWire? peer = null;
+        try
+        {
+            string folder = area.FullName;
+            string image = Path.Combine(folder, "Luma.exe"), library = Path.Combine(folder, "wpfgfx_cor3.dll");
+            File.WriteAllBytes(image, [1]);
+            File.WriteAllBytes(library, [2]);
+            int verdicts = 0, launches = 0, fallbacks = 0;
+            string? altered = null;
+            bool unreadable = false;
+            using var deadline = new CancellationTokenSource(15000);
+            var ct = deadline.Token;
+            bool Judge(CancellationToken token)
+            {
+                // The verdict runs under the startup token, so an exit can give it up.
+                if (!token.CanBeCanceled) throw new Exception("The location was judged without the startup token.");
+                Interlocked.Increment(ref verdicts);
+                if (unreadable) throw new InvalidOperationException("The permissions of the location cannot be read.");
+                // The real walk over the real tree, with the one entry whose state changed.
+                return PanelHost.Unprotected(image, (entry, _) => entry.FullName == altered, token) == null;
+            }
+            async Task<PanelWire> Start(Guid id, CancellationToken token)
+            {
+                // Nothing starts before the verdict of this view is in, nor with an ended token.
+                if (Volatile.Read(ref verdicts) != Volatile.Read(ref launches) + 1)
+                    throw new InvalidOperationException("A view was started before its location was judged.");
+                if (token.IsCancellationRequested) throw new IOException("A view was started with an ended token.");
+                launches++;
+                // A real authenticated pair stands in for the view process.
+                var server = PanelWire.Listen(id);
+                var accepting = PanelWire.Accept(server, Environment.ProcessId, token);
+                peer = await PanelWire.Connect(id, Environment.ProcessId, token);
+                return await accepting;
+            }
+            var host = new PanelHost(model, () => { }, () => throw new Exception("unexpected exit"),
+                () => Interlocked.Increment(ref fallbacks), Judge, Start);
+            async Task Until(int count)
+            {
+                var watch = Stopwatch.StartNew();
+                while (Volatile.Read(ref fallbacks) < count)
+                {
+                    if (watch.ElapsedMilliseconds > 5000) throw new Exception($"The view did not settle after verdict {count}.");
+                    await Task.Delay(5, ct);
+                }
+            }
+
+            // 1. Protected: the view starts, is greeted and then lost, like a view process
+            //    that went away. The in-process view takes over.
+            host.Show(null);
+            while (peer == null) await Task.Delay(5, ct);
+            if ((await peer.Receive(ct)).Op != PanelOp.Welcome) throw new Exception("The view was not greeted.");
+            peer.Send(new(PanelOp.Ready));
+            await Task.Delay(50, ct);
+            peer.Dispose();
+            await Until(1);
+            // 2. The folder itself has become alterable. Nothing starts.
+            altered = folder;
+            host.Show(null);
+            await Until(2);
+            // 3. One library beside the image has. The same.
+            altered = library;
+            host.Show(null);
+            await Until(3);
+            // 4. The permissions can no longer be read. The same.
+            altered = null;
+            unreadable = true;
+            host.Show(null);
+            await Until(4);
+            // The real launch ends at once for a token that ended before it, before a
+            // pipe or a process exists.
+            try { await host.Launch(Guid.NewGuid(), new CancellationToken(true)); throw new Exception("An ended token still launched a view."); }
+            catch (OperationCanceledException) { }
+            await host.StopAsync();
+            if (verdicts != 4 || launches != 1 || fallbacks != 4)
+                throw new Exception($"{verdicts} verdicts, {launches} launches and {fallbacks} fallbacks.");
+        }
+        finally
+        {
+            peer?.Dispose();
+            await model.DisposeAsync();
+            area.Delete(true);
+        }
+    }
+
+    // Lights in memory. Every frame sets a signal; black is the color zero.
+    private sealed class Lights(AutoResetEvent written) : IOutputFactory, ILightOutput
+    {
+        private long _color = -1;
+        public string? Conflict(OutputKind kind) => null;
+        public string Description => "In memory";
+        public bool IsAvailable => true;
+        public IReadOnlyList<LightDevice> Devices { get; } = [new("verdict", "Simulated strip", "In memory", 30)];
+        public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken cancellation) =>
+            Task.FromResult<ILightOutput>(this);
+        public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
+        {
+            Interlocked.Exchange(ref _color, color.R | color.G << 8 | color.B << 16);
+            written.Set();
+            return ValueTask.CompletedTask;
+        }
+        // True once a lit frame, or a black one, arrived within the time given.
+        internal bool Seen(bool lit, int milliseconds)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < milliseconds)
+                if (written.WaitOne(100) && (Interlocked.Read(ref _color) != 0) == lit) return true;
+            return false;
+        }
+        public void Dispose() { }
+    }
+
+    // A verdict that does not return must not hold up an exit: the lights go out and the
+    // session is released while it is still pending. Once given up it can no longer start
+    // a view or choose the fallback. Without an exit, its own budget ends in the
+    // in-process view exactly once.
+    internal static async Task PendingVerdict()
+    {
+        foreach (bool exiting in new[] { true, false })
+        {
+            var area = Directory.CreateTempSubdirectory("luma-verdict-");
+            using var gate = new ManualResetEventSlim(false);
+            var lights = new Lights(new AutoResetEvent(false));
+            var model = new Session(new Preferences
+            {
+                Current = Scene.Default with { Brightness = 40 }, IdleEnabled = false, OffOnExit = true
+            }, new SettingsStore(area.FullName), lights);
+            try
+            {
+                model.Start();
+                if (!lights.Seen(lit: true, 5000)) throw new Exception("The lights never came on.");
+                int verdicts = 0, returned = 0, launches = 0, fallbacks = 0;
+                bool usable = false;
+                var host = new PanelHost(model, () => { }, () => throw new Exception("unexpected exit"),
+                    () => Interlocked.Increment(ref fallbacks),
+                    token =>
+                    {
+                        // A file system that neither answers nor notices the token.
+                        Interlocked.Increment(ref verdicts);
+                        gate.Wait();
+                        // The owner has let go of the token's source by now. The token
+                        // itself must still say so instead of reporting the source gone.
+                        usable = token.IsCancellationRequested;
+                        try { token.ThrowIfCancellationRequested(); usable = false; }
+                        catch (OperationCanceledException) { }
+                        catch (ObjectDisposedException) { usable = false; }
+                        Interlocked.Increment(ref returned);
+                        return true;
+                    },
+                    (id, token) => { launches++; throw new IOException("A view started after its verdict was given up."); },
+                    verdictMilliseconds: 3000);
+                using var deadline = new CancellationTokenSource(20000);
+                var ct = deadline.Token;
+                async Task Until(Func<bool> ready, string what, int budget)
+                {
+                    var watch = Stopwatch.StartNew();
+                    while (!ready())
+                    {
+                        if (watch.ElapsedMilliseconds > budget) throw new Exception($"{what} (exit {exiting}).");
+                        await Task.Delay(5, ct);
+                    }
+                }
+
+                host.Show(null);
+                await Until(() => Volatile.Read(ref verdicts) == 1, "The verdict never began", 3000);
+                if (exiting)
+                {
+                    // Well inside the verdict's own budget, so this is the exit and not a timeout.
+                    try { await host.StopAsync().WaitAsync(TimeSpan.FromMilliseconds(1500)); }
+                    catch (TimeoutException) { throw new Exception("An exit waited for a verdict that does not return."); }
+                    await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                    if (!lights.Seen(lit: false, 1000)) throw new Exception("The exit never sent its final blackout.");
+                }
+                else
+                {
+                    // No exit: the verdict's budget ends and falls back, once.
+                    await Until(() => Volatile.Read(ref fallbacks) == 1, "The verdict never timed out", 7000);
+                    await host.StopAsync();
+                    await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                }
+                // The abandoned verdict returns now. It must change nothing.
+                gate.Set();
+                await Until(() => Volatile.Read(ref returned) == 1, "The verdict never returned", 3000);
+                await Task.Delay(150, ct);
+                if (verdicts != 1 || launches != 0 || fallbacks != (exiting ? 0 : 1))
+                    throw new Exception($"{verdicts} verdicts, {launches} launches and {fallbacks} fallbacks " +
+                        $"after the verdict returned (exit {exiting}).");
+                if (!usable)
+                    throw new Exception("The token handed to an abandoned verdict stopped reporting its cancellation.");
+            }
+            finally
+            {
+                gate.Set();
+                await model.DisposeAsync();
+                area.Delete(true);
+            }
+        }
+    }
+
+    // A thread that keeps what is posted to it until a check lets it go, like a UI thread
+    // that is busy. What it runs, it runs under its own context again, so whatever that
+    // code awaits comes back here too.
+    private sealed class HeldThread : SynchronizationContext
+    {
+        private readonly Queue<(SendOrPostCallback Call, object? State)> _queue = new();
+        private readonly object _gate = new();
+        internal int Pending { get { lock (_gate) return _queue.Count; } }
+        public override void Post(SendOrPostCallback call, object? state) { lock (_gate) _queue.Enqueue((call, state)); }
+        internal void Run()
+        {
+            var previous = Current;
+            SetSynchronizationContext(this);
+            try
+            {
+                while (true)
+                {
+                    (SendOrPostCallback Call, object? State) work;
+                    lock (_gate) { if (!_queue.TryDequeue(out work)) break; }
+                    work.Call(work.State);
+                }
+            }
+            finally { SetSynchronizationContext(previous); }
+        }
+    }
+
+    // A verdict that came back in time is of no use if the thread that acts on it is busy
+    // past the verdict's own budget: its token has ended by then and a later deadline
+    // does not revive it. Nothing may be started with such a token. The view falls back
+    // once, like any other late verdict.
+    internal static async Task LateContinuation()
+    {
+        var area = Directory.CreateTempSubdirectory("luma-late-");
+        var model = new Session(new Preferences { Output = OutputKind.Preview, IdleEnabled = false },
+            new SettingsStore(area.FullName), new NoHardware());
+        var held = new HeldThread();
+        var previous = SynchronizationContext.Current;
+        try
+        {
+            using var proceed = new ManualResetEventSlim(false);
+            int verdicts = 0, launches = 0, fallbacks = 0;
+            var host = new PanelHost(model, () => { }, () => throw new Exception("unexpected exit"),
+                () => Interlocked.Increment(ref fallbacks),
+                _ => { Interlocked.Increment(ref verdicts); proceed.Wait(); return true; },
+                (id, token) => { launches++; throw new IOException("A view was started with an ended token."); },
+                verdictMilliseconds: 500);
+            SynchronizationContext.SetSynchronizationContext(held);
+            host.Show(null);
+            SynchronizationContext.SetSynchronizationContext(previous);
+            // Up to the verdict: its work is running and its wait is pending.
+            held.Run();
+            var watch = Stopwatch.StartNew();
+            while (Volatile.Read(ref verdicts) == 0 && watch.ElapsedMilliseconds < 3000) await Task.Delay(5);
+            // The verdict returns at once. What follows it has to come back to the held
+            // thread, which stays busy until the budget of the verdict has ended.
+            proceed.Set();
+            while (held.Pending == 0 && watch.ElapsedMilliseconds < 3000) await Task.Delay(5);
+            await Task.Delay(700);
+            held.Run();
+            held.Run();
+            if (verdicts != 1 || launches != 0 || fallbacks != 1)
+                throw new Exception($"{verdicts} verdicts, {launches} launches and {fallbacks} fallbacks " +
+                    "for a verdict that was acted on late.");
+            await host.StopAsync();
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+            await model.DisposeAsync();
+            area.Delete(true);
+        }
     }
 }

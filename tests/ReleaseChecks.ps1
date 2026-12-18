@@ -86,13 +86,58 @@ try {
     Assert-Plan 'false'
     [File]::WriteAllText((Join-Path $notes 'v1.3.0.md'), "# Luma RGB 1.2.9`n`n旧版")
     Assert-Rejected { & $release -Mode Plan } 'Missing title'
-    [File]::WriteAllText((Join-Path $notes 'v1.3.0.md'), "# Luma RGB 1.3.0 · 测试`n`n测试发布")
+    $notesFile = Join-Path $notes 'v1.3.0.md'
+    [File]::WriteAllText($notesFile, "# Luma RGB 1.3.0 · 测试`n`n测试发布")
     $mock.latest = 'v1.10.0'
     Assert-Plan 'false'
     $mock.latest = 'v1.2.9'
     $mock.head = 'b' * 40
     Assert-Plan 'false'
     $mock.head = $sha
+    # The notes are the release page: no download section, an incomplete one or links to an
+    # older tag are refused before anything is built.
+    $assets = 'Luma-RGB-win-x64-full.zip', 'Luma-RGB-win-x64-portable.zip', 'Luma-RGB-win-x64-integrated.zip',
+        'Luma-RGB-win-x64-compact.zip', 'SHA256SUMS.txt', 'EXECUTABLES.sha256',
+        'Luma-RGB-1.3.0-source.zip', 'Luma-RGB-1.3.0-third-party-sources.zip'
+    $page = { param([string[]] $Files = $assets, $tag = 'v1.3.0')
+        "# Luma RGB 1.3.0 · 测试`n`n测试发布`n`n" + (($Files | ForEach-Object {
+            "https://github.com/fnyfree/luma-rgb/releases/download/$tag/$_" }) -join ' ') }
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    [File]::WriteAllText($notesFile, (& $page $assets[1..7]))
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link for Luma-RGB-win-x64-full.zip'
+    [File]::WriteAllText($notesFile, (& $page -tag 'v1.2.9'))
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    # Only what the release page shows counts: a title or an HTML comment is not a
+    # download section. One stale link among the right ones is stopped before a build.
+    $listed = ((& $page) -split "`n`n")[-1]
+    [File]::WriteAllText($notesFile, "# Luma RGB 1.3.0 · 测试 $listed`n`n测试发布")
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    [File]::WriteAllText($notesFile, "# Luma RGB 1.3.0 · 测试`n`n<!--`n$listed`n-->`n`n测试发布")
+    Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    # Keep seven working links. Only a link in the body can supply the eighth.
+    $seven = (& $page ($assets -cne 'EXECUTABLES.sha256')) + "`n`n"
+    $exe = 'https://github.com/fnyfree/luma-rgb/releases/download/v1.3.0/EXECUTABLES.sha256'
+    $definition = "[exe]: $exe"
+    foreach ($hidden in $definition, "~~~`n$exe`n~~~", "    $exe", "``$exe``", "![image]($exe)",
+            "[$exe](https://example.com)", "[]($exe)", "[ ]($exe)", "[<!--hidden-->]($exe)") {
+        [File]::WriteAllText($notesFile, $seven + $hidden)
+        foreach ($mode in 'Plan', 'Check', 'Publish') {
+            Assert-Rejected { & $release -Mode $mode } 'Missing download link for EXECUTABLES.sha256'
+        }
+    }
+    foreach ($visible in "[清单]($exe)", "[**清单**]($exe)", "[清单][exe]`n`n$definition", "<$exe>") {
+        [File]::WriteAllText($notesFile, $seven + $visible)
+        Assert-Plan 'true'
+    }
+    $old = $definition.Replace('v1.3.0', 'v1.2.9')
+    [File]::WriteAllText($notesFile, (& $page) + "`n`n$old")
+    Assert-Plan 'true'
+    [File]::WriteAllText($notesFile, (& $page) + "`n`n[过期清单][exe]`n`n$old")
+    Assert-Rejected { & $release -Mode Plan } 'Outdated download'
+    [File]::WriteAllText($notesFile, (& $page) +
+        ' https://github.com/fnyfree/luma-rgb/releases/download/v1.2.9/SHA256SUMS.txt')
+    Assert-Rejected { & $release -Mode Plan } 'Outdated download'
+    [File]::WriteAllText($notesFile, (& $page))
     Assert-Plan 'true'
 
     $bytes = [byte[]](1,2,3)
@@ -119,6 +164,9 @@ try {
     [File]::WriteAllLines($manifest, [string[]]($sums -replace '^[a-f0-9]{64}', ('0' * 64)))
     Assert-Rejected { & $release -Mode Publish } 'Archive checksum mismatch'
     [File]::WriteAllLines($manifest, [string[]]$sums)
+    [File]::WriteAllLines((Join-Path $dist 'EXECUTABLES.sha256'), [string[]]($programs -replace $hash, ('0' * 64)))
+    Assert-Rejected { & $release -Mode Check } 'Wrong executable'
+    [File]::WriteAllLines((Join-Path $dist 'EXECUTABLES.sha256'), [string[]]$programs)
     $mock.refs = @(@{ref = 'refs/tags/v1.3.0'; object = @{sha = 'b' * 40}})
     Assert-Rejected { & $release -Mode Publish } 'points elsewhere'
     $mock.refs = @()

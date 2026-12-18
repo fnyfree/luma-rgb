@@ -8,6 +8,13 @@ namespace Luma.Windows.Services;
 // Never pass a device name, settings string, scene, rule, error or id to the writer.
 internal static class DiagnosticSnapshot
 {
+    internal static string SensorStatus(MonitorSample sample)
+    {
+        static string Present(int? value) => value.HasValue ? "有" : "缺";
+        return $"CPU 温度 {Present(sample.CpuTemp)} / 占用 {Present(sample.CpuUsage)}" +
+            $"  ·  显卡温度 {Present(sample.GpuTemp)} / 占用 {Present(sample.GpuUsage)}";
+    }
+
     internal static string Decision(Reason reason) => reason switch
     {
         Reason.PoweredOff => "总开关已关", Reason.ScheduledOff => "定时关灯", Reason.Locked => "锁屏关灯",
@@ -135,12 +142,16 @@ internal static class DiagnosticSnapshot
         if (settings.Screen.Enabled)
         {
             text.Append($"  ·  {face}  ·  亮度 {settings.Screen.Brightness}%");
-            if (session.ScreenFrames is > 0 and var frames) text.Append($"  ·  累计发送 {frames} 帧");
+            if (session.ScreenFrames is > 0 and var frames)
+                text.Append($"  ·  累计发送 {frames} 帧（含 {Math.Min(frames, session.ScreenRepeats)} 帧保活）");
             if (settings.Screen.FollowPower && !state.IsLit) text.Append("  ·  跟随关灯");
             if (settings.Screen.Face == ScreenFace.Motion && session.ClipPaused) text.Append("  ·  已暂停播放");
         }
         else if (session.Screen.Diagnostic is { State: not LogState.Disabled }) text.Append("  ·  开关已关");
         text.AppendLine();
+        if (settings.Screen is { Enabled: true, Face: ScreenFace.Monitor } &&
+            session.Screen.Diagnostic is { State: LogState.Written })
+            text.AppendLine($"  每 {settings.Screen.UpdateSeconds} 秒采样  ·  {SensorStatus(session.Screen.Sensors)}");
         if (settings.Screen.Enabled && session.ScreenTransfers?.Timing() is { } framesTiming)
             text.AppendLine($"  最近 {framesTiming.Count} 次屏幕传输（含保活）  ·  间隔中位数 {framesTiming.MedianMs:F1} ms" +
                 $"  ·  间隔 P95 {framesTiming.P95Ms:F1} ms  ·  USB 耗时 P95 {framesTiming.WriteP95Ms:F1} ms");

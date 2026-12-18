@@ -11,7 +11,7 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
     private FrameAlarm? _precise;
     private bool _coarseOnly;
     private TimeSpan _interval;
-    private int _windowMs, _slicesLeft;
+    private int _windowMs, _nextWindowMs, _slicesLeft;
     private long _windowStart;
     private TimeSpan _slice;
     private Preferences? _animated, _lastSettings;
@@ -35,14 +35,20 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
         lock (_gate)
         {
             if (_closed) return;
-            if (_origin != origin || _state.Scene != state.Scene || _state.Level != state.Level ||
-                _windowMs != windowMs || interval != _interval) _slicesLeft = 0;
+            bool sameRamp = _origin == origin && _state.Scene == state.Scene &&
+                _state.Level == state.Level && _phase == phase && _interval == interval;
+            if (!sameRamp) _slicesLeft = 0;
             _animated = interval == TimeSpan.Zero ? null : settings;
             _state = state;
             _origin = origin;
             _phase = phase;
             _deadline = deadline ?? Never;
+            _nextWindowMs = windowMs;
+            // A new latency estimate is not a new effect. Finish the current
+            // window without rearming the timer halfway through a ramp.
+            if (sameRamp && _windowMs > 0 && windowMs > 0) return;
             if (interval == _interval && windowMs == _windowMs) return;
+            _slicesLeft = 0;
             _windowMs = windowMs;
             _interval = interval;
             if (_animated == null)
@@ -84,7 +90,16 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
                 double seconds = Stopwatch.GetElapsedTime(_origin, tick).TotalSeconds;
                 var color = _state.ColorAt(seconds);
                 delay = NextDelay(seconds, tick, out bool intermediate);
-                if (!intermediate) _windowColor = color;
+                // On a board the first and last ports are latched at different
+                // times. Target the middle of the transfer, bounded by the next
+                // rule change. Never predict manual commands or blackouts.
+                if (!intermediate)
+                {
+                    double lead = Math.Min(_windowMs * .0005, .060);
+                    _windowColor = lead > 0 && _phase == HeaderPhase.None && color != Rgb.Black &&
+                        tick + (long)(lead * Stopwatch.Frequency) < _deadline
+                        ? _state.ColorAt(seconds + lead) : color;
+                }
                 Send(_animated, color, false, new AnimationSample(_state.Scene.Effect, _windowMs > 0 ? _windowColor : null));
             }
             else _slicesLeft = 0;
@@ -112,6 +127,7 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
                 return delay;
             }
         }
+        _windowMs = _nextWindowMs;
         _windowStart = tick;
         int count = Effects.BreathSlices(_state.Scene, _state.Level, seconds, _interval, _windowMs);
         _slicesLeft = count - 1;

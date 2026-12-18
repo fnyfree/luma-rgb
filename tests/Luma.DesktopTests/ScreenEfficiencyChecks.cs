@@ -49,6 +49,20 @@ internal static class ScreenEfficiencyChecks
             refresh.HoldMilliseconds(2001, 53, true, false) == 0 &&
             refresh.HoldMilliseconds(2001, 58, true, false) == 0,
             "new packets, pausing and unverified panel models never wait for a repeated PM51 frame");
+        ScreenTransfer grouped = new(51, 0, 32);
+        verify(ScreenRefresh.StaticInterval(grouped) == 500 &&
+            ScreenRefresh.StaticInterval(null) == 250 &&
+            ScreenRefresh.StaticInterval(grouped with { Variant = 1 }) == 250 &&
+            ScreenRefresh.StaticInterval(grouped with { Model = 58 }) == 250 &&
+            ScreenRefresh.StaticInterval(grouped with { GroupSize = 1 }) == 250,
+            "only a successful grouped PM51 transfer selects the slower duplicate refresh");
+        verify(default(ScreenRefresh).HoldStill(1, grouped, false) == 0 &&
+            refresh.HoldStill(2001, grouped, true) == 0 &&
+            refresh.HoldStill(2001, grouped, false) == 499 &&
+            refresh.HoldStill(2499, grouped, false) == 1 &&
+            refresh.HoldStill(2500, grouped, false) == 0 &&
+            refresh.HoldStill(2001, null, false) == 0,
+            "changed monitoring pixels go out immediately and idle early wakes cannot extend a still frame");
     }
 
     private static void CheckReadings(Action<bool, string> verify)

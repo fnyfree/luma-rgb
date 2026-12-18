@@ -64,7 +64,7 @@ public static class Effects
         return TimeSpan.FromMilliseconds(Math.Floor(1000 / rate));
     }
 
-    // Sample the ramp in roughly two-level steps, doubling or tripling
+    // Sample the ramp in one- to two-level steps, doubling or tripling
     // the delay around the turns. Keep at least 48 samples per period
     // unless the transport or the existing animation rate caps it.
     public static (TimeSpan Fast, TimeSpan Slow) BreathRange(Scene scene, int level, TimeSpan minimum) =>
@@ -78,7 +78,7 @@ public static class Effects
         double x = Ramp(seconds / period % 1);
         double slope = peak * BreathSlope / period;
         double limit = Math.Min(125, period * 1000 / 48);
-        double step = Math.Clamp(peak / 56.5, 1, 1.83);
+        double step = Math.Clamp(slope / 22, 1, Math.Clamp(peak / 56.5, 1, 1.83));
         double change = Math.Min(x, 1 - x) * 4;
         double stride = Math.Max(minimum.TotalMilliseconds, step * 1000 / Math.Max(1, slope));
         double delay = Math.Min(limit, stride * (change >= .72 ? 1 : change >= .28 ? 2 : 3));
@@ -98,8 +98,18 @@ public static class Effects
         int capacity = Math.Max(1, (int)(windowMs / minimum.TotalMilliseconds));
         // Slow down near each turn. Use whole subdivisions of the board's
         // interval so a fast sample never shifts the next board boundary.
-        double maxStep = peak * BreathSlope * windowMs / (period * 1000 * capacity);
-        int slices = (int)Math.Ceiling(distance / Math.Clamp(maxStep, 2, 3));
+        // Aim for one level on a gentle ramp. A fixed two-level threshold
+        // made a small change in USB latency alternate between 11 and 22 Hz.
+        double slope = peak * BreathSlope / period;
+        double maxStep = slope * windowMs / (1000 * capacity);
+        // Keep the fine subdivisions through the darker half. On the bright
+        // half two levels can cost an entire extra SMBus transaction per LED.
+        // Save that write only when the smaller endpoint is already >= 56
+        // (two levels are then <= 1/28 of the output). Never skip a larger jump.
+        double low = Math.Min(start, end);
+        double target = low >= .54 && low * peak >= 56 ? 2 : Math.Clamp(slope / 22, 1.05, 2);
+        double step = Math.Clamp(maxStep, target, 3);
+        int slices = (int)Math.Ceiling(distance / step);
         // Above a 30 Hz target, add more samples only if the average change
         // would exceed four channel levels. A steep ramp can use every slot.
         int baseline = (int)Math.Ceiling(windowMs * 30d / 1000);

@@ -11,6 +11,8 @@ internal static class ScreenBusChecks
 {
     private sealed class SimulatedBus : IScreenBus
     {
+        internal SimulatedBus(ScreenTransfer? transfer = null) => Transfer = transfer ?? new ScreenTransfer(51, 0, 32);
+        internal readonly ScreenTransfer Transfer;
         internal volatile bool Attached = true, Competing;
         internal int Opens, Active, Writes, MaxActive, OwnerThread;
         internal volatile bool WrongThread;
@@ -29,7 +31,7 @@ internal static class ScreenBusChecks
 
         private sealed class Panel(SimulatedBus bus) : IScreenPanel
         {
-            public byte Model => 51;
+            public byte Model => bus.Transfer.Model;
             public ScreenTransfer? LastTransfer { get; private set; }
             public void Display(byte[] frame, CancellationToken cancellation)
             {
@@ -41,7 +43,7 @@ internal static class ScreenBusChecks
                 if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2)
                     throw new InvalidDataException("Unexpected packet");
                 bus.Black = frame.AsSpan(20).IndexOfAnyExcept((byte)0) == -1;
-                LastTransfer = new(Model, 0, 32);
+                LastTransfer = bus.Transfer;
                 Volatile.Write(ref bus.FirstPixel, BitConverter.ToUInt16(frame, TrccProtocol.Header));
                 Interlocked.Increment(ref bus.Writes);
             }
@@ -85,7 +87,9 @@ internal static class ScreenBusChecks
         await Until("follow black", () => usb.Black && Read().Diagnostic?.State == LogState.Dark);
         int darkRenders = worker.Renders;
         int darkFrames = usb.Writes;
-        await Until("black keep-alive", () => usb.Writes >= darkFrames + 2);
+        int repeats = worker.RepeatedFrames;
+        await Until("black keep-alive", () => usb.Writes >= darkFrames + 2 && worker.RepeatedFrames >= repeats + 2);
+        if (worker.RepeatedFrames > worker.Frames - 2) throw new Exception("First clock or blackout counted as repeat");
         if (!usb.Black || worker.Renders != darkRenders) throw new Exception("Hidden black display rendered pixels");
         worker.Update(request with { LightsOn = false, Options = options with { FollowPower = false } });
         await Until("independent", () => !usb.Black);
@@ -147,6 +151,47 @@ internal static class ScreenBusChecks
             throw new Exception("Unexpected owner lifetime or final packet");
         if (usb.WrongThread || usb.OwnerThread == 0)
             throw new Exception("LCD writes moved across workers during a reconnect or shutdown");
+    }
+
+    // A hidden blackout is woken by every differing request. The first frame goes out at
+    // once; an unchanged one must then keep the deadline of its own keep-alive interval,
+    // 500 ms when grouped and 250 ms on every other path, instead of being resent on
+    // each of those wakes.
+    public static async Task HiddenBlackout()
+    {
+        foreach (var path in new[] { new ScreenTransfer(51, 0, 32), new ScreenTransfer(51, 0, 1), new ScreenTransfer(58, 0, 1) })
+        {
+            var usb = new SimulatedBus(path);
+            ScreenReport report = ScreenReport.Initial;
+            await using var worker = new ScreenRuntime(r => Volatile.Write(ref report, r), usb);
+            var options = new ScreenSettings { Enabled = true, Face = ScreenFace.Clock, Brightness = 0, FollowPower = true };
+            var request = new ScreenRequest(options, "", true, true, false, false, 0, 0, 1);
+            worker.Update(request);
+            var watch = Stopwatch.StartNew();
+            while (Volatile.Read(ref usb.Writes) < 1 || !Volatile.Read(ref report).Connected)
+            {
+                if (watch.ElapsedMilliseconds > 3000) throw new Exception("The blackout never reached the screen.");
+                await Task.Delay(10).ConfigureAwait(false);
+            }
+            int first = Volatile.Read(ref usb.Writes);
+            bool lights = true;
+            // About twenty early wakes inside two keep-alive intervals.
+            while (watch.ElapsedMilliseconds < 1300)
+            {
+                lights = !lights;
+                worker.Update(request with { LightsOn = lights });
+                await Task.Delay(60).ConfigureAwait(false);
+            }
+            int resends = Volatile.Read(ref usb.Writes) - first;
+            ScreenReport Read() => Volatile.Read(ref report);
+            // The 1.3 s hold has room for two 500 ms intervals or five 250 ms ones.
+            int most = 1300 / ScreenRefresh.StaticInterval(path) + 1;
+            if (resends < 1 || resends > most || !usb.Black || Read().Diagnostic?.State != LogState.Dark ||
+                Read().LastTransfer != path)
+                throw new Exception($"{resends} blackout resends for unchanged power toggles on " +
+                    $"PM {path.Model} in groups of {path.GroupSize}.");
+            await worker.CloseAsync(true);
+        }
     }
 
     // A controller wedged inside its driver must not hang the shutdown: the closing wait

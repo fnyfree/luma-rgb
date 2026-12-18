@@ -27,6 +27,7 @@ internal sealed class Tray : IDisposable
         _icon = new ShellIcon();
         _icon.Selected += show;
         _icon.Middle += session.TogglePower;
+        _icon.SessionEnding += session.Flush;
         _icon.Menu += OpenMenu;
         _icon.Recreated += () => { _attempt = 0; Schedule(); };
         _retry.Tick += (_, _) => Restore();

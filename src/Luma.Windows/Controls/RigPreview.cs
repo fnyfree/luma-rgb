@@ -1,7 +1,7 @@
 namespace Luma.Windows.Controls;
 
 /// <summary>Entirely vector-drawn. No external images, network or device-specific artwork.</summary>
-public sealed class RigPreview : FrameworkElement
+public sealed partial class RigPreview : FrameworkElement
 {
     private Rgb _color = Scene.Default.Color;
     public Rgb Color
@@ -9,6 +9,7 @@ public sealed class RigPreview : FrameworkElement
         get => _color;
         set
         {
+            DropLayers();
             if (_color == value) return;
             _color = value;
             // WPF keeps the brushes referenced by the recorded drawing. Changes to
@@ -135,15 +136,26 @@ public sealed class RigPreview : FrameworkElement
     internal void Paint(DrawingContext dc, double width, double height)
     {
         if (width < 1 || height < 1) return;
-        if (_painted != _color) Recolor(_color);
         var bounds = new Rect(0, 0, width, height);
         if (_clip == null || _clip.Rect != bounds)
         {
             _clip = new RectangleGeometry(bounds, 13, 13);
             _clip.Freeze();
         }
+        if (_layers is { Ready: true } layers && layers.Matches(bounds.Size, VisualTreeHelper.GetDpi(this)))
+            layers.Draw(dc, bounds);
+        else
+        {
+            dc.PushClip(_clip);
+            if (_painted != _color) Recolor(_color);
+            DrawVector(dc, width, height);
+            dc.Pop();
+        }
+    }
+
+    private void DrawVector(DrawingContext dc, double width, double height)
+    {
         var a = new Artwork(dc);
-        dc.PushClip(_clip);
         a.Rect(_backdrop, 0, 0, width, height);
         a.Oval(_right, width * .74, height * .49, width * .55, height * .96);
         a.Oval(_top, width * .52, height * .1, width * .43, height);
@@ -153,7 +165,6 @@ public sealed class RigPreview : FrameworkElement
         dc.DrawDrawing(_desk);
         dc.Pop();
         a.Rect(_fade, 0, 0, width * .57, height);
-        dc.Pop();
     }
 
     private void DrawDesk(Artwork a)

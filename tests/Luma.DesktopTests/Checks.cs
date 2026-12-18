@@ -480,6 +480,16 @@ internal static class Checks
         Require(true, "hosted panel sync keeps tray authority, panel intent and no-op resync");
         Task.Run(PanelChecks.Guard).GetAwaiter().GetResult();
         Require(true, "wrong window process and invalid frame sizes are rejected");
+        PanelChecks.Location();
+        Require(true, "an elevated view starts only from a location a standard user can neither own nor alter");
+        Task.Run(PanelChecks.Startup).GetAwaiter().GetResult();
+        Require(true, "startup keeps a verified image pinned and releases late handles after exit or timeout");
+        Task.Run(PanelChecks.Launch).GetAwaiter().GetResult();
+        Require(true, "every elevated view re-judges its location and stays in-process when that can no longer be confirmed");
+        Task.Run(PanelChecks.PendingVerdict).GetAwaiter().GetResult();
+        Require(true, "an exit does not wait for a pending panel verdict, and a verdict that times out falls back once");
+        Task.Run(PanelChecks.LateContinuation).GetAwaiter().GetResult();
+        Require(true, "a verdict acted on only after its budget has ended starts no view and falls back once");
         Task.Run(PanelPreviewChecks.Run).GetAwaiter().GetResult();
         Require(true, "preview reuse, legacy peers, progress, rotation, clearing and backpressure");
         ScreenChecks.Offline(Require);
@@ -491,6 +501,8 @@ internal static class Checks
         Require(true, "screen preview, conflict handoff, unplug, reconnect and final blackout on simulated USB");
         Task.Run(ScreenBusChecks.WedgedExit).GetAwaiter().GetResult();
         Require(true, "a wedged LCD transfer cannot hang the bounded shutdown wait");
+        Task.Run(ScreenBusChecks.HiddenBlackout).GetAwaiter().GetResult();
+        Require(true, "a hidden, unchanged blackout keeps the deadline of its own keep-alive interval across early wakes");
         Theme.Apply(Appearance.Dark);
         Program.WithConnectedDevices(Appearance.Dark, CheckConnectedPanel);
         var settings = new Preferences { Theme = Appearance.Dark, Output = OutputKind.Preview, IdleEnabled = false };

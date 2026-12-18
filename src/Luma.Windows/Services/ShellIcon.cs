@@ -16,7 +16,7 @@ internal sealed class ShellIcon : IDisposable
     private bool _modern;
     internal int LastError { get; private set; }
 
-    internal event Action? Selected, Middle, Recreated;
+    internal event Action? Selected, Middle, Recreated, SessionEnding;
     internal event Action<int, int>? Menu;
 
     internal ShellIcon()
@@ -90,6 +90,9 @@ internal sealed class ShellIcon : IDisposable
 
     private nint Handle(nint hwnd, uint message, nuint w, nint l, nuint id, nuint data)
     {
+        // WM_QUERYENDSESSION reaches this hidden top-level window even when
+        // no panel is open. Save on the owner's own dispatcher before logoff.
+        if (message == 0x0011) SessionEnding?.Invoke();
         if (message == _taskbar && _taskbar != 0) Recreated?.Invoke();
         if (message != Callback) return DefSubclassProc(hwnd, message, w, l);
         var code = (uint)l & 0xffff;

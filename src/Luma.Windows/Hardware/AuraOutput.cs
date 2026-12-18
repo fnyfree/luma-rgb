@@ -10,6 +10,11 @@ internal sealed class AuraOutput : IHeaderOutput
     private readonly AuraLayout _layout;
     private readonly ColorOrder _order;
     private readonly Rgb?[] _previous;
+    private HidWriteWindow? _window;
+    // A desktop check supplies a window over a scripted controller, the only way to
+    // leave a cancelled report pending.
+    private readonly Func<HidWriteWindow>? _newWindow;
+    private bool _serial;
     private byte[]? _initialization;
     private readonly byte[] _packet = new byte[AuraProtocol.Size];
 
@@ -18,9 +23,11 @@ internal sealed class AuraOutput : IHeaderOutput
     private readonly bool _addressable;
     public bool IsAvailable => AuraHid.Enumerate(_addressable).Any(d => d.Compatible && d.Path == _device.Path);
 
-    private AuraOutput(AuraInterface device, Stream io, AuraLayout layout, ColorOrder order, string name)
+    private AuraOutput(AuraInterface device, Stream io, AuraLayout layout, ColorOrder order, string name,
+        Func<HidWriteWindow>? window = null)
     {
         _device = device;
+        _newWindow = window;
         _addressable = AuraProtocol.Addressable(device.Product);
         _io = io;
         _layout = layout;
@@ -61,7 +68,7 @@ internal sealed class AuraOutput : IHeaderOutput
 
     // The stream is owned by this connection, including during a failed or cancelled handshake.
     internal static async Task<AuraOutput> HandshakeAsync(AuraInterface device, string name, Stream io,
-        Preferences settings, CancellationToken ct)
+        Preferences settings, CancellationToken ct, Func<HidWriteWindow>? window = null)
     {
         try
         {
@@ -88,7 +95,7 @@ internal sealed class AuraOutput : IHeaderOutput
             var layout = AuraProtocol.Parse(model, config, settings.HeaderLeds);
             if (addressable && layout.Zones.Any(zone => zone.IsBoard))
                 throw new InvalidDataException("独立 ARGB 接口返回了主板布局，已停止发送。");
-            return new(device, io, layout, settings.Order, name);
+            return new(device, io, layout, settings.Order, name, window);
         }
         catch { io.Dispose(); throw; }
     }
@@ -114,8 +121,39 @@ internal sealed class AuraOutput : IHeaderOutput
             if (_previous[i] == null)
                 await _io.WriteAsync(_addressable ? AuraProtocol.AddressableMode(zone) : AuraProtocol.DirectMode(zone),
                     cancellation).ConfigureAwait(false);
-            for (var offset = 0; offset < zone.LedCount;)
+            int offset = 0;
+            if (!_serial && !_addressable && !zone.IsBoard && zone.LedCount > 40 &&
+                _io is FileStream { IsAsync: true } file)
             {
+                HidWriteWindow.Reclaim();
+                if (HidWriteWindow.HasRoom(header: true))
+                {
+                    // A retired window keeps its pinned buffers for the kernel until every
+                    // stuck operation completes; a later frame needs a fresh one.
+                    if (_window is not { Usable: true })
+                        _window = _newWindow is { } make ? make() : new HidWriteWindow(header: true);
+                    var window = _window;
+                    try { offset = window.StageHeader(file.SafeFileHandle, zone, rgb, cancellation); }
+                    catch (IOException e) when (HidWriteWindow.ReplaysSerially(e.HResult))
+                    {
+                        // An exception filter runs before the group has drained, so the
+                        // window is only judged here. A retired one still has reports in
+                        // flight: nothing may follow them on this connection, and the
+                        // original error is left for the connection reset.
+                        if (!window.Usable) throw;
+                        cancellation.ThrowIfCancellationRequested();
+                        // Nothing of a drained group reached the lights: the final packet is the
+                        // only one that applies the color, so this frame is replayed report by
+                        // report and this connection keeps that path. A refusal proves the
+                        // controller cannot queue reports; one cut short or left pending only
+                        // shows that this group failed. A new connection tries a window again.
+                        _serial = true;
+                    }
+                }
+            }
+            while (offset < zone.LedCount)
+            {
+                cancellation.ThrowIfCancellationRequested();
                 offset += AuraProtocol.Fill(_packet, zone, offset, rgb);
                 await _io.WriteAsync(_packet, cancellation).ConfigureAwait(false);
             }
@@ -124,5 +162,9 @@ internal sealed class AuraOutput : IHeaderOutput
         }
     }
 
-    public void Dispose() => _io.Dispose();
+    public void Dispose()
+    {
+        _window?.Dispose();
+        _io.Dispose();
+    }
 }

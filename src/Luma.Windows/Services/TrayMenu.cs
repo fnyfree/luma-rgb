@@ -86,7 +86,7 @@ internal sealed class TrayMenu : IDisposable
             _menu.Items.Add(timer);
         }
         _menu.Items.Add(new Forms.ToolStripSeparator());
-        _menu.Items.Add(Item("退出", () => Application.Current.Dispatcher.BeginInvoke(_exit)));
+        _menu.Items.Add(Item("退出", () => System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(_exit)));
     }
 
     public void Dispose()
