@@ -44,6 +44,21 @@ internal static class AuraChecks
         check(device.Compatible && !(device with { Usage = 1 }).Compatible &&
             !(device with { OutputSize = 64 }).Compatible && !(device with { Error = 5 }).Compatible,
             "Aura rejects unrelated usage, wrong report length and inaccessible interfaces");
+        var shape = new HidShape(device.UsagePage, device.Usage, device.InputSize, device.OutputSize);
+        int reads = 0;
+        HidShape Probe(string path)
+        {
+            if (path != device.Path) throw new Exception("Unexpected HID collection");
+            reads++;
+            return shape;
+        }
+        check(device.StillPresent(Probe) && (device with { Product = 0x1867 }).StillPresent(Probe) &&
+            !(device with { Product = 0xFFFF }).StillPresent(Probe) && reads == 2,
+            "Aura and addressable health checks only query the original compatible path");
+        check(!device.StillPresent(_ => new(Error: 2)) && !device.StillPresent(_ => shape with { Error = 32 }) &&
+            !device.StillPresent(_ => shape with { Output = 64 }) &&
+            !device.StillPresent(_ => shape with { Page = 0x01 }) && device.StillPresent(Probe),
+            "Aura rechecks unplugged, busy and changed descriptors without caching a fault");
         var firmware = Report(0x02);
         "AULA3-AR32-0309"u8.CopyTo(firmware.AsSpan(2));
         var config = Report(0x30);

@@ -112,6 +112,12 @@ internal static class RigPreviewChecks
                 if (b[3] != 0 || b[(width * 80 + 5) * 4 + 3] != 255 || worstMean > 1.5)
                     throw new Exception($"Breath preview drifted from the original vectors ({worstMean:F3}).");
             }
+            preview.RaiseEvent(new RoutedEventArgs(FrameworkElement.UnloadedEvent));
+            if (preview.UsingLayers || !Pixels(preview).AsSpan().SequenceEqual(Pixels(vector)))
+                throw new Exception("Leaving Home retained breathing layers or lost the current tint.");
+            for (int i = 0; i < 9; ++i)
+                preview.Display(state.ColorAt(i * .12), state, false);
+            if (!preview.UsingLayers) throw new Exception("Returning to Home did not rebuild breathing layers.");
             preview.Display(vector.Color, state, true);
             if (preview.UsingLayers) throw new Exception("Reduced motion kept the animation layers.");
         }

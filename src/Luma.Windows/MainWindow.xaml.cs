@@ -135,7 +135,9 @@ public partial class MainWindow : Window
 
     private void PreviewVisibility()
     {
-        bool active = IsVisible && WindowState != WindowState.Minimized && (IsActive || Session.IsPreviewSession);
+        bool visible = IsVisible && WindowState != WindowState.Minimized;
+        if (!visible && PageHost.Content is HomePage home) home.Preview.DropLayers();
+        bool active = visible && (IsActive || Session.IsPreviewSession);
         Session.SetPreviewVisible(active && HomeLink.IsChecked == true);
         Session.WatchScreen(active && ScreenLink.IsChecked == true);
     }

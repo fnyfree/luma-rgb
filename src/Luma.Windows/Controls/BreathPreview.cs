@@ -1,5 +1,7 @@
-using System.Windows.Media.Imaging;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Windows.Media.Imaging;
 using Vector = System.Numerics.Vector;
 
 namespace Luma.Windows.Controls;
@@ -12,7 +14,7 @@ public sealed partial class RigPreview
     private BreathLayers? _layers;
     internal bool UsingLayers => _layers is { Ready: true };
 
-    private void DropLayers()
+    internal void DropLayers()
     {
         if (UsingLayers) InvalidateVisual();
         _layers = null;
@@ -89,6 +91,7 @@ public sealed partial class RigPreview
 
     // 8-bit fixed-point interpolation. The largest numerator is 65408.
     // Premultiplied alpha keeps rounded edges identical at every light level.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void MixPixels(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b, Span<byte> output, int mix)
     {
         var wa = new Vector<ushort>((ushort)(256 - mix));
@@ -136,7 +139,9 @@ public sealed partial class RigPreview
             {
                 _raster = null;
                 _output = new WriteableBitmap(width, height, dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32, null);
-                _mixed = new byte[pixels.Length];
+                // Reuse complete scan lines within 64 KiB (at least one row).
+                int stride = width * 4;
+                _mixed = new byte[stride * Math.Clamp(65536 / stride, 1, height)];
             }
             _images[_used++] = pixels;
         }
@@ -144,12 +149,35 @@ public sealed partial class RigPreview
         internal void Set(int code)
         {
             if (code == _shown) return;
-            _shown = code;
             int low = 0;
             while (low + 2 < count && _codes[low + 1] <= code) low++;
             int mix = Math.Clamp((code - _codes[low]) * 256 / (_codes[low + 1] - _codes[low]), 0, 256);
-            MixPixels(_images[low], _images[low + 1], _mixed, mix);
-            _output!.WritePixels(new Int32Rect(0, 0, width, height), _mixed!, width * 4, 0);
+            int stride = width * 4;
+            int rows = _mixed!.Length / stride;
+            // Hold one lock for the entire frame so WPF never displays a
+            // mixture of two brightness levels.
+            _output!.Lock();
+            GCHandle pin = default;
+            try
+            {
+                // The Array overload boxes the first byte on each call.
+                // Pin just once for this synchronous update.
+                pin = GCHandle.Alloc(_mixed, GCHandleType.Pinned);
+                var source = pin.AddrOfPinnedObject();
+                for (int y = 0; y < height; y += rows)
+                {
+                    int lines = Math.Min(rows, height - y);
+                    MixPixels(_images[low].AsSpan(y * stride), _images[low + 1].AsSpan(y * stride),
+                        _mixed.AsSpan(0, lines * stride), mix);
+                    _output.WritePixels(new Int32Rect(0, 0, width, lines), source, lines * stride, stride, 0, y);
+                }
+                _shown = code;
+            }
+            finally
+            {
+                if (pin.IsAllocated) pin.Free();
+                _output.Unlock();
+            }
         }
 
         internal void Draw(DrawingContext dc, Rect bounds)

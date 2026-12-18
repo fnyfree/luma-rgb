@@ -65,6 +65,16 @@ internal struct ScreenRefresh
 
     internal readonly int HoldMilliseconds(long now, byte model, bool playing, bool changed) =>
         model == 51 && playing && !changed && now < _due ? (int)Math.Min(PlaybackPoll, _due - now) : 0;
+
+    internal readonly int HoldFrame(long now, byte model, ScreenTransfer? transfer, bool playing, bool dark, bool changed)
+    {
+        if (!playing) return HoldStill(now, transfer, changed);
+        // The editor can play a video while the linked panel is black. Keep the
+        // preview clock running, but refresh the physical black frame as a still.
+        if (dark && StaticInterval(transfer) > KeepAlive)
+            return Math.Min(PlaybackPoll, HoldStill(now, transfer, changed));
+        return HoldMilliseconds(now, model, true, changed);
+    }
 }
 
 /// <summary>One owner for the LCD, independent of the RGB queues. A fresh intent replaces stale work.
@@ -261,15 +271,17 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _sample = default;
             _nextSensor = 0;
             _preview = null;
-            int wait = _panel != null ? ScreenRefresh.StaticInterval(_panel.LastTransfer) : wants ? 1500 : 45000;
+            int delay = wants ? 1500 : 45000;
             if (_panel != null)
             {
-                // A blackout goes out at once when it is new. A hidden one that has not
-                // changed keeps the deadline of its own interval, 250 or 500 ms, instead
-                // of being resent on every early wake, such as each power toggle.
-                int hold = _refresh.HoldBlackout(now, _panel.LastTransfer, _brightness != 0);
-                if (hold == 0) SendBlack();
-                else wait = hold;
+                // Settings notifications also wake this loop. Never postpone
+                // the first blackout or an already scheduled keep-alive.
+                delay = _refresh.HoldBlackout(now, _panel.LastTransfer, _brightness != 0);
+                if (delay == 0)
+                {
+                    SendBlack();
+                    delay = ScreenRefresh.StaticInterval(_panel.LastTransfer);
+                }
             }
             if (_clip != null)
             {
@@ -282,7 +294,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _last = null;
             if (_panel == null) _frame = null;
             Report(label);
-            return wait;
+            return delay;
         }
 
         bool needSamples = opt.Face == ScreenFace.Monitor || opt.Overlay && opt.Face is ScreenFace.Picture or ScreenFace.Motion;
@@ -390,8 +402,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                 TrccProtocol.Encode(_pixels, _frame, opt.Angle, brightness);
                 _brightness = brightness;
             }
-            int hold = playing ? _refresh.HoldMilliseconds(now, _panel.Model, true, changed)
-                : _refresh.HoldStill(now, _panel.LastTransfer, changed);
+            int hold = _refresh.HoldFrame(now, _panel.Model, _panel.LastTransfer, playing, black, changed);
             if (hold == 0)
             {
                 Transfer(_panel, _frame, now, !changed);

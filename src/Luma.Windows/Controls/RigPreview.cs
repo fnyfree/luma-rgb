@@ -42,6 +42,9 @@ public sealed partial class RigPreview : FrameworkElement
 
     public RigPreview()
     {
+        // Navigation retains the Home page. Release its animation buffers
+        // until the preview is actually shown again.
+        Unloaded += (_, _) => DropLayers();
         _backdrop = Blend(p => p.Base, _ => new Rgb(11, 16, 30), 5);
         _right = Glow(Primary, 90);
         _top = Glow(Accent, 51);

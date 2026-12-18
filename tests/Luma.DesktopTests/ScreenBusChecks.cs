@@ -91,6 +91,21 @@ internal static class ScreenBusChecks
         await Until("black keep-alive", () => usb.Writes >= darkFrames + 2 && worker.RepeatedFrames >= repeats + 2);
         if (worker.RepeatedFrames > worker.Frames - 2) throw new Exception("First clock or blackout counted as repeat");
         if (!usb.Black || worker.Renders != darkRenders) throw new Exception("Hidden black display rendered pixels");
+        // Each Observe transition is confirmed by its published preview. The
+        // live panel must stay black, even though the editor needs the clock.
+        var dark = request with { LightsOn = false };
+        var start = Stopwatch.GetTimestamp();
+        int beforeEdits = usb.Writes;
+        for (int i = 0; i < 3; i++)
+        {
+            worker.Update(dark with { Observe = true });
+            await Until("dark preview", () => Read().Preview != null);
+            worker.Update(dark);
+            await Until("hidden again", () => Read().Preview == null);
+        }
+        // Allow one frame already due on entry and any subsequent deadlines.
+        if (!usb.Black || usb.Writes - beforeEdits > 1 + Stopwatch.GetElapsedTime(start).TotalMilliseconds / 500)
+            throw new Exception("Editing a dark screen sent extra USB frames.");
         worker.Update(request with { LightsOn = false, Options = options with { FollowPower = false } });
         await Until("independent", () => !usb.Black);
         usb.Competing = true;

@@ -21,6 +21,11 @@ internal static class Program
     {
         try
         {
+            if (args is ["--aura-poll-profile"])
+            {
+                Performance.ComparePolling();
+                return 0;
+            }
             if (args.Contains("--inspect-adapters"))
             {
                 // Manual release check. OS metadata and a file digest only.

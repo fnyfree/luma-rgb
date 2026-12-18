@@ -63,6 +63,33 @@ internal static class ScreenEfficiencyChecks
             refresh.HoldStill(2500, grouped, false) == 0 &&
             refresh.HoldStill(2001, null, false) == 0,
             "changed monitoring pixels go out immediately and idle early wakes cannot extend a still frame");
+        var blackFrames = new List<int>();
+        var physical = new ScreenRefresh();
+        for (int t = 0; t <= 2000; t += 125)
+        {
+            int hold = physical.HoldFrame(t, 51, grouped, true, true, t == 0);
+            if (hold == 0)
+            {
+                blackFrames.Add(t);
+                physical.Sent(t);
+            }
+            else if (hold != 125) throw new Exception("A black screen slowed the video preview.");
+        }
+        verify(blackFrames.SequenceEqual([0, 500, 1000, 1500, 2000]) &&
+            physical.HoldFrame(2001, 51, grouped, true, false, true) == 0 &&
+            physical.HoldFrame(2001, 51, grouped, true, true, true) == 0 &&
+            physical.HoldFrame(2250, 51, grouped with { GroupSize = 1 }, true, true, false) == 0 &&
+            physical.HoldFrame(2250, 51, grouped, true, false, false) == 0,
+            "black PM51 keeps the 125 ms editor ticks, halves repeats and sends power changes immediately");
+        var events = new List<int>();
+        var hidden = new ScreenRefresh();
+        for (int t = 0; t <= 1000; t += 10)
+        {
+            int hold = hidden.HoldStill(t, grouped, t == 0);
+            if (hold == 0) { events.Add(t); hidden.Sent(t); }
+            else if (hold != 500 - t % 500) throw new Exception("Black refresh deadline drifted.");
+        }
+        verify(events.SequenceEqual([0, 500, 1000]), "repeated settings wakes share a single black-frame deadline");
     }
 
     private static void CheckReadings(Action<bool, string> verify)

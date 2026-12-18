@@ -85,7 +85,7 @@ internal static class TrccChecks
                 new Random(5302 + angle).NextBytes(pixels);
                 var frame = new byte[TrccProtocol.FrameBytes];
                 var expected = new byte[TrccProtocol.PayloadBytes];
-                foreach (int level in new[] { 100, 1, 25, 33, 50, 88, 99, 0 })
+                for (int level = 0; level <= 100; level++)
                 {
                     TrccProtocol.Encode(pixels, frame, angle, level);
                     for (int y = 0; y < h; y++)

@@ -1,4 +1,8 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Luma.Core.Hardware;
 
@@ -63,6 +67,11 @@ public static class TrccProtocol
         var (width, height) = Canvas(angle);
         BeginFrame(frame);
         if (brightness == 0) { frame.Slice(Header, PayloadBytes).Clear(); return; }
+        if (Avx2.IsSupported)
+        {
+            PackTiles(bgra, MemoryMarshal.Cast<byte, ushort>(frame.Slice(Header, PayloadBytes)), angle, brightness);
+            return;
+        }
 
         // Brightness is constant across the frame. Round each possible input once,
         // then look up its contribution to RGB565 without rounding the output again.
@@ -98,5 +107,81 @@ public static class TrccProtocol
                 p += 2;
             }
         }
+    }
+
+    // Eight BGRA pixels in, eight RGB565 pixels out. 5243 is ceil(2^19 / 100).
+    // For n = channel * brightness + 50 <= 25550 the reciprocal error is
+    // below .006, smaller than the .01 minimum distance to the next integer.
+    // The high product retains three fractional bits for the channel masks.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ushort> PackEight(ReadOnlySpan<byte> bytes, Vector256<ushort> scale)
+    {
+        var source = MemoryMarshal.Read<Vector256<ushort>>(bytes);
+        var half = Vector256.Create((ushort)50);
+        var reciprocal = Vector256.Create((ushort)5243);
+        var br = Avx2.MultiplyHigh((source & Vector256.Create((ushort)255)) * scale + half, reciprocal).AsUInt32();
+        var ga = Avx2.MultiplyHigh((source >> 8) * scale + half, reciprocal).AsUInt32();
+        var packed = ((br >> 6) & Vector256.Create(31u)) |
+            (ga & Vector256.Create(0x07E0u)) | ((br >> 11) & Vector256.Create(0xF800u));
+        return Vector128.Narrow(packed.GetLower(), packed.GetUpper());
+    }
+
+    // One call already processes the whole screen. Avoid running the first
+    // few seconds of playback with the unoptimized tier of this loop.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PackTiles(ReadOnlySpan<byte> pixels, Span<ushort> output, int angle, int brightness)
+    {
+        var scale = Vector256.Create((ushort)brightness);
+        if (angle is 90 or 270)
+        {
+            for (int i = 0; i < output.Length; i += 8)
+            {
+                var row = PackEight(pixels[(i * 4)..], scale);
+                if (angle == 90) row.CopyTo(output[i..]);
+                else Vector128.Shuffle(row, Vector128.Create((ushort)7, 6, 5, 4, 3, 2, 1, 0))
+                    .CopyTo(output[(output.Length - i - 8)..]);
+            }
+            return;
+        }
+
+        // Both panel dimensions are multiples of eight. Transpose in registers
+        // instead of walking a 1280-byte stride for every individual pixel.
+        int direction = angle == 0 ? -1 : 1;
+        int stride = direction * Width * 4;
+        int step = -direction * Height;
+        for (int y = 0; y < Height; y += 8)
+        {
+            int start = (angle == 0 ? Height - 1 - y : y) * Width * 4;
+            int dest = (angle == 0 ? 0 : (Width - 1) * Height) + y;
+            for (int x = 0; x < Width; x += 8, start += 32, dest += step * 8)
+            {
+                var r0 = PackEight(pixels[start..], scale);
+                var r1 = PackEight(pixels[(start + stride)..], scale);
+                var r2 = PackEight(pixels[(start + stride * 2)..], scale);
+                var r3 = PackEight(pixels[(start + stride * 3)..], scale);
+                var r4 = PackEight(pixels[(start + stride * 4)..], scale);
+                var r5 = PackEight(pixels[(start + stride * 5)..], scale);
+                var r6 = PackEight(pixels[(start + stride * 6)..], scale);
+                var r7 = PackEight(pixels[(start + stride * 7)..], scale);
+                Columns(Sse2.UnpackLow(r0, r1), Sse2.UnpackLow(r2, r3),
+                    Sse2.UnpackLow(r4, r5), Sse2.UnpackLow(r6, r7), output, dest, step);
+                Columns(Sse2.UnpackHigh(r0, r1), Sse2.UnpackHigh(r2, r3),
+                    Sse2.UnpackHigh(r4, r5), Sse2.UnpackHigh(r6, r7), output, dest + step * 4, step);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Columns(Vector128<ushort> a, Vector128<ushort> b, Vector128<ushort> c,
+        Vector128<ushort> d, Span<ushort> output, int offset, int step)
+    {
+        var left = Sse2.UnpackLow(a.AsUInt32(), b.AsUInt32()).AsUInt64();
+        var right = Sse2.UnpackLow(c.AsUInt32(), d.AsUInt32()).AsUInt64();
+        Sse2.UnpackLow(left, right).AsUInt16().CopyTo(output[offset..]);
+        Sse2.UnpackHigh(left, right).AsUInt16().CopyTo(output[(offset + step)..]);
+        left = Sse2.UnpackHigh(a.AsUInt32(), b.AsUInt32()).AsUInt64();
+        right = Sse2.UnpackHigh(c.AsUInt32(), d.AsUInt32()).AsUInt64();
+        Sse2.UnpackLow(left, right).AsUInt16().CopyTo(output[(offset + step * 2)..]);
+        Sse2.UnpackHigh(left, right).AsUInt16().CopyTo(output[(offset + step * 3)..]);
     }
 }

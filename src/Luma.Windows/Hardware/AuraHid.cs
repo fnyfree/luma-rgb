@@ -11,6 +11,10 @@ internal sealed record AuraInterface(string Path, ushort Product, ushort UsagePa
 {
     internal bool Compatible => (AuraProtocol.Supported(Product) || AuraProtocol.Addressable(Product)) &&
         HidProfile.Aura.Matches(new HidShape(UsagePage, Usage, InputSize, OutputSize, Error: Error));
+
+    // A connected writer already has the exact interface path. Probe that path
+    // afresh so removal or a descriptor change still triggers full rediscovery.
+    internal bool StillPresent(Func<string, HidShape> read) => Compatible && HidProfile.Aura.Matches(read(Path));
 }
 
 internal static class AuraHid

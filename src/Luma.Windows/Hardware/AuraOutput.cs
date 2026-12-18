@@ -21,7 +21,7 @@ internal sealed class AuraOutput : IHeaderOutput
     public IReadOnlyList<LightDevice> Devices { get; }
     public string Description { get; }
     private readonly bool _addressable;
-    public bool IsAvailable => AuraHid.Enumerate(_addressable).Any(d => d.Compatible && d.Path == _device.Path);
+    public bool IsAvailable => _device.StillPresent(AuraHid.Shape);
 
     private AuraOutput(AuraInterface device, Stream io, AuraLayout layout, ColorOrder order, string name,
         Func<HidWriteWindow>? window = null)
