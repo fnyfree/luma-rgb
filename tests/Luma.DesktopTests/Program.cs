@@ -21,6 +21,14 @@ internal static class Program
     {
         try
         {
+            // Exclusive mode. Never fall through to a physical probe or panel suite.
+            if (args.Any(a => a.StartsWith("--virtual-rig", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (args is not ["--virtual-rig"])
+                    throw new ArgumentException("Run --virtual-rig alone.");
+                VirtualRig.Run();
+                return 0;
+            }
             if (args is ["--aura-poll-profile"])
             {
                 Performance.ComparePolling();

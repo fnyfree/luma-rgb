@@ -174,9 +174,11 @@ function Add-LumaSource([string] $Folder) {
             if ($item.Name -notin 'obj','bin','.vs','.git','.tools','artifacts','dist') { Add-LumaSource $item.FullName }
             continue
         }
-        if ($item.Extension -notin '.cs','.xaml','.csproj','.manifest','.ico','.md','.png','.json',
-            '.hex','.txt','.ps1','.yml','.yaml') { continue }
         $key = [Path]::GetRelativePath($root, $item.FullName).Replace('\', '/')
+        # Include only the empty virtual replay template, never generated HTML reports.
+        if ($key -cne 'tests/Luma.DesktopTests/VirtualRig.html' -and
+            $item.Extension -notin '.cs','.xaml','.csproj','.manifest','.ico','.md','.png','.json',
+            '.hex','.txt','.ps1','.yml','.yaml') { continue }
         $source[$key] = $item.FullName
     }
 }

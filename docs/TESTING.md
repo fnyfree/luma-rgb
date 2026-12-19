@@ -20,6 +20,30 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package
 
 也可在安装了 .NET 10 SDK 的其他平台单独运行 `dotnet run --project tests/Luma.Tests -c Release`。桌面组件仅面向 Windows。
 
+## 虚拟整机与离线回放
+
+只想看灯效时，使用桌面测试程序的 `--virtual-rig`。该入口独占命令行，和任何其他选项组合都会直接退出。无需启动 Luma、授权管理员、连接设备或安装驱动。整个过程约 90 秒。
+
+在仓库根目录完成 Release 构建后运行以下命令。
+
+```powershell
+$test = '.\tests\Luma.DesktopTests\bin\Release\net10.0-windows10.0.26100.0\Luma.DesktopTests.dll'
+$budget = Join-Path $HOME '.codex/worker-budget/run.ps1'
+if (Test-Path -LiteralPath $budget) {
+    $env:DOTNET_PROCESSOR_COUNT = '2'
+    pwsh -NoProfile -File $budget 8 dotnet $test --virtual-rig
+} else {
+    dotnet $test --virtual-rig
+}
+```
+
+测试通过后打开 `artifacts/virtual-rig/replay.html`。所有画面和曲线都内嵌在单个文件里，可以离线拖动、暂停或减速。相邻的 `trace.json` 保存各灯区的毫秒时间戳与 RGB 值、屏幕帧和分阶段的统计。下一次成功运行会更新这两个文件。
+
+- 测试使用正式的会话、自动化、输出时钟、队列、水冷屏播放与编码逻辑。灯光接收端在内存中检查 Aura、ENE 和七彩虹的颜色数据。主板每次模拟写入至少等待 70 毫秒，内存至少 8 毫秒，显卡和屏幕不附加等待。三个 ARGB 口都按 120 颗处理，风扇显示第 3 口的数据。独立灯珠、真实控制器握手和总线竞争不在模拟范围内。
+- 水冷屏使用模拟读数和本地生成的 16 帧循环片段。回放从收到的 RGB565 数据还原，熄屏预览阶段显示实际送给虚拟设备的黑帧。配置和原始帧仅写入本次测试的独立临时目录，结束后清理。
+- 覆盖启动关灯、常亮、离席与恢复、定时关灯、两档呼吸、动画、黑屏预览、屏幕重连、睡眠定时和退出。黑屏检查会核对稳定采样段内的所有灯区变色记录与全部屏幕帧。
+- 统计包含模拟等待、记录和测试运行时的成本。CPU 按单核计算，工作集与私有提交是阶段末的快照。真实灯珠是否闪动、驱动负载和装机后的资源占用需另行测量。
+
 ## 验证覆盖
 
 - 华硕独立 ARGB 回放对四个产品编号分别验证独立模式命令、跨包色序、单口熄灭、关灯与重复色值跳过。主板接口、其他产品、用途不匹配或混入固定 RGB 灯区时不得发出颜色。Windows 动态照明在直连前释放相应的接口，其他厂商仍可继续工作。

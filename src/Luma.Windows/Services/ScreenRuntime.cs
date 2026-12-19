@@ -86,7 +86,6 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     private readonly Action<ScreenReport> _notify;
     private readonly Task _pump;
     private readonly Playback _playback = new();
-    private readonly ScreenSensors _sensors = new();
     private readonly ScreenRenderer.Background _background = new();
     private ScreenRefresh _refresh;
     private volatile ScreenRequest? _pending;
@@ -206,7 +205,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             ReleasePanel();
             CloseClip();
             _background.Dispose();
-            _sensors.Dispose();
+            _bus.ReleaseSensors();
         }
     }
 
@@ -267,7 +266,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         {
             _loop = null;
             _background.Clear();
-            _sensors.Dispose();
+            _bus.ReleaseSensors();
             _sample = default;
             _nextSensor = 0;
             _preview = null;
@@ -300,13 +299,13 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         bool needSamples = opt.Face == ScreenFace.Monitor || opt.Overlay && opt.Face is ScreenFace.Picture or ScreenFace.Motion;
         if (!needSamples)
         {
-            _sensors.Dispose();
+            _bus.ReleaseSensors();
             _sample = default;
             _nextSensor = 0;
         }
         else if (now >= _nextSensor || _last?.UpdateSeconds != opt.UpdateSeconds)
         {
-            _sample = _sensors.Read();
+            _sample = _bus.ReadSensors();
             _nextSensor = now + opt.UpdateSeconds * 1000L;
         }
 

@@ -109,6 +109,12 @@ internal sealed partial class Session : IAsyncDisposable
                 }
                 _screen = new ScreenRuntime(PostScreenReport);
             }
+            else if (factory is IScreenBus bus)
+            {
+                // A supplied transport can model both queues, including power
+                // changes and shutdown. It never starts the hardware engine.
+                _screen = new ScreenRuntime(PostScreenReport, bus);
+            }
         }
         _heartbeat.Interval = TimeSpan.FromSeconds(1);
         _heartbeat.Tick += (_, _) => Tick();

@@ -19,10 +19,16 @@ internal interface IScreenBus
     bool Present();
     bool Busy();
     IScreenPanel Connect(CancellationToken token);
+    // Test buses must never fall through to installed monitoring software or NVML.
+    MonitorSample ReadSensors() => default;
+    void ReleaseSensors() { }
 }
 
 internal sealed class ScreenBus : IScreenBus
 {
+    private readonly ScreenSensors _sensors = new();
+    public MonitorSample ReadSensors() => _sensors.Read();
+    public void ReleaseSensors() => _sensors.Dispose();
     public bool Present() => CoolerHid.Find() != null;
     public bool Busy() => CoolerHid.OtherApp();
     public IScreenPanel Connect(CancellationToken token) => CoolerHid.Open(token);

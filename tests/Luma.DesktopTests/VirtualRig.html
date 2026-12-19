@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Luma RGB · 虚拟设备回放</title>
+<style>
+:root{color-scheme:dark;--ink:#f2f6ff;--dim:#a3b3c6;--mint:#8ce7c6;--line:#2c3746;--box:#171e29}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at 15% -20%,#1e3348,transparent 55%),#0d121b;color:var(--ink);font:15px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1110px;margin:auto;padding:26px 24px 48px}
+header,.row,.player,.device,.stat{display:flex;align-items:center;justify-content:space-between;gap:12px}
+b{font-weight:600}small,.muted,footer{color:var(--dim);font-size:13px}
+header span{padding:4px 12px;border-radius:20px;background:#183b37;color:var(--mint);font-size:13px}
+h1{font-size:28px;line-height:1.3;margin:16px 0 4px}h2{font-size:16px;margin:0}
+button,select{font:inherit;font-size:14px;background:#232d3a;color:inherit;border:1px solid #364251;border-radius:8px;padding:7px 12px;cursor:pointer}
+button:hover,select:hover{border-color:var(--mint)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #9ce6ff;outline-offset:2px}
+#play{background:var(--mint);color:#12372d;font-weight:650;min-width:80px}
+#cases{display:flex;flex-wrap:wrap;gap:6px;margin:16px 0}
+#cases button{font-size:13px;padding:5px 10px}
+#cases [aria-pressed=true]{background:#1b3c38;border-color:#73d7b6;color:#acffe2}
+.grid{display:grid;grid-template-columns:1.37fr 1fr;gap:14px}
+section{background:var(--box);border:1px solid var(--line);border-radius:16px;padding:18px 20px}
+#case{display:grid;grid-template-columns:1fr 23%;gap:7%;padding:24px 7%;margin:16px 0 10px;background:linear-gradient(120deg,#111925,#0b1018);border:2px solid #303c4c;box-shadow:inset 0 0 0 5px #0f151f;border-radius:14px}
+#board{display:grid;grid-template-columns:1fr 8% 8%;align-content:center;gap:14px 5%;min-width:0}
+#lcd{width:100%;aspect-ratio:4/3;background:#000;display:block;border-radius:10px;outline:4px solid #273240}
+.light{background:var(--c,#000);box-shadow:0 0 16px var(--c,#000);outline:1px solid #334053;border-radius:4px}
+.ram{margin:5px 0;background:repeating-linear-gradient(to bottom,transparent 0 calc(12.5% - 2px),#161d28 calc(12.5% - 2px) 12.5%),var(--c,#000)}
+.strip,#gpu{grid-column:1/-1;height:7px}
+#gpu{margin:6px 0;height:38px;background:#212c39;box-shadow:inset 0 -6px var(--c,#000);padding:4px 12px;font-size:13px;font-weight:bold;letter-spacing:2px;color:#b0bfce}
+#fans{display:grid;gap:10px;align-content:space-evenly}
+.fan{width:100%;max-width:100px;aspect-ratio:1;border-radius:50%;border:5px solid var(--c,#000);background:radial-gradient(circle,#253142 0 18%,transparent 19%),repeating-conic-gradient(#1e2936 0deg 23deg,#121923 24deg 40deg);box-shadow:0 0 14px var(--c,#000),inset 0 0 12px var(--c,#000)}
+.device{padding:9px 0;border-bottom:1px solid var(--line);font-size:14px}
+.device:last-child{border:0}.device b{width:68px}.device code{color:#ccd7e8}
+.meter{flex:1;height:10px;border-radius:4px;background:#0e141d;overflow:hidden}
+.meter i{display:block;height:100%;background:var(--c)}
+.player{margin:16px 0}input[type=range]{flex:1;min-width:40px;cursor:pointer;accent-color:var(--mint);touch-action:pan-y}
+#time{min-width:110px;text-align:center;font:14px Consolas,monospace}
+#plot{position:relative;height:128px;margin:14px 0;cursor:crosshair}
+svg{width:100%;height:100%;background:#0d151f;border-radius:8px;display:block}
+#cursor{position:absolute;top:0;bottom:0;width:1px;background:#eef5ff;pointer-events:none}
+#legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);margin:16px 0 10px;gap:10px}
+.stat{background:#101721;border-radius:9px;flex-direction:column;align-items:start;gap:3px;padding:11px 15px}
+.stat b{font-size:19px}
+footer{margin:14px 2px 0}p{margin:6px 0}
+@media(max-width:790px){main{padding:16px 12px 30px}.grid{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}section{padding:14px}.player{flex-wrap:wrap}.player input{order:4;flex-basis:100%}#case{padding:19px}#board{gap:10px 5%}.row{flex-wrap:wrap}#time{font-size:13px}}
+</style>
+<main>
+<header><b>Luma RGB　/　虚拟测试台</b><span>本地回放 · 只读</span></header>
+<h1>七个灯区与水冷屏</h1>
+<div class="muted">选择场景，拖动时间轴或放慢回放。页面不会连接任何硬件。</div>
+<nav id="cases" aria-label="测试场景"></nav>
+<div class="grid">
+<section>
+<div class="row"><h2 id="scene">回放</h2><small id="panel"></small></div>
+<div id="case" aria-label="虚拟机箱">
+ <div id="board"><div class="strip light" id="top"></div><img id="lcd" alt="从 RGB565 帧还原的屏幕">
+ <div class="ram light" id="ram1"></div><div class="ram light" id="ram2"></div>
+ <div class="light" id="gpu">GPU</div><div class="strip light" id="bottom"></div></div>
+ <div id="fans"><div class="fan"></div><div class="fan"></div><div class="fan"></div></div>
+</div>
+<small>上灯带接 1 号口，下灯带接 2 号口，右侧三只风扇接 3 号口。屏幕读数为模拟值。</small>
+</section>
+<section>
+<div class="row"><h2>灯区输出</h2><small>亮度条 · RGB 值</small></div>
+<div id="devices"></div>
+<small>条长按本次测试的最大绿色值 102 归一化。机箱示意图放大暗部，右侧数值保留原始颜色。</small>
+</section>
+</div>
+<section style="margin-top:14px">
+<div class="player"><button id="play">播放</button><input type="range" min="0" value="0" step="1" id="seek" aria-label="全程时间轴">
+<output id="time"></output><select id="speed" aria-label="播放速度"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select></div>
+<div class="row"><h2>绿通道变化</h2><small id="window"></small></div>
+<div id="plot"><svg viewBox="0 0 1000 128" preserveAspectRatio="none" role="img" aria-label="风扇、内存和显卡的阶梯曲线"></svg><div id="cursor"></div></div>
+<div id="legend"></div>
+<div class="stats" id="stats"></div>
+<small id="notes"></small>
+</section>
+<footer>
+<p id="details"></p>
+<p>CPU 以单个逻辑核心为 100%。工作集为阶段结束时的进程占用，含共享页面。测量包括仿真和记录开销，不含真实 USB、SMBus、驱动与灯珠响应。短时采样可能显示 0%。</p>
+<p>间隔 P95 取呼吸过渡区内相邻两次不同颜色的完成时间差，前后绿色值都在 24–86 之间。回放按记录保持每个色阶，屏幕刷新率会影响肉眼所见。</p>
+</footer>
+</main>
+<script>
+"use strict";
+const data=/*RIG_DATA*/;
+const $=id=>document.getElementById(id);
+const {stages,zones,screen:panel,images,gaps}=data;
+const end=stages.at(-1).end;
+const palette=["#8ce7c6","#ffbd83","#9ebaff"], lines=[3,4,6];
+$("details").textContent="软件仿真  ·  主板每次写入至少 "+data.boardDelay+" ms，内存至少 "+data.ramDelay+" ms，显卡和屏幕未另加延迟。三个灯口各 120 颗，两条内存各 8 颗。";
+const ui=zones.map(zone=>{
+  const row=document.createElement("div");
+  row.className="device";
+  row.innerHTML="<b>"+zone.name+"</b><div class='meter'><i></i></div><code></code>";
+  $("devices").append(row);
+  return [row.querySelector("i"),row.querySelector("code")];
+});
+const lights=["case","top","bottom","fans","ram1","ram2","gpu"].map($);
+const buttons=stages.map((s,index)=>{
+  const b=document.createElement("button");
+  b.textContent=s.name;
+  b.onclick=()=>{stop(); show(s.sample)};
+  $("cases").append(b);
+  return b;
+});
+function at(trace,t){
+  let lo=0,hi=trace.length;
+  while(lo<hi){
+    const mid=(lo+hi)>>1;
+    if(trace[mid][0]<=t) lo=mid+1;
+    else hi=mid;
+  }
+  return trace[lo-1];
+}
+let pos=0,current=-1,until=0,lastImage=-1,ticket=null,then=0;
+function select(i){
+  current=i;
+  const s=stages[i];
+  until=stages[i+1]?.start??end;
+  buttons.forEach((b,n)=>b.setAttribute("aria-pressed",String(n===i)));
+  $("scene").textContent=s.name;
+  $("window").textContent=(s.start/1000).toFixed(1)+" – "+(until/1000).toFixed(1)+" 秒 · 点击曲线定位";
+  let chart=[26,64,102].map(y=>'<path d="M0 '+y+' H1000" stroke="#263545"/>').join("");
+  let legend="";
+  lines.forEach((k,n)=>{
+    const zone=zones[k],point=at(zone.frames,s.start);
+    const y=g=>116-g;
+    let d="M0 "+y(point?.[2]??0);
+    for(const [t,r,g] of zone.frames){
+      if(t<=s.start || t>until) continue;
+      d+=" H"+((t-s.start)*1000/(until-s.start)).toFixed(2)+" V"+y(g);
+    }
+    chart+='<path d="'+d+' H1000" fill="none" stroke="'+palette[n]+'" stroke-width="'+(3-n*.8)+'" vector-effect="non-scaling-stroke"/>';
+    const measured=gaps.find(r=>r.stage===s.name&&r.zone===zone.name);
+    legend+='<span style="color:'+palette[n]+'">● '+(n===0?"风扇口":zone.name)+
+      (measured?"　P95 "+measured.p95+" ms　最大 "+measured.max+" ms":"")+"</span>";
+  });
+  $("plot").querySelector("svg").innerHTML=chart;
+  $("legend").innerHTML=legend;
+  const seconds=(s.end-s.sample)/1000;
+  $("stats").innerHTML=[["单核 CPU",s.core.toFixed(2)+"%"],["工作集",s.workingMiB.toFixed(1)+" MiB"],
+    ["私有提交",s.privateMiB.toFixed(1)+" MiB"],["屏幕发送",(s.frames/seconds).toFixed(1)+" 帧/秒"]]
+    .map(v=>"<div class='stat'><small>"+v[0]+"</small><b>"+v[1]+"</b></div>").join("");
+  $("notes").textContent="本阶段稳定采样 "+seconds.toFixed(1)+" 秒，传感器更新 "+s.reads+" 次，屏幕发送 "+s.frames+" 帧，其中 "+s.repeats+" 帧重复。"+
+    (s.previews?" 编辑器预览更新 "+s.previews+" 次，虚拟屏幕保持黑色。":"");
+}
+function show(t){
+  pos=Math.min(end,Math.max(0,t));
+  const i=Math.max(0,stages.findLastIndex(s=>s.start<=pos));
+  if(i!==current) select(i);
+  const pct=Math.max(0,Math.min(1,(pos-stages[i].start)/(until-stages[i].start)));
+  $("cursor").style.left=pct*100+"%";
+  $("seek").value=String(Math.round(pos));
+  $("time").textContent=(pos/1000).toFixed(2)+" / "+(end/1000).toFixed(1)+" s";
+  const index=at(panel,pos)?.[1]??panel[0][1];
+  if(lastImage!==index){
+    $("lcd").src="data:image/png;base64,"+images[index];
+    lastImage=index;
+  }
+  $("panel").textContent=index===panel[0][1]?"屏幕已熄灭":"水冷屏 · 320 × 240";
+  zones.forEach((zone,k)=>{
+    const [,r,g,b]=at(zone.frames,pos)??[0,0,0,0];
+    const color="rgb("+[r,g,b].map(v=>Math.min(255,Math.round(v*2.5))).join(",")+")";
+    if(k===0) lights[k].style.borderColor=g?color:"#303c4c";
+    else lights[k].style.setProperty("--c",color);
+    const [meter,value]=ui[k];
+    meter.style.setProperty("--c",color);
+    meter.style.width=Math.min(100,g*100/102)+"%";
+    value.textContent=[r,g,b].map(v=>String(v).padStart(3,"0")).join(" ");
+  });
+}
+function stop(){
+  if(ticket!==null) cancelAnimationFrame(ticket);
+  ticket=null;
+  $("play").textContent="播放";
+}
+function tick(now){
+  const delta=now-then;then=now;
+  show(pos+Math.max(0,delta)*Number($("speed").value));
+  if(pos>=end) stop();else ticket=requestAnimationFrame(tick);
+}
+$("play").onclick=()=>{
+  if(ticket!==null){stop();return}
+  if(pos>=end) show(0);
+  $("play").textContent="暂停";
+  then=performance.now();ticket=requestAnimationFrame(tick);
+};
+$("seek").max=String(end);
+$("seek").oninput=e=>{stop();show(Number(e.target.value))};
+$("plot").onclick=e=>{
+  const box=$("plot").getBoundingClientRect(),begin=stages[current].start;
+  stop();show(begin+(e.clientX-box.left)/box.width*(until-begin));
+};
+document.addEventListener("visibilitychange",()=>{if(document.hidden)stop()});
+show(stages.find(s=>s.breath).sample+2200);
+</script>
+</html>

@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../../src/Luma.Windows/Luma.Windows.csproj" />
     <Compile Include="../Luma.Tests/SdkFixtures.cs" Link="SdkFixtures.cs" />
+    <None Update="VirtualRig.html" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
