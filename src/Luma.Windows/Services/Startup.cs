@@ -223,6 +223,16 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
         return xml.ToString(SaveOptions.DisableFormatting);
     }
 
+    // Schedule.Service can keep the principal SID but canonicalize just the
+    // logon trigger to DOMAIN\user on registration. Never look up names from XML.
+    private static bool OwnTrigger(string? value, string sid)
+    {
+        if (value == sid) return true;
+        if (string.IsNullOrEmpty(value) || !value.Contains('\\')) return false;
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.User?.Value == sid && string.Equals(value, identity.Name, StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static bool Matches(string xml, string sid, string file)
     {
         using var reader = XmlReader.Create(new StringReader(xml),
@@ -235,7 +245,7 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
         return root.Name == n + "Task" && root.Element(n + "RegistrationInfo")?.Element(n + "Source")?.Value == Owner &&
             principal is [var user] && user.Name == n + "Principal" && user.Element(n + "UserId")?.Value == sid &&
             user.Element(n + "LogonType")?.Value == "InteractiveToken" && user.Element(n + "RunLevel")?.Value == "HighestAvailable" &&
-            triggers is [var trigger] && trigger.Name == n + "LogonTrigger" && trigger.Element(n + "UserId")?.Value == sid &&
+            triggers is [var trigger] && trigger.Name == n + "LogonTrigger" && OwnTrigger(trigger.Element(n + "UserId")?.Value, sid) &&
             trigger.Element(n + "Enabled")?.Value is null or "true" && trigger.Element(n + "Repetition") == null &&
             trigger.Element(n + "EndBoundary") == null &&
             action is [var exec] && exec.Name == n + "Exec" && exec.Element(n + "Arguments")?.Value == "--tray" &&

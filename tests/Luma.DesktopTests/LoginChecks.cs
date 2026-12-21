@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Xml.Linq;
 using Luma.Windows.Services;
 
 namespace Luma.DesktopTests;
@@ -122,6 +123,48 @@ internal static class LoginChecks
             !WindowsLogin.Matches(xml.Replace("</LogonTrigger>", "<Repetition/></LogonTrigger>"), sid, File) &&
             !WindowsLogin.Matches(xml.Replace("</Actions>", "<Exec/></Actions>"), sid, File),
             "task identity includes the logon user, interactive token, fixed executable, arguments and single action");
+
+        using var current = WindowsIdentity.GetCurrent();
+        string currentSid = current.User!.Value;
+        string WithTrigger(string principal, string trigger)
+        {
+            var task = XElement.Parse(WindowsLogin.Definition(principal, File));
+            XNamespace ns = task.Name.Namespace;
+            task.Descendants(ns + "LogonTrigger").Single().Element(ns + "UserId")!.Value = trigger;
+            return task.ToString();
+        }
+        check(WindowsLogin.Matches(WithTrigger(currentSid, current.Name), currentSid, File) &&
+            !WindowsLogin.Matches(WithTrigger(currentSid, current.Name + "-other"), currentSid, File) &&
+            !WindowsLogin.Matches(WithTrigger(currentSid, ""), currentSid, File) &&
+            !WindowsLogin.Matches(WithTrigger(sid, current.Name), sid, File),
+            "saved logon triggers may use the current qualified name only with the matching principal SID");
+    }
+
+    // Explicit read-only check. Registration may normalize more than NewTask.
+    internal static void Inspect(string executable)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var sid = identity.User!.Value;
+        dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true)!)!;
+        try
+        {
+            service.Connect();
+            dynamic folder = service.GetFolder(@"\");
+            try
+            {
+                dynamic task = folder.GetTask("Luma RGB - " + sid);
+                try
+                {
+                    string xml = task.Xml;
+                    if (!task.Enabled || !WindowsLogin.Matches(xml, sid, Path.GetFullPath(executable)))
+                        throw new Exception("The installed login task did not match the expected program and account.");
+                    Console.WriteLine("PASS  Registered task matches the current account, trigger, tray action and installation.");
+                }
+                finally { Marshal.ReleaseComObject(task); }
+            }
+            finally { Marshal.ReleaseComObject(folder); }
+        }
+        finally { Marshal.ReleaseComObject(service); }
     }
 
     // Explicit opt-in. Let Windows parse and reserialize a definition in memory.

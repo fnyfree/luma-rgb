@@ -21,6 +21,12 @@ internal static class Program
     {
         try
         {
+            if (args is ["--login-inspect", var executable] && Path.IsPathFullyQualified(executable) &&
+                string.Equals(Path.GetFileName(executable), "Luma.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                LoginChecks.Inspect(executable);
+                return 0;
+            }
             if (args is ["--login-schema"])
             {
                 LoginChecks.Schema();
@@ -36,7 +42,7 @@ internal static class Program
                 return 0;
             }
             if (args.Any(a => a.StartsWith("--login-", StringComparison.OrdinalIgnoreCase)))
-                throw new ArgumentException("Run --login-schema or --login-checks alone.");
+                throw new ArgumentException("Run --login-schema, --login-checks or --login-inspect <absolute Luma.exe path> alone.");
             // Exclusive mode. Never fall through to a physical probe or panel suite.
             if (args.Any(a => a.StartsWith("--virtual-rig", StringComparison.OrdinalIgnoreCase)))
             {
