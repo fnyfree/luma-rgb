@@ -41,7 +41,8 @@ internal sealed partial class Session : IAsyncDisposable
     public string? DataFolder => _store?.Folder ?? _client?.Folder;
     internal bool LegacyEngineRequested => _store?.LegacyEngineRequested == true;
     internal OutputHistory History { get; } = new();
-    public bool KeepPanel => _import != null || Downloading;
+    internal bool UpdatingLogin { get; set; }
+    public bool KeepPanel => _import != null || Downloading || UpdatingLogin;
     internal bool CanRetire => !_disposed && !KeepPanel && !ChangingHeaders && HeaderTest == HeaderPhase.None &&
         Engine?.Busy != true && !System.Windows.Interop.ComponentDispatcher.IsThreadModal;
     internal bool SaveForHandoff()

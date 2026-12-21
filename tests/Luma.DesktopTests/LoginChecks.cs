@@ -1,0 +1,152 @@
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Luma.Windows.Services;
+
+namespace Luma.DesktopTests;
+
+internal static class LoginChecks
+{
+    private const string File = @"C:\Program Files\Luma & 灯光\Luma.exe";
+    private sealed class Fake : ILoginStore
+    {
+        public string Program { get; init; } = File;
+        public string? Run
+        {
+            get;
+            set
+            {
+                if (BlockRun) throw new IOException("read only");
+                field = value;
+            }
+        }
+        public LoginTask Task { get; set; }
+        public bool BlockRun, BlockCreate, BlockRemove;
+        public void Create()
+        {
+            if (BlockCreate) throw new IOException("denied");
+            if (Task != LoginTask.Missing) throw new Exception("Existing task was overwritten");
+            Task = LoginTask.Active;
+        }
+        public void Remove()
+        {
+            if (BlockRemove) throw new IOException("locked");
+            if (Task is not (LoginTask.Active or LoginTask.Disabled)) throw new Exception("Unowned task");
+            Task = LoginTask.Missing;
+        }
+    }
+
+    private static bool Refused(Fake store, LoginMode mode, bool elevated = true)
+    {
+        var before = (store.Run, store.Task);
+        try { Startup.Change(store, mode, elevated); return false; }
+        catch (IOException) { return before == (store.Run, store.Task); }
+    }
+
+    internal static async Task Run(Action<bool, string> check)
+    {
+        const string sid = "S-1-5-21-101-102-103-1001";
+        var scope = UpdateGate.Scope(sid, 4);
+        var cmd = UpdateGate.Command(File, LaunchIntent.Switch, scope)!;
+        var args = cmd.ArgumentList.ToArray();
+        check(cmd.FileName == File && cmd.Verb == "runas" && cmd.UseShellExecute &&
+            args.SequenceEqual(["--switch", "--elevated-for", scope]) &&
+            UpdateGate.Parse(args, scope, true) == LaunchIntent.Switch &&
+            UpdateGate.Parse(args, UpdateGate.Scope(sid, 5), true) == LaunchIntent.Invalid &&
+            UpdateGate.Parse(["--login-admin"], scope, false) == LaunchIntent.Invalid &&
+            UpdateGate.Parse(["--tray", "--admin"], scope, true) == LaunchIntent.Invalid,
+            "manual elevation stays scoped to the session and login never prompts for admin");
+        var store = new Fake();
+        Startup.Change(store, LoginMode.Normal, false);
+        check(store.Run == $"\"{File}\" --tray" && Startup.Read(store) == LoginMode.Normal,
+            "normal login preserves the legacy quoted Run command");
+        check(Refused(store, LoginMode.Automatic, false) && store.Task == LoginTask.Missing,
+            "a non-elevated session cannot silently register administrator login");
+        check(await UpdateGate.StartAsync(File, LaunchIntent.Switch, scope, _ => throw new Win32Exception(1223))
+            == Handoff.Cancelled && Startup.Read(store) == LoginMode.Normal && store.Task == LoginTask.Missing,
+            "cancelling manual elevation does not change login mode");
+        store.BlockCreate = true;
+        check(Refused(store, LoginMode.Automatic), "failed task creation keeps prior login");
+        store.BlockCreate = false;
+        store.BlockRun = true;
+        check(Refused(store, LoginMode.Automatic), "failed Run removal rolls back the new task");
+        store.BlockRun = false;
+        Startup.Change(store, LoginMode.Automatic, true);
+        Startup.Change(store, LoginMode.Automatic, true);
+        check(store.Run == null && Startup.Read(store) == LoginMode.Automatic && Refused(store, LoginMode.Off, false),
+            "automatic login uses one task with no duplicate Run entry");
+        store.BlockRemove = true;
+        check(Refused(store, LoginMode.Normal), "a failed task removal rolls back the Run entry");
+        store.BlockRemove = false;
+        Startup.Change(store, LoginMode.Normal, true);
+        check(store.Task == LoginTask.Missing && Startup.Read(store) == LoginMode.Normal,
+            "return to normal removes the administrator task");
+        Startup.Change(store, LoginMode.Automatic, true);
+        Startup.Change(store, LoginMode.Off, true);
+        check(store.Run == null && store.Task == LoginTask.Missing && Startup.Read(store) == LoginMode.Off,
+            "turning off administrator login removes both entries");
+        check(Refused(new Fake { Task = LoginTask.Other }, LoginMode.Off) &&
+            Refused(new Fake { Run = "" }, LoginMode.Normal) &&
+            Refused(new Fake { Run = "another app" }, LoginMode.Normal) &&
+            Refused(new Fake { Program = @"C:\tools\dotnet.exe" }, LoginMode.Normal),
+            "unrelated tasks, launchers and values cannot be overwritten");
+        store.Task = LoginTask.Disabled;
+        check(Startup.Read(store) == LoginMode.DisabledTask && Refused(store, LoginMode.Automatic)
+            && Refused(store, LoginMode.Off, false), "a disabled task is visible and never reactivated implicitly");
+        Startup.Change(store, LoginMode.Off, true);
+        check(Startup.Read(store) == LoginMode.Off && store.Task == LoginTask.Missing,
+            "an administrator can remove a disabled login task");
+        var descriptor = new RawSecurityDescriptor(WindowsLogin.Security(sid));
+        var access = descriptor.DiscretionaryAcl!.Cast<CommonAce>().ToArray();
+        check(descriptor.Owner!.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) &&
+            descriptor.ControlFlags.HasFlag(ControlFlags.DiscretionaryAclProtected) && access.Length == 3 &&
+            access.All(ace => ace.AceQualifier == AceQualifier.AccessAllowed) &&
+            access.Single(ace => ace.SecurityIdentifier.Value == sid).AccessMask == 0x120089 &&
+            access.Count(ace => ace.AccessMask == 0x1f01ff && ace.SecurityIdentifier.Value is "S-1-5-18" or "S-1-5-32-544") == 2,
+            "task ACL grants the account read access and reserves full access for administrators and SYSTEM");
+        const string root = @"C:\Program Files";
+        check(WindowsLogin.ProtectedLocation(File, root) &&
+            !WindowsLogin.ProtectedLocation(@"C:\Program Files X\Luma\Luma.exe", root) &&
+            !WindowsLogin.ProtectedLocation(@"C:\Program Files\..\user\Luma.exe", root) &&
+            !WindowsLogin.ProtectedLocation(@"C:\Program Files\%APPDATA%\Luma.exe", root) &&
+            !WindowsLogin.ProtectedLocation(@"C:\Users\owner\Luma.exe", root),
+            "administrator tasks require a fixed Program Files subdirectory before ACL verification");
+        string xml = WindowsLogin.Definition(sid, File);
+        check(WindowsLogin.Matches(xml, sid, File) && !WindowsLogin.Matches(xml, sid + "0", File) &&
+            !WindowsLogin.Matches(xml, sid, File + "x") && !WindowsLogin.Matches(xml.Replace("--tray", "--admin"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("InteractiveToken", "Password"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("HighestAvailable", "LeastPrivilege"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("</LogonTrigger>", "<Enabled>false</Enabled></LogonTrigger>"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("</LogonTrigger>", "<Repetition/></LogonTrigger>"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("</Actions>", "<Exec/></Actions>"), sid, File),
+            "task identity includes the logon user, interactive token, fixed executable, arguments and single action");
+    }
+
+    // Explicit opt-in. Let Windows parse and reserialize a definition in memory.
+    // No task folder, registration, Run key, UAC or real program is involved.
+    internal static void Schema()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var sid = identity.User!.Value;
+        dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true)!)!;
+        try
+        {
+            service.Connect();
+            dynamic task = service.NewTask(0);
+            try
+            {
+                task.XmlText = WindowsLogin.Definition(sid, File);
+                string xml = task.XmlText;
+                if (!WindowsLogin.Matches(xml, sid, File) || task.Settings.ExecutionTimeLimit != "PT0S" ||
+                    task.Settings.DisallowStartIfOnBatteries || task.Settings.StopIfGoingOnBatteries ||
+                    task.Settings.AllowDemandStart || task.Settings.Hidden)
+                    throw new Exception("Windows did not preserve the intended login task");
+                Console.WriteLine("PASS  Windows Task Scheduler in-memory XML round trip. No task registered.");
+            }
+            finally { Marshal.ReleaseComObject(task); }
+        }
+        finally { Marshal.ReleaseComObject(service); }
+    }
+}

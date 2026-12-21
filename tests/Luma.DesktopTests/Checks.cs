@@ -56,6 +56,19 @@ internal static class Checks
         var clean = new OutputFactory.EnvironmentState(false, false, false, false, false);
         var ram = new MemoryModule("Vendor A", "Model A", "A2", 32768, 0x22);
         var other = ram with { Part = "other" };
+        var automatic = new Preferences { Output = OutputKind.Auto };
+        var boardOnly = new DeviceReport(ConnectionState.Ready, "", [])
+            { Sources = [new(OutputKind.Aura, ConnectionState.Ready, "")] };
+        Require(DevicesPage.OfferMemoryRestart(automatic, boardOnly, true) &&
+            DevicesPage.OfferMemoryRestart(automatic, new(ConnectionState.Unavailable, "", []), true) &&
+            !DevicesPage.OfferMemoryRestart(automatic, boardOnly, false) &&
+            !DevicesPage.OfferMemoryRestart(automatic with { DirectMemory = false }, boardOnly, true),
+            "automatic mode offers elevation for skipped memory with a verified driver and no opt-out");
+        Require(!DevicesPage.OfferMemoryRestart(automatic, boardOnly with { State = ConnectionState.Paused }, true) &&
+            !DevicesPage.OfferMemoryRestart(automatic, boardOnly with { Devices = [new("ram", "", "", 8, DeviceClass.Memory)] }, true) &&
+            !DevicesPage.OfferMemoryRestart(automatic, boardOnly with { Sources = [new(OutputKind.AuraSdk, ConnectionState.Ready, "")] }, true) &&
+            !DevicesPage.OfferMemoryRestart(automatic, boardOnly with { Sources = [new(OutputKind.OpenRgb, ConnectionState.Ready, "")] }, true),
+            "no redundant memory prompts while paused, connected or managed by another controller");
         Require(OutputFactory.UseMemory([ram, ram], null) && !OutputFactory.UseMemory([ram], false) &&
             OutputFactory.UseMemory([ram, other], null) && !OutputFactory.UseMemory([], true) &&
             OutputFactory.UseMemory([other with { Part = "", MemoryType = 0x1A }], null) &&
@@ -456,6 +469,7 @@ internal static class Checks
     {
         CheckBusClock();
         Task.Run(() => HandoffChecks.Run(Require)).GetAwaiter().GetResult();
+        Task.Run(() => LoginChecks.Run(Require)).GetAwaiter().GetResult();
         AuraChecks.Run(Require).GetAwaiter().GetResult();
         Performance.ExitDuringConnection(Require);
         Performance.TrayAnimation(Require);
@@ -634,6 +648,14 @@ internal static class Checks
             window.Go(4);
             Arrange(window, 1100, 640);
             Require(!Find<CheckBox>(window.ActivePage, "登录 Windows 时启动").IsEnabled, "preview cannot edit startup registry");
+            Require(!Find<Button>(window.ActivePage, "以管理员身份重启").IsEnabled &&
+                !Find<ComboBox>(window.ActivePage, "登录启动权限").IsEnabled,
+                "preview cannot elevate or select a privileged login mode");
+            model.UpdatingLogin = true;
+            Require(model.KeepPanel && !model.CanRetire && !model.SaveForHandoff(),
+                "pending login changes keep the panel alive and prevent a competing handoff");
+            model.UpdatingLogin = false;
+            Require(!model.KeepPanel && model.CanRetire, "finished login changes release the panel");
             using var tray = new Tray(model, () => { }, () => { }, visible: false);
             tray.BuildMenu();
             model.TogglePower();

@@ -85,7 +85,7 @@ internal sealed class PawnBus : IEneBus
     private static OutputIOException BadModule() =>
         new(OutputProblem.MemoryModule, "无法验证或加载内置的 PawnIO 总线模块。");
     private static OutputIOException Access() =>
-        new(OutputProblem.MemoryAccess, "请完全退出 Luma，再以管理员身份启动以控制内存。");
+        new(OutputProblem.MemoryAccess, "请在「设置」中选择「以管理员身份重启」以控制内存。");
     private static OutputIOException Driver() =>
         new(OutputProblem.DriverVersion, "未匹配到 PawnIO 2.2.0 x64 组件，请在硬件扩展中检查驱动。");
 

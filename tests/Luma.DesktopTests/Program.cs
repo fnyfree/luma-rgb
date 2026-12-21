@@ -21,6 +21,22 @@ internal static class Program
     {
         try
         {
+            if (args is ["--login-schema"])
+            {
+                LoginChecks.Schema();
+                return 0;
+            }
+            if (args is ["--login-checks"])
+            {
+                LoginChecks.Run((ok, title) =>
+                {
+                    if (!ok) throw new Exception(title);
+                    Console.WriteLine("PASS  " + title);
+                }).GetAwaiter().GetResult();
+                return 0;
+            }
+            if (args.Any(a => a.StartsWith("--login-", StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException("Run --login-schema or --login-checks alone.");
             // Exclusive mode. Never fall through to a physical probe or panel suite.
             if (args.Any(a => a.StartsWith("--virtual-rig", StringComparison.OrdinalIgnoreCase)))
             {

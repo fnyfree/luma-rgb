@@ -131,14 +131,8 @@ internal sealed partial class DevicesPage
         if (!preview && eligible && selected && !live && !external && !needDriver &&
             status?.Library == PawnLibrary.Verified && !PawnBus.Elevated)
         {
-            var elevate = Button("以管理员身份重启", "Refresh", async () =>
-            {
-                if (Working || !Model.CanRetire) return;
-                Model.Flush();
-                var result = await UpdateGate.ElevateAsync(LaunchIntent.Switch, UpdateGate.CurrentScope());
-                if (result != Handoff.Ready) _window.ToastMessage(UpdateGate.Explain(result));
-            });
-            elevate.IsEnabled = ready && Model.CanRetire;
+            var elevate = _window.AdministratorButton();
+            elevate.IsEnabled &= ready && Model.CanRetire;
             memory.Children.Add(Line());
             memory.Children.Add(Row("Dimm", "管理员权限", "确认后保存当前设置并重新连接。", elevate));
         }

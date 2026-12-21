@@ -119,12 +119,14 @@ internal sealed class OutputFactory(bool allowDirectMemory = true) : IOutputFact
     {
         if (refresh || Environment.TickCount64 >= _nextDriver)
         {
-            _installed = PawnBus.Chipset() != MemoryChipset.Unknown &&
-                Service("PawnIO") is ServiceState.Running or ServiceState.Stopped;
+            _installed = NativeDriverAvailable();
             _nextDriver = Environment.TickCount64 + 60_000;
         }
         return _installed;
     }
+
+    internal static bool NativeDriverAvailable() => PawnBus.Chipset() != MemoryChipset.Unknown &&
+        Service("PawnIO") is ServiceState.Running or ServiceState.Stopped;
 
     internal static bool UseMemory(MemoryModule[] slots, bool? option) =>
         option != false && EneMemory.SupportedSlots(slots);

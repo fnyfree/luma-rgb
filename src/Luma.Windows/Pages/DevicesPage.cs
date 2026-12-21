@@ -12,6 +12,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
     private Session Model => _window.Session;
     private Preferences Settings => Model.Settings;
     private Inventory? _machine;
+    private bool _memoryCandidate;
     private TextBlock? _screenStatus;
     private bool _loading, _reload, _expanded, _wide = true, _testing, _reporting;
     private string? _probe;
@@ -36,10 +37,22 @@ internal sealed partial class DevicesPage : UserControl, IPage
         if (_loading) { _reload = true; return; }
         _loading = true;
         Inventory? machine;
-        try { machine = await Task.Run(Inventory.ForDevices); }
+        bool checkMemory = !Model.IsPackaged && !PawnBus.Elevated;
+        try
+        {
+            (machine, _memoryCandidate) = await Task.Run(() =>
+            {
+                var inventory = Inventory.ForDevices();
+                // Auto omits ENE entirely before elevation. Check the installed
+                // library on this page only, without starting or opening the driver.
+                return (inventory, checkMemory && EneMemory.SupportedSlots(inventory.Memory) &&
+                    OutputFactory.NativeDriverAvailable() && PawnBus.InspectLibrary() == PawnLibrary.Verified);
+            });
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
             machine = null;
+            _memoryCandidate = false;
         }
         finally { _loading = false; }
         if (_reload)
@@ -55,6 +68,18 @@ internal sealed partial class DevicesPage : UserControl, IPage
     {
         _machine = machine;
         if (_window.ActivePage == this) Refresh();
+    }
+
+    internal static bool OfferMemoryRestart(Preferences settings, DeviceReport report, bool candidate)
+    {
+        if (settings.Output is not (OutputKind.Auto or OutputKind.Ene) ||
+            settings.Output == OutputKind.Auto && settings.DirectMemory == false ||
+            report.State is not (ConnectionState.Ready or ConnectionState.Unavailable) ||
+            report.Devices.Any(d => d.Category == DeviceClass.Memory) ||
+            report.Sources.Any(s => s.Kind is OutputKind.OpenRgb or OutputKind.AuraSdk)) return false;
+        return settings.Output == OutputKind.Auto && candidate ||
+            report.Fault?.Problem == OutputProblem.MemoryAccess ||
+            report.Sources.Any(s => s.Fault?.Problem == OutputProblem.MemoryAccess);
     }
 
     private void Reconnect()
@@ -117,6 +142,14 @@ internal sealed partial class DevicesPage : UserControl, IPage
                 .Select(s => HardwareSummary.Mode(s.Kind)))
             : report.Message;
         _stack.Children.Add(Card(Row(report.State == ConnectionState.Ready ? "Check" : "Info", title, subtitle, combo)));
+        if (!Model.IsPreviewSession && !Model.IsPackaged && !PawnBus.Elevated && Model.Engine?.Running != true &&
+            OfferMemoryRestart(Settings, report, _memoryCandidate))
+        {
+            var restart = _window.AdministratorButton();
+            restart.IsEnabled &= !Working;
+            _stack.Children.Add(Card(Row("Dimm", "直连内存灯光需要管理员权限",
+                "重启后检测内存灯控。可在「设置」里调整登录启动方式。", restart)));
+        }
         AddDeviceOptions();
 
         if (_machine is { Aura: true, SavedAura: AuraPreset.Dark })
@@ -374,9 +407,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
                 if (brand.Equals("Gloway", StringComparison.OrdinalIgnoreCase)) brand = "光威 Gloway";
                 var identity = string.Join(" ", new[] { brand, type }.Where(x => x.Length > 0));
                 var size = string.IsNullOrWhiteSpace(capacity) ? $"{group.Count()} 条" : $"{group.Count()} × {capacity}";
-                Add("Dimm", $"内存  ·  {identity}  ·  {size}", (part.Length > 0 ? part + "  ·  " : "") + (Settings.Output == OutputKind.Auto && !Model.IsPackaged &&
-                    OutputFactory.UseMemory(machine.Memory, Settings.DirectMemory) && !PawnBus.Elevated
-                    ? "直连需以管理员身份启动" : "未连接内存灯光"));
+                Add("Dimm", $"内存  ·  {identity}  ·  {size}", (part.Length > 0 ? part + "  ·  " : "") + "未连接内存灯光");
             }
         }
         if ((machine.Aura || machine.Board.Length > 0) &&
