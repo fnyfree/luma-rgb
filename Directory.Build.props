@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageLicenseFile>LICENSE.txt</PackageLicenseFile>
     <UseSharedCompilation>false</UseSharedCompilation>
     <BuildInParallel>false</BuildInParallel>
     <RestoreDisableParallel>true</RestoreDisableParallel>
@@ -15,6 +15,9 @@
     <IncludeWindowsSDKRefFrameworkReferences Condition="'$(LumaCompact)' == 'true'">false</IncludeWindowsSDKRefFrameworkReferences>
     <DefineConstants Condition="'$(LumaCompact)' == 'true'">$(DefineConstants);LUMA_COMPACT</DefineConstants>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="LICENSE.txt" />
+  </ItemGroup>
   <!-- A source archive might be unpacked inside another Git checkout. Its status and remote
        must not change our release binaries or embed unrelated local paths. -->
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">

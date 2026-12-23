@@ -6,7 +6,7 @@
 
 ![Luma RGB 灯光面板，冰川蓝常亮 75%](docs/images/home.png)
 
-[为什么做 Luma RGB](docs/为什么开发Luma.md) · [历史版本](https://github.com/fnyfree/luma-rgb/releases) · [实测与测量方法](docs/PERFORMANCE-1.3.1.md) · [源码构建](#从源码构建) · C# / WPF · MIT
+[为什么做 Luma RGB](docs/为什么开发Luma.md) · [历史版本](https://github.com/fnyfree/luma-rgb/releases) · [实测与测量方法](docs/PERFORMANCE-1.3.1.md) · [源码构建](#从源码构建) · C# / WPF · MITNC-1.0
 
 ## 选择下载包
 
@@ -146,7 +146,9 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Render
 
 欢迎在 [Issues](https://github.com/fnyfree/luma-rgb/issues) 反馈新板型或实测结果。请附上版本、连接方式和可复现的步骤。先分享脱敏日志，检查过设备报告后再按需补充型号。
 
-[测试方法与边界](docs/TESTING.md) · [快速开始](docs/快速开始.md) · [参与开发](CONTRIBUTING.md) · [第三方说明](NOTICE.md) · [MIT 许可](LICENSE)
+[测试方法与边界](docs/TESTING.md) · [快速开始](docs/快速开始.md) · [参与开发](CONTRIBUTING.md) · [第三方说明](NOTICE.md) · [MIT + NO CLAUDE 许可（MITNC-1.0）](LICENSE)
+
+此前已按 MIT 发布的版本继续适用当时的许可证；第三方材料保留各自原有许可。 本项目为源代码可见（source-available），不是 OSI 认可的开源许可证。
 
 ## 如果 Luma 帮到了你
 

@@ -1,6 +1,6 @@
 # 第三方说明
 
-Luma RGB 的项目代码、界面、图标和示意插图按随附的 MIT 许可发布。产品名称和商标归各自权利人所有。Luma RGB 独立开发，与下列项目或厂商没有隶属或授权关系。
+Luma RGB 的项目代码、界面、图标和示意插图按随附的 MIT + NO CLAUDE（MITNC-1.0）许可发布。此前按 MIT 发行的版本继续适用当时的许可；本次变更仅适用于有权重新授权的项目原创材料。产品名称和商标归各自权利人所有。Luma RGB 独立开发，与下列项目或厂商没有隶属或授权关系。
 
 - 应用使用 Microsoft .NET、WPF 和 Windows Forms。精简版和精简离线版依赖已安装的 [.NET 桌面运行时](https://dotnet.microsoft.com/download/dotnet/10.0)。
 - 便携版和完整离线版随附 .NET 和 Windows Desktop 运行时。压缩包内 `licenses/` 保留运行时包提供的许可证和第三方声明。桌面测试使用 [Microsoft.Windows.SDK.NET.Ref](https://www.nuget.org/packages/Microsoft.Windows.SDK.NET.Ref) 交叉检查 Windows API，发布的程序直接调用系统接口。
@@ -16,7 +16,7 @@ Luma RGB 的项目代码、界面、图标和示意插图按随附的 MIT 许可
 
 - 各 Windows 版本均内嵌 [PawnIO.Modules 0.2.11](https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.11) 中未经修改的 `SmbusPIIX4.bin` 与 `SmbusI801.bin`。模块按 LGPL 2.1 或更新版本授权，版权归 Steve-Tech 和其他贡献者所有。商店包不提供驱动安装或直接访问内存的入口。
 - `integrated` 和 `full` 的 `Components/` 包含 [PawnIO 2.2.0 官方安装程序](https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0) 和校验清单，安装程序按原样分发。构建时校验 SHA-256 和 Authenticode 签名。安装由用户确认。没有其他离线安装程序。
-- [PawnIO 驱动](https://github.com/namazso/PawnIO/tree/2.2.0) 适用 GPL 2 或更新版本和作者的例外条款。PawnPP 适用 MPL 2.0。安装程序提供的 PawnIOLib 适用 LGPL 2.1 或更新版本。Luma 动态加载安装目录内经核验的 x64 库，按平台选择一个模块。各组件的权利和许可独立于 Luma 的 MIT 许可。
+- [PawnIO 驱动](https://github.com/namazso/PawnIO/tree/2.2.0) 适用 GPL 2 或更新版本和作者的例外条款。PawnPP 适用 MPL 2.0。安装程序提供的 PawnIOLib 适用 LGPL 2.1 或更新版本。Luma 动态加载安装目录内经核验的 x64 库，按平台选择一个模块。各组件的权利和许可独立于 Luma 的 MITNC-1.0 许可。
 - 各程序包内的 `licenses/Hardware.txt`、`licenses/PawnIO-GPL-2.0.txt` 和 `licenses/PawnIO.Modules-LGPL-2.1.txt` 提供许可、例外条款及归属说明。仓库中的相应文件在 `docs/licenses/`。
 
 ## 获取对应源码与重新构建
