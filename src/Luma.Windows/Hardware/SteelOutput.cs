@@ -55,18 +55,19 @@ internal sealed class SteelOutput : ILightOutput
         (original && SteelSeriesUsb.Direct(product) || extra && SteelSeriesUsb.Extra(product)) &&
         UsbInterface.InterfaceNumber(path) == HidProfile.Aerox.Interface;
 
-    internal static SteelOutput Connect(Preferences settings, CancellationToken token)
+    internal static (string Path, ushort Product) SelectInterface(Preferences settings, IEnumerable<string> paths,
+        Func<string, HidShape> describe, CancellationToken token)
     {
         bool extra = (settings.DirectUsb & UsbLighting.SteelExtra) != 0;
         // Selecting the original manual output is itself explicit permission
         // for the six original receivers. Auto always sets one of the flags.
         bool original = settings.DirectSteelSeries || !extra;
         string? selected = null;
-        foreach (var path in AuraHid.PresentPaths())
+        foreach (var path in paths)
         {
             token.ThrowIfCancellationRequested();
             if (!Candidate(path, original, extra)) continue;
-            var metadata = AuraHid.Shape(path);
+            var metadata = describe(path);
             if (metadata.Error != 0) throw new DeviceBusyException("赛睿灯控接口正忙，请先退出 GG。");
             if (!Suitable(metadata)) continue;
             if (selected != null) throw new OutputIOException(OutputProblem.Protocol,
@@ -75,6 +76,12 @@ internal sealed class SteelOutput : ILightOutput
         }
         if (selected == null || SteelSeriesUsb.Product(selected) is not ushort model) throw Unsupported();
         token.ThrowIfCancellationRequested();
+        return (selected, model);
+    }
+
+    internal static SteelOutput Connect(Preferences settings, CancellationToken token)
+    {
+        var (selected, model) = SelectInterface(settings, AuraHid.PresentPaths(), AuraHid.Shape, token);
         var handle = File.OpenHandle(selected, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite,
             FileOptions.Asynchronous);
         try

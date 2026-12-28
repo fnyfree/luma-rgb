@@ -199,8 +199,18 @@ public sealed class SettingsStore
                 // opt-in must not change which new interfaces are opened at login.
                 if (restored.DirectUsb != UsbLighting.None)
                 {
-                    restored = restored with { DirectUsb = UsbLighting.None, PreserveMsiBoard = restored.ReserveMsiForSdk };
-                    recovery += "请重新确认 USB 直连。";
+                    // On the legacy manual route, clearing SteelExtra alone would
+                    // implicitly select a different family of receivers.
+                    bool extraOnly = restored.Output == OutputKind.SteelSeries && !restored.DirectSteelSeries &&
+                        (restored.DirectUsb & UsbLighting.SteelExtra) != 0;
+                    restored = restored with
+                    {
+                        Output = extraOnly ? OutputKind.Preview : restored.Output,
+                        DirectUsb = UsbLighting.None,
+                        PreserveMsiBoard = restored.ReserveMsiForSdk
+                    };
+                    recovery += extraOnly ? "已切换到仅预览。请在「自动连接」中重新确认赛睿鼠标和 USB 直连。" :
+                        "请重新确认 USB 直连。";
                 }
                 if (restored.Screen.DirectCpu)
                 {

@@ -111,6 +111,12 @@ internal static class RaceChecks
                      RoutingChecks.PadFault.OldQuery, RoutingChecks.PadFault.Alternating })
             await Exercise($"Chroma retry limit ({fault})", () => RoutingChecks.HandshakeLimit(check, fault));
         await Exercise("First firmware reply", () => { ChromaChecks.FirmwareReply(check); return Task.CompletedTask; });
+        await Exercise("Chroma budget during SDK edits", () =>
+            RoutingChecks.HandshakeLimit(check, RoutingChecks.PadFault.Busy, editSdk: true));
+        await Exercise("All Chroma endpoints lost during SDK edits", () =>
+            RoutingChecks.NoChromaSurvivors(check, RoutingChecks.PadFault.ColorBusy, pair: true, editSdk: true));
+        await Exercise("SteelSeries recovery", () => SteelChecks.Recovery(check));
+        await Exercise("USB program summary", () => { DiagnosticChecks.UsbPrograms(check); return Task.CompletedTask; });
         foreach (var kind in new[] { OutputKind.Chroma, OutputKind.Mystic, OutputKind.Fusion, OutputKind.Wooting })
             await Exercise($"Blocked {kind} feature", () => FeatureChecks.Switch(check, kind));
         await Exercise("HID feature on exit", () => FeatureChecks.Exit(check));

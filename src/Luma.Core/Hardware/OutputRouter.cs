@@ -60,6 +60,8 @@ public sealed record OutputPlan(OutputKind[] Kinds, DeviceReport? Idle = null)
 public interface IOutputPlanner
 {
     OutputPlan Plan(Preferences settings, bool refresh);
+    // A fresh SDK check alone must not replenish unrelated device retries.
+    void ResetRetries() { }
     // Called only after all transports losing ownership have been drained.
     void Activate(OutputPlan plan) { }
 }
@@ -354,8 +356,13 @@ public sealed class OutputRouter : IAsyncDisposable
                     OutputPlan plan;
                     try
                     {
-                        plan = settings.Output == OutputKind.Preview ? OutputPlan.Preview :
-                            _factory is IOutputPlanner planner ? planner.Plan(settings, refresh || sdkChanged) : new([settings.Output]);
+                        if (settings.Output == OutputKind.Preview) plan = OutputPlan.Preview;
+                        else if (_factory is IOutputPlanner planner)
+                        {
+                            if (refresh) planner.ResetRetries();
+                            plan = planner.Plan(settings, refresh || sdkChanged);
+                        }
+                        else plan = new([settings.Output]);
                     }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or DeviceBusyException)
                     {

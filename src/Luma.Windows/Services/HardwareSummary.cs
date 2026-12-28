@@ -14,6 +14,20 @@ internal static class HardwareSummary
         ServiceState SignalService, bool Trcc, ServiceState OpenRgbService, ServiceState PawnService,
         PackageState? Engine = null, PackageState? Driver = null, ControlEvidence? Evidence = null);
 
+    // Both reports use the same public labels. Multiple device families can
+    // refer to one controller, e.g. CAM covering an NZXT hub and a Kraken.
+    internal static IEnumerable<string> UsbPrograms(UsbOwner owners)
+    {
+        if ((owners & (UsbOwner.Nzxt | UsbOwner.Kraken)) != 0) yield return "NZXT CAM / liquidctl";
+        if ((owners & UsbOwner.Corsair) != 0) yield return "iCUE / liquidctl";
+        if ((owners & UsbOwner.Polychrome) != 0) yield return "华擎 Polychrome";
+        if ((owners & UsbOwner.Chroma) != 0) yield return "雷蛇 Synapse / Chroma SDK";
+        if ((owners & UsbOwner.Logitech) != 0) yield return "罗技 G HUB / LGS / Options+";
+        if ((owners & UsbOwner.UniHub) != 0) yield return "联力 L-Connect";
+        if ((owners & UsbOwner.Wooting) != 0) yield return "Wootility";
+        if ((owners & UsbOwner.Keychron) != 0) yield return "VIA / Keychron 工具";
+    }
+
     internal static string DisplayName(LightDevice device, Inventory? machine, DeviceReport? report)
     {
         if (device.MemoryAddress is not byte address) return device.Name;
@@ -192,14 +206,8 @@ internal static class HardwareSummary
             if (state is { IGame: true }) text.AppendLine("iGame Center  ·  正在运行");
             if (state is { Fusion: true }) text.AppendLine("技嘉 RGB Fusion / GCC  ·  正在运行");
             if (state is { MysticLight: true }) text.AppendLine("MSI Mystic Light  ·  正在运行");
-            if ((state?.OtherUsb & UsbOwner.Nzxt) == UsbOwner.Nzxt) text.AppendLine("NZXT CAM / liquidctl  ·  正在运行");
-            if ((state?.OtherUsb & UsbOwner.Corsair) == UsbOwner.Corsair) text.AppendLine("iCUE / liquidctl  ·  正在运行");
-            if ((state?.OtherUsb & UsbOwner.Polychrome) == UsbOwner.Polychrome) text.AppendLine("华擎 Polychrome  ·  正在运行");
-            if ((state?.OtherUsb & UsbOwner.Chroma) == UsbOwner.Chroma) text.AppendLine("雷蛇 Synapse / Chroma SDK  ·  正在运行");
-            if ((state?.OtherUsb & UsbOwner.Logitech) == UsbOwner.Logitech) text.AppendLine("罗技 G HUB / LGS / Options+  ·  正在运行");
-            if ((state?.OtherUsb & UsbOwner.UniHub) == UsbOwner.UniHub) text.AppendLine("联力 L-Connect  ·  正在运行");
-            if ((state?.OtherUsb & UsbOwner.Wooting) == UsbOwner.Wooting) text.AppendLine("Wootility  ·  正在运行");
-            if ((state?.OtherUsb & UsbOwner.Keychron) == UsbOwner.Keychron) text.AppendLine("VIA / Keychron 工具  ·  正在运行");
+            foreach (string program in UsbPrograms(state?.OtherUsb ?? UsbOwner.None))
+                text.Append(program).AppendLine("  ·  正在运行");
             if (state is { SteelSeries: true }) text.AppendLine("SteelSeries GG / Engine  ·  正在运行");
             if (background.Trcc) text.AppendLine("TRCC  ·  正在运行");
         }

@@ -70,10 +70,11 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         !refresh && available && (kind == OutputKind.OpenRgb ||
             kind == OutputKind.Auto && !splitMemory && reserved == 0);
 
+    public void ResetRetries() => _chroma.ResetRetries();
+
     public OutputPlan Plan(Preferences settings, bool refresh)
     {
         if (settings.Output == OutputKind.Preview) return OutputPlan.Preview;
-        if (refresh) _chroma.ResetRetries();
         var sdk = _sdk;
         if (ExclusiveSdk(settings.Output, refresh, sdk is { IsAvailable: true },
                 settings.OpenRgbMemoryOnly && sdk is { OnlyMemory: true }, _reservedEngine))

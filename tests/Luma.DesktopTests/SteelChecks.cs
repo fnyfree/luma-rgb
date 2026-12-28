@@ -35,6 +35,83 @@ internal static class SteelChecks
         }
     }
 
+    // Both receivers are present. Use the production selection and report
+    // paths, replacing only HID enumeration, metadata and open with memory.
+    private sealed class Mice : IOutputFactory, IOutputPlanner
+    {
+        private static readonly string[] Paths =
+            [@"\\?\HID#VID_1038&PID_1838&MI_03#original", @"\\?\HID#VID_1038&PID_1830&MI_03#extra"];
+        internal readonly Port Original = new(), Extra = new();
+        internal int Opens;
+        public string? Conflict(OutputKind kind) => null;
+        public OutputPlan Plan(Preferences settings, bool refresh) =>
+            OutputFactory.Manual(new(false, false, false, false, false), settings.Output, false);
+
+        public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken token)
+        {
+            Opens++;
+            if (settings.Output != OutputKind.SteelSeries) throw new Exception("Unexpected route");
+            var shape = new HidShape(0xFFC0, 1, 65, 65);
+            var (_, product) = SteelOutput.SelectInterface(settings, Paths, _ => shape, token);
+            return Task.FromResult<ILightOutput>(new SteelOutput(product, shape, product == 0x1838 ? Original : Extra));
+        }
+    }
+
+    internal static async Task Recovery(Action<bool, string> verify)
+    {
+        var folder = Directory.CreateTempSubdirectory("Luma-Mice-");
+        var configured = new Preferences { Output = OutputKind.SteelSeries, DirectUsb = UsbLighting.SteelExtra };
+        async Task Replay(Preferences settings, ushort? expected, string title)
+        {
+            var mice = new Mice();
+            var ready = new TaskCompletionSource<ConnectionState>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using (var router = new OutputRouter(mice, r =>
+            {
+                if (r.State != ConnectionState.Searching) ready.TrySetResult(r.State);
+            }))
+            {
+                router.Send(settings, new(0x2A, 0x57, 0x99));
+                var state = await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                router.Send(settings, Rgb.Black);
+                if (expected != null && state != ConnectionState.Ready) throw new Exception("No receiver connected");
+            }
+            bool Matches(ushort product, Port port)
+            {
+                if (expected != product) return port.Sent.Count == 0;
+                int zones = SteelSeriesUsb.Zones(product);
+                if (port.Sent.Count != zones * 2) return false;
+                for (int i = 0; i < port.Sent.Count; i++)
+                {
+                    var packet = new byte[SteelSeriesUsb.ReportSize];
+                    SteelSeriesUsb.ZoneColor(packet, product, i % zones, i < zones ? new(0x2A, 0x57, 0x99) : Rgb.Black);
+                    if (!port.Sent[i].SequenceEqual(packet)) return false;
+                }
+                return true;
+            }
+            verify(mice.Opens == (expected == null ? 0 : 1) && Matches(0x1838, mice.Original) && Matches(0x1830, mice.Extra),
+                $"{title} (opens={mice.Opens}, original packets={mice.Original.Sent.Count}, extra packets={mice.Extra.Sent.Count})");
+        }
+
+        try
+        {
+            var store = new SettingsStore(folder.FullName);
+            store.Save(configured);
+            await Replay(store.Load().Settings, 0x1830, "an intact extra-only profile colors and blacks out only the extra mouse");
+            store.Save(configured with { Output = OutputKind.Preview, DirectUsb = UsbLighting.None });
+            File.WriteAllText(store.FilePath, "{");
+            var restored = new SettingsStore(folder.FullName);
+            var recovered = restored.Load();
+            await Replay(recovered.Settings, null, "restoring an extra-only backup cannot redirect any command to the original mouse");
+            verify(recovered.Settings.Output == OutputKind.Preview && recovered.Settings.DirectUsb == UsbLighting.None &&
+                recovered.Notice?.Contains("赛睿") == true, "recovery asks for mouse confirmation in preview");
+            restored.Save(recovered.Settings);
+            await Replay(new SettingsStore(folder.FullName).Load().Settings, null, "the next launch still opens neither receiver");
+            await Replay(configured with { DirectUsb = UsbLighting.None }, 0x1838, "legacy manual selection still uses the original receiver");
+            await Replay(configured, 0x1830, "explicit reselection re-enables only the extra receiver");
+        }
+        finally { folder.Delete(true); }
+    }
+
     internal static void Run(Action<bool, string> verify)
     {
         var state = new OutputFactory.EnvironmentState(false, false, false, false, false);

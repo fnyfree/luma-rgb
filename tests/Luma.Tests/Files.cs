@@ -63,6 +63,40 @@ internal static class Files
             True(loaded.Notice?.Contains("USB") == true && loaded.Notice.Contains("CPU") &&
                 loaded.Notice.Contains("WLED"));
         }));
+        test("Recovering an extra-only manual SteelSeries profile never grants the original receiver", () =>
+        {
+            foreach (var output in new[] { OutputKind.SteelSeries, OutputKind.Auto })
+            foreach (bool original in new[] { false, true })
+            foreach (bool extra in new[] { false, true })
+                WithTemp(folder =>
+                {
+                    var before = new Preferences { Output = output, DirectSteelSeries = original, Power = false,
+                        DirectUsb = UsbLighting.Chroma | (extra ? UsbLighting.SteelExtra : UsbLighting.None) };
+                    var store = new SettingsStore(folder);
+                    store.Save(before);
+                    var intact = store.Load();
+                    True(intact.Notice == null && intact.Settings.Output == output && intact.Settings.DirectUsb == before.DirectUsb);
+                    store.Save(new Preferences());
+                    File.WriteAllText(store.FilePath, "{");
+                    var recovered = store.Load();
+                    bool unsafeFallback = output == OutputKind.SteelSeries && extra && !original;
+                    Equal(unsafeFallback ? OutputKind.Preview : output, recovered.Settings.Output);
+                    True(recovered.Settings.DirectUsb == UsbLighting.None && recovered.Settings.DirectSteelSeries == original &&
+                        !recovered.Settings.Power && recovered.Notice?.Contains("赛睿") == unsafeFallback);
+                });
+        });
+        test("An equally recent damaged profile cannot redirect a second directory's manual SteelSeries choice", () =>
+            WithTemp(folder => WithTemp(fallback =>
+            {
+                var primary = new SettingsStore(folder);
+                var other = new SettingsStore(fallback);
+                other.Save(new Preferences { Output = OutputKind.SteelSeries, DirectUsb = UsbLighting.SteelExtra });
+                File.WriteAllText(primary.FilePath, "{");
+                File.SetLastWriteTimeUtc(primary.FilePath, File.GetLastWriteTimeUtc(other.FilePath));
+                var safe = new SettingsStore(folder, fallback).Load();
+                True(safe.Settings.Output == OutputKind.Preview && !safe.Settings.DirectSteelSeries &&
+                    safe.Settings.DirectUsb == UsbLighting.None && safe.Notice?.Contains("赛睿") == true);
+            })));
         test("A damaged primary tied for newest cannot reactivate the LAN sender from another directory", () => WithTemp(folder =>
         {
             WithTemp(fallback =>

@@ -13,6 +13,49 @@ namespace Luma.DesktopTests;
 internal static class DiagnosticChecks
 {
     private const string Secret = @"C:\Users\private\SerialABC\file?key=private@example.test";
+
+    internal static void UsbPrograms(Action<bool, string> verify)
+    {
+        var machine = new Inventory("", [], [], false) { LightingUsb = [new(0x1532, 0x0C04)] };
+        const string prefix = "已检测到的灯控程序  ";
+        static string Programs(string text) => text.Split(Environment.NewLine)
+            .Single(line => line.StartsWith(prefix, StringComparison.Ordinal))[prefix.Length..];
+        HardwareSummary.Background Snapshot(UsbOwner flags) => new(
+            new(false, false, false, false, false) { OtherUsb = flags },
+            Service.Absent, false, Service.Absent, Service.Absent);
+
+        (string Exe, string Label)[] cases =
+        [
+            ("Razer Synapse.exe", "雷蛇 Synapse / Chroma SDK"), ("NZXT CAM.exe", "NZXT CAM / liquidctl"),
+            ("iCUE.exe", "iCUE / liquidctl"), ("AsrLed.exe", "华擎 Polychrome"),
+            ("lghub_agent.exe", "罗技 G HUB / LGS / Options+"), ("L-Connect.exe", "联力 L-Connect"),
+            ("Wootility.exe", "Wootility"), ("Vial.exe", "VIA / Keychron 工具")
+        ];
+        var together = new ControllerSnapshot.Matches();
+        foreach (var (exe, label) in cases)
+        {
+            var single = new ControllerSnapshot.Matches();
+            single.Add(exe, 123456);
+            single.Add(Secret, 654321);
+            together.Add(exe, 123456);
+            var background = Snapshot(single.Apps.OtherUsb);
+            var log = DiagnosticSnapshot.WithEnvironment("", machine, background);
+            var summary = HardwareSummary.Describe(machine, DeviceReport.Searching, OutputKind.Auto, background);
+            verify(Programs(log) == label && summary.Contains(label + "  ·  正在运行") &&
+                !log.Contains("private") && !log.Contains(exe) && !log.Contains("123456") &&
+                (single.Apps.OtherUsb != UsbOwner.Chroma || log.Contains("请先退出雷云和 Chroma SDK")),
+                $"redacted log and hardware summary agree for {label} alone (reported {Programs(log)})");
+        }
+        together.Add("liquidctl.exe", 654321);
+        together.Add("RzSDKService.exe", 123457);
+        var labels = Programs(DiagnosticSnapshot.WithEnvironment("", machine, Snapshot(together.Apps.OtherUsb))).Split('、');
+        verify(labels.Length == cases.Length && cases.All(pair => labels.Contains(pair.Label)),
+            "overlapping CAM, Kraken, liquidctl and Synapse detections have one label per vendor family");
+        verify(Programs(DiagnosticSnapshot.WithEnvironment("", machine, Snapshot(UsbOwner.Kraken))) == "NZXT CAM / liquidctl" &&
+            Programs(DiagnosticSnapshot.WithEnvironment("", machine, Snapshot(UsbOwner.None))) == "无" &&
+            DiagnosticSnapshot.WithEnvironment("", machine, Snapshot(UsbOwner.None) with { Controllers = null })
+                .Contains("灯控程序状态暂不可读"), "Kraken, empty and unreadable snapshots remain distinct");
+    }
     private static readonly LightDevice Board = new(Secret, Secret, "MSI", 0, DeviceClass.Motherboard)
     {
         Headers = Enumerable.Range(1, 4).Select(i => new SdkHeader(i - 1, i, Secret + i, 0, 0, 240)).ToArray(),

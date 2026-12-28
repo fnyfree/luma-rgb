@@ -38,15 +38,12 @@ internal static class RoutingChecks
         public string? Conflict(OutputKind kind) => null;
         public bool WaitForInventory(OutputKind kind, OutputStage stage, Exception error) =>
             _scan.WaitForInventory(kind, stage, error);
+        public void ResetRetries() => _scan.ResetRetries();
 
         public OutputPlan Plan(Preferences s, bool refresh)
         {
             Interlocked.Increment(ref Plans);
-            if (refresh)
-            {
-                Interlocked.Increment(ref Forced);
-                _scan.ResetRetries();
-            }
+            if (refresh) Interlocked.Increment(ref Forced);
             var ext = LightingPort.Requested(s, "MPG B850 EDGE TI WIFI (MS-7E62)");
             var state = new OutputFactory.EnvironmentState(false, SdkRunning, AsusService, false, AsusIdle)
             {
@@ -300,7 +297,7 @@ internal static class RoutingChecks
         }
     }
 
-    internal static async Task HandshakeLimit(Action<bool, string> check, PadFault fault)
+    internal static async Task HandshakeLimit(Action<bool, string> check, PadFault fault, bool editSdk = false)
     {
         var rig = Pair();
         rig.InitialPadFailure = fault;
@@ -314,6 +311,10 @@ internal static class RoutingChecks
         int[] expected = [1, 2, 3, 4, 4, 4, 5, 6, 6, 6, 7, 8, 9, 9, 9, 10];
         for (int step = 0; step < expected.Length; step++)
         {
+            // The last retry is already pending. Rechecking SDK ownership
+            // must not buy another three attempts on the same USB paths.
+            if (editSdk && step == 3) prefs = prefs with { SdkPort = 6754 };
+            if (editSdk && step == 12) prefs = prefs with { OpenRgbMemoryOnly = true };
             if (step == 9)
             {
                 rig.Pad!.Reject = true;
@@ -332,8 +333,9 @@ internal static class RoutingChecks
                 (healthy ? rig.Pad is { Closed: false } pad &&
                     pad.Requests[^1].AsSpan(15, 3).SequenceEqual(new byte[] { color.R, color.G, color.B }) :
                     rig.Pad is { Closed: true } failed && (step == 9 || failed.Reads == (firmware ? 5 : 6))),
-                $"{fault} scan {step} respects the shared three-retry cap, recovery and replacement");
+                $"{fault} scan {step} respects the shared three-retry cap, recovery and replacement (SDK edit={editSdk}, opens={rig.Opens(Chroma)})");
         }
+        if (editSdk) check(rig.Forced == 4, "SDK port and memory-only edits still force SDK checks");
     }
 
     internal static async Task ChromaReplug(Action<bool, string> check)
@@ -367,7 +369,7 @@ internal static class RoutingChecks
             "successful replug clears retry state without reconnecting other transports");
     }
 
-    internal static async Task NoChromaSurvivors(Action<bool, string> check, PadFault fault, bool pair)
+    internal static async Task NoChromaSurvivors(Action<bool, string> check, PadFault fault, bool pair, bool editSdk = false)
     {
         var rig = Pair();
         if (!pair) rig.ChromaPaths = [rig.ChromaPaths![1]];
@@ -383,6 +385,7 @@ internal static class RoutingChecks
         async Task Frame(int step, int attempts)
         {
             var previous = Volatile.Read(ref report);
+            if (editSdk && step == 3) prefs = prefs with { OpenRgbMemoryOnly = true };
             Volatile.Write(ref clock.Tick, step * 60);
             var color = new Rgb(10, 14, (byte)(step + 2));
             router.Send(prefs, color);
@@ -398,7 +401,7 @@ internal static class RoutingChecks
         for (int step = allowed; step < 9; step++) await Frame(step, allowed);
         var last = Volatile.Read(ref report).Sources.Single(s => s.Kind == Chroma);
         check(last.Fault is { RetrySeconds: 0 } && rig.Opens(Chroma) == allowed && rig.Opens(Aura) == 1 &&
-            !rig.Overlap, $"{fault}, all {(pair ? 2 : 1)} endpoints unavailable: cap includes the final failure");
+            !rig.Overlap, $"{fault}, all {(pair ? 2 : 1)} endpoints unavailable: cap includes the final failure (SDK edit={editSdk}, opens={rig.Opens(Chroma)})");
         rig.FailAttempts = allowed;
         Volatile.Write(ref clock.Tick, 9 * 60);
         if (pair) rig.ChromaPaths = [rig.ChromaPaths![0], rig.ChromaPaths[1] + "-new"];

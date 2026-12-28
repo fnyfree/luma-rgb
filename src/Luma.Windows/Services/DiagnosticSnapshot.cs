@@ -351,6 +351,7 @@ internal static class DiagnosticSnapshot
             if (apps.IGame) running.Add("iGame Center");
             if (apps.MysticLight) running.Add("MSI Mystic Light");
             if (apps.Fusion) running.Add("技嘉 RGB Fusion / GCC");
+            running.AddRange(HardwareSummary.UsbPrograms(apps.OtherUsb));
             if (apps.SteelSeries) running.Add("SteelSeries GG / Engine");
             if (apps.Lighting) running.Add(apps.IdleGroup ? "ASUS LightingService（同步组已关）" : "ASUS LightingService");
             if (background.Trcc) running.Add("TRCC");
