@@ -7,7 +7,7 @@ namespace Luma.Windows.Services;
 internal enum Handoff
 {
     Ready, Busy, Legacy, Access, Timeout, Cancelled, Failed, Invalid,
-    OtherDesktop, HardwareBusy, LegacyDesktop
+    OtherDesktop, HardwareBusy, LegacyDesktop, LoginTimeout
 }
 internal enum LaunchIntent { Normal, Prepare, Switch, Admin, Invalid }
 
@@ -248,6 +248,7 @@ internal sealed class UpdateGate : IDisposable
         Handoff.Access => "无法请求管理员权限，请检查程序位置和当前账户。",
         Handoff.Cancelled => "已取消管理员启动。",
         Handoff.Timeout => "等待原程序释放设备超时，请检查托盘状态。",
+        Handoff.LoginTimeout => "读取 Windows 登录任务超时，请稍后重试。",
         Handoff.Invalid => "请使用相同的 Windows 登录账户和会话。",
         Handoff.OtherDesktop => "请在这台电脑连接显示器的本地桌面打开 Luma RGB。其他会话可用 --preview 预览。",
         Handoff.HardwareBusy => "另一桌面仍在使用设备。请等它保存并退出，或在原桌面处理未完成的操作后重试。",

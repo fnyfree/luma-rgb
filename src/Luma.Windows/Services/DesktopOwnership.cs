@@ -173,11 +173,23 @@ internal sealed class DesktopOwnership(string owner, string file, bool elevated,
 
             // Never retire an existing tray (including --switch) before a
             // requested UAC. Cancelling must leave the original owner intact.
-            if (Portable && !elevated && !silent && intent is (LaunchIntent.Normal or LaunchIntent.Switch) &&
-                await preferAdmin())
+            if (Portable && !elevated && !silent && intent is (LaunchIntent.Normal or LaunchIntent.Switch))
             {
-                RequestedAdmin = true;
-                return console!.Attached ? Handoff.Access : Handoff.OtherDesktop;
+                // Scheduler RPCs can block before the ACL walk even starts.
+                // Bound the whole read while we hold the startup ticket. Only
+                // this continuation may decide to elevate or retire a tray.
+                bool prefer;
+                try
+                {
+                    prefer = await preferAdmin().WaitAsync(TimeSpan.FromMilliseconds(Math.Min(timeoutMs, 4000)));
+                }
+                catch (TimeoutException) { return Handoff.LoginTimeout; }
+                if (!console!.Attached) return Handoff.OtherDesktop;
+                if (prefer)
+                {
+                    RequestedAdmin = true;
+                    return Handoff.Access;
+                }
             }
             if (console is { Attached: false }) return Handoff.OtherDesktop;
 

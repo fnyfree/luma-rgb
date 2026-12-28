@@ -148,6 +148,32 @@ internal static class DesktopOwnershipChecks
                 requested.RequestedAdmin && !requested.OwnsHardware,
                 "manual start with administrator login requests UAC before any device or settings access");
         }
+        using (var delayed = Start(1))
+        using (var successor = Start(1, true))
+        {
+            // A scheduler RPC can remain blocked past the ACL walk's own
+            // cancellation budget. No actual scheduler or UAC is involved.
+            var lookup = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pending = delayed.EnterAsync(LaunchIntent.Switch, false, () => false, () => lookup.Task, 80);
+            try
+            {
+                var first = await Task.WhenAny(pending, Task.Delay(2000));
+                check(first == pending && await pending == Handoff.LoginTimeout &&
+                    !delayed.RequestedAdmin && !delayed.OwnsHardware,
+                    "a stalled login query cannot hold the startup ticket indefinitely or request elevation");
+                check(await Enter(successor, wait: 0) == null && successor.CanStart,
+                    "an administrator login can proceed before a timed-out lookup returns");
+                lookup.SetResult(true);
+                await Task.Yield();
+                check(!delayed.RequestedAdmin && !delayed.CanStart && successor.CanStart,
+                    "a late preference result cannot retire the new owner or revive a UAC request");
+            }
+            finally
+            {
+                lookup.TrySetResult(true);
+                await pending;
+            }
+        }
         using (var loggedOut = Start(1))
         {
             check(await loggedOut.EnterAsync(LaunchIntent.Normal, false, () => false, () =>
