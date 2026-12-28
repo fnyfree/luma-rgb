@@ -18,6 +18,7 @@ internal static class Program
         Hardware.Register(Add, AddAsync);
         OpenRgbChecks.Register(Add, AddAsync);
         Add("Every motherboard index entry matches its transport, USB ID, SDK zone layout and modes", BoardIndex.Verify);
+        Add("Published direct USB lists exactly match the product filters for each vendor", UsbIndex.Verify);
         EneChecks.Register(Add);
         TrccChecks.Register(Add);
         Worker.Register(AddAsync);

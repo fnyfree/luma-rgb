@@ -23,6 +23,8 @@ internal sealed class ScreenClip : IDisposable
     private readonly byte[] _frame;
     internal ClipInfo Info { get; }
     internal int Index(int time) => Playback.Find(_times, time);
+    internal int FrameEnd(int index) => index + 1 < _times.Length ? _times[index + 1] : Info.Duration;
+    internal int FrameDuration(int index) => FrameEnd(index) - _times[index];
 
     public ScreenClip(string folder, string hash)
     {

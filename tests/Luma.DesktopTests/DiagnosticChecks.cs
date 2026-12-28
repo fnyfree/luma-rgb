@@ -128,7 +128,8 @@ internal static class DiagnosticChecks
             Screen = new() { Face = ScreenFace.Picture, ImageHash = new string('a', 64) }
         };
         var fixture = new Fixture();
-        var session = new Session(settings, new SettingsStore(folder.FullName), fixture);
+        var session = new Session(settings, new SettingsStore(folder.FullName), fixture)
+            { Desktop = new(true, true, true) };
         var loop = new DispatcherFrame();
         var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
         timeout.Tick += (_, _) => loop.Continue = false;
@@ -154,6 +155,8 @@ internal static class DiagnosticChecks
                 Service.Absent, false, Service.Running, Service.Running, PackageState.Missing, PackageState.Bundled);
             string log = DiagnosticSnapshot.WithEnvironment(session.ReadLogAsync().GetAwaiter().GetResult(), machine,
                 environment, session.Report, settings);
+            verify?.Invoke(log.Contains("控制权  ·  本地桌面独占  ·  管理员  ·  已接管普通权限进程"),
+                "snapshot reports the tray's actual desktop role and permission without exposing process or user identity");
             verify?.Invoke(log.Contains(OutputFactory.Compact ? "精简离线版" : "完整离线版") &&
                 log.Contains("OpenRGB  ·  可选兼容引擎未下载") && log.Contains("PawnIO  ·  随附离线包") &&
                 !log.Contains("便携版"), "offline diagnostic uses the component check rather than guessing from the executable");
@@ -239,8 +242,15 @@ internal static class DiagnosticChecks
         verify(DiagnosticSnapshot.SensorStatus(new(41, null, null, 0, Secret, true)) ==
             "CPU 温度 有 / 占用 缺  ·  显卡温度 缺 / 占用 有",
             "monitor diagnostics show availability, including real zeros, without vendor text or readings");
+        verify(DiagnosticSnapshot.SensorProviders(new MonitorSample(49, 73, 52, 28, Secret, false)
+            { Adl = true, CpuDirect = MemoryChipset.Amd }) == "AMD ADL、PawnIO · AMD Tctl" &&
+            DiagnosticSnapshot.SensorProviders(new MonitorSample(49, 73, 52, 28, Secret, false)
+            { Nvml = true, CpuDirect = MemoryChipset.Intel }) == "NVIDIA NVML、PawnIO · Intel 封装温度" &&
+            DiagnosticSnapshot.SensorProviders(default) == "",
+            "sensor origins use an allowlist without model names, temperatures, utilization or other raw strings");
         Sample(verify);
         SavedLayouts(verify);
+        DirectProfiles(verify);
         var orderTest = new DeviceReport(ConnectionState.Ready, "", [
             new LightDevice("ene-70", Secret, Secret, 8, DeviceClass.Memory)
                 { ControllerFirmware = "AUDA0-E6K5-0101", MemoryAddress = 0x70 }
@@ -304,7 +314,7 @@ internal static class DiagnosticChecks
         verify(shared.Length == 0, "effective linked memory exclusions are not misclassified as stale");
         verify(nativeSummary.Contains("ASUS Aura USB × 2") && nativeSummary.Contains("ENE 内存直连 × 2") &&
             nativeSummary.Contains("华硕独立 ARGB（实验） × 1") && nativeSummary.Contains("技嘉 USB（实验） × 1") &&
-            nativeSummary.Contains("赛睿 Aerox 2.4 GHz（实验） × 1") &&
+            nativeSummary.Contains("赛睿鼠标直连（实验） × 1") &&
             !nativeSummary.Contains("18F3") && !nativeSummary.Contains("ene-") && !nativeSummary.Contains(Secret),
             "native route changes reveal counts only, deduplicating and skipping still-connected outputs");
         verify(new[] { "", "ene-74", "ene-71x", "ene- 1", "aura-FFFF-0", "aura-1872-4",
@@ -358,7 +368,7 @@ internal static class DiagnosticChecks
                     (0x90, 0, 12), (0x91, 8, 761), (0x92, 65535, 65535)])
             };
         }, default);
-        string detail = AdapterReport.WithInterfaces("公开", shapes);
+        string detail = AdapterReport.WithInterfaces("公开", shapes, [new(0x1038, 0xFFFF)]);
         var candidate = shapes.Single(p => p.Model.Vendor == 0x0DB0);
         string ReportFields(UsbModel usb, HidShape shape) =>
             AdapterReport.WithInterfaces("", [new(usb, 0, shape)]);
@@ -380,6 +390,8 @@ internal static class DiagnosticChecks
             !detail.Contains("SerialABC") && !detail.Contains("unrelated"),
             "opt-in descriptors deduplicate collections, omit serials and skip unrelated VID/PIDs and input usages");
         verify(detail.Contains("相同描述 × 2") && detail.Contains("使用原厂控制或检查 OpenRGB SDK") &&
+            detail.Contains("1038:1830") && detail.Contains("1038:FFFF") &&
+            detail.Contains("未找到匹配描述") && detail.Split("当前型号未加入直连").Length == 2 &&
             detail.Contains("当前型号未加入直连") && detail.Contains("暂无法核对"),
             "duplicate interfaces, unsupported models and blocked descriptors remain distinct");
         var match = AdapterReport.WithInterfaces("公开", [
@@ -428,7 +440,29 @@ internal static class DiagnosticChecks
         verify(Session.BreathWindow(breathing, mixed, []) == 0 &&
             Session.HardwareInterval(breathing, mixed, ["fast"]).TotalMilliseconds == 30,
             "a faster controller with the same LED count recovers its unrestricted cadence");
+        var varied = new TransferCadence(board: true);
+        var smooth = new TransferCadence(board: true);
+        var other = new TransferCadence();
+        foreach (int duration in new[] { 84, 72, 78, 500, 76, 84, 74, 86 })
+        {
+            varied.Measure(TimeSpan.FromMilliseconds(duration));
+            other.Measure(TimeSpan.FromMilliseconds(duration));
+            smooth.Measure(TimeSpan.FromMilliseconds(84));
+        }
+        verify(varied.PeriodMs == 86 && smooth.PeriodMs == 91 && other.PeriodMs == 91,
+            "board scheduling keeps margin over the upper quartile without double counting mixed delays");
+        for (int i = 0; i < 8; i++) varied.Measure(TimeSpan.FromMilliseconds(i == 3 ? 500 : 84));
+        verify(varied.PeriodMs == 86,
+            "the hysteresis keeps one small update from oscillating the board cadence");
         LightDevice[] lights = [new("a", "", "", 1) { UniformColor = true }, new("b", "", "", 1)];
+        var directPace = new TransferCadence();
+        var via = lights[0] with { DirectUsb = new(0x3434, 0x0310) { ViaVersion = 12 }, Cadence = directPace };
+        verify(Session.HardwareInterval(breathing, [via], []).TotalMilliseconds == 30,
+            "a uniform native keyboard is not limited to the SDK mode interval");
+        for (int i = 0; i < 8; i++) directPace.Measure(TimeSpan.FromMilliseconds(72));
+        verify(Session.HardwareInterval(breathing, [via], []).TotalMilliseconds == 78 &&
+            Session.HardwareInterval(breathing, [via, lights[1]], []).TotalMilliseconds == 30,
+            "a slow native keyboard follows measured transfer cost without slowing another controller");
         verify(Session.HardwareInterval(breathing, lights, []).TotalMilliseconds == 30 &&
                Session.HardwareInterval(breathing, lights, ["b"]).TotalMilliseconds == 100 &&
                Session.HardwareInterval(breathing, lights, ["a", "b"]) == TimeSpan.Zero &&
@@ -505,5 +539,43 @@ internal static class DiagnosticChecks
         log.Connection(recovered, signal.Idle!);
         verify(log.Format().Contains("SignalRGB 正在运行") && log.Format().Contains("重试间隔 1s"),
             "a planner-level SignalRGB pause survives without a worker");
+    }
+    private static void DirectProfiles(Action<bool, string> verify)
+    {
+        (OutputKind kind, UsbLightProfile profile, int leds, string detail)[] cases =
+        [
+            (OutputKind.Mystic, new(0x0DB0, 0x0076, 2), 120, "JARGB 3 · RGB"),
+            (OutputKind.Nzxt, new(0x1E71, 0x2001, 4), 20, "通道位 0x08 · GRB"),
+            (OutputKind.Kraken, new(0x1E71, 0x2014, 2), 8, "通道位 0x02 · GRB"),
+            (OutputKind.Polychrome, new(0x26CE, 0x01A2, 3), 25, "灯区 3 · GRB"),
+            (OutputKind.Polychrome, new(0x26CE, 0x01A6, 5) { SwapRedGreen = true }, 12, "灯区 5 · RGB"),
+            (OutputKind.Corsair, new(0x1B1C, 0x0C0B, 2), 101, "每色 3 包"),
+            (OutputKind.UniHub, new(0x0CF2, 0xA105, 3), 64, "4 把风扇 · 0xE0 · RBG"),
+            (OutputKind.Chroma, new(0x1532, 0x0241, 5), 1, "MI_02 · 事务 0x1F"),
+            (OutputKind.Logitech, new(0x046D, 0xC08B) { HidPlus = new(0x71, 5), StaticIndex = 3 }, 1, "常亮索引 3"),
+            (OutputKind.Wooting, new(0x31E3, 0x1401), 1, "RGB565 0xF800"),
+            (OutputKind.Keychron, new(0x3434, 0x0310) { ViaVersion = 12 }, 1, "HSV 0/255/255")
+        ];
+        foreach (var (kind, profile, leds, detail) in cases)
+        {
+            var lamp = new LightDevice(Secret, Secret, Secret, leds, DeviceClass.Peripheral)
+                { DirectUsb = profile, UniformColor = leds == 1, Command = new() };
+            lamp.Command.Completed(new(255, 0, 0));
+            var report = new DeviceReport(ConnectionState.Ready, Secret, [lamp])
+                { Sources = [new(kind, ConnectionState.Ready, Secret, 1)] };
+            string parameters = AdapterReport.LightValues(report);
+            var plain = new StringBuilder();
+            DiagnosticSnapshot.AppendDevices(plain, report, []);
+            if (!parameters.Contains(detail) || !parameters.Contains("#FF0000") ||
+                parameters.Contains(Secret) || plain.ToString().Contains(Secret) ||
+                plain.ToString().Contains(detail) || plain.ToString().Contains("#FF0000") ||
+                plain.ToString().Contains("模式间隔")) throw new Exception($"Bad opt-in profile for {kind}: {parameters}");
+        }
+        var invalid = new StringBuilder();
+        AdapterReport.AppendUsb(invalid, new(0xFFFF, 0xFFFF, 240), null, 0, null);
+        AdapterReport.AppendUsb(invalid, new(0x1E71, 0x2001, 5), OutputKind.Nzxt, 1, null);
+        AdapterReport.AppendUsb(invalid, new(0x1E71, 0x2001, 1), OutputKind.Chroma, 1, null);
+        AdapterReport.AppendUsb(invalid, new(0x3434, 0x0310) { ViaVersion = 239 }, OutputKind.Keychron, 1, null);
+        verify(invalid.Length == 0, "expanded USB diagnostics validate model, transport and layout without paths, names or raw replies");
     }
 }

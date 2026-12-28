@@ -78,13 +78,25 @@ internal static class HardwareSummary
         "MSI" => "微星", "Gigabyte" => "技嘉", "ASUS" => "华硕", _ => "主板"
     };
 
-    internal static string SteelStatus(SteelSeriesPort port, DeviceReport? report)
+    internal static string SteelStatus(SteelSeriesPort port, DeviceReport? report, Preferences? direct = null)
     {
         if (report?.Devices.Any(d => d.SteelSeriesProduct == port.Product) == true) return "已接入灯区";
         if (report?.Skipped.Any(s => s.Device.SteelSeriesProduct == port.Product) == true) return "已跳过，见上方原因";
         if (port.Receiver != null && !port.Interface3) return "未发现接收器的灯控接口，请唤醒外设并重新连接接收器。";
-        if (port.LampArray == true) return "可用 Windows 动态照明。请先退出其他灯控，再切换输出方式。";
         bool sdk = report?.Sources.Any(s => s.Kind == OutputKind.OpenRgb && s.SdkVersion > 0) == true;
+        if (direct is { Output: OutputKind.Auto } && !sdk && SteelSeriesUsb.Native(port.Product) &&
+            report?.Sources.Any(s => s.Kind == OutputKind.AuraSdk) != true)
+        {
+            if (!port.Interface3) return "未发现鼠标灯控接口，请检查 USB 连接。";
+            bool extra = SteelSeriesUsb.Extra(port.Product);
+            bool opted = extra ? (direct.DirectUsb & UsbLighting.SteelExtra) != 0 : direct.DirectSteelSeries;
+            if (opted) return SteelSeriesUsb.Radio(port.Product)
+                ? "已开启直连。请唤醒鼠标、退出 GG，再点「重新连接」。"
+                : "已开启直连。请退出 GG，检查 USB 连接后再试。";
+            return extra ? "退出 GG 后可启用「赛睿扩展鼠标直连」。"
+                : "退出 GG 后可启用「赛睿 Aerox 2.4 GHz 直连」。";
+        }
+        if (port.LampArray == true) return "可用 Windows 动态照明。请先退出其他灯控，再切换输出方式。";
         if (port.Receiver == null) return sdk ? "OpenRGB 未返回匹配灯区，请核对设备型号。" :
             "尚未取得灯控。请在「硬件扩展」检查接口。";
         return sdk ? "OpenRGB 未返回匹配灯区。请唤醒外设，检查 GG 灯光同步后重新扫描。" :
@@ -111,7 +123,7 @@ internal static class HardwareSummary
     // Explicitly compose the fields to share. Device paths, serials, SDK-provided names, free-form
     // errors and user settings can contain identifying data and are never copied into the report.
     internal static string Describe(Inventory? machine, DeviceReport report, OutputKind output,
-        Background? background = null, bool companion = false)
+        Background? background = null, bool companion = false, Preferences? direct = null)
     {
         var version = typeof(App).Assembly.GetName().Version?.ToString(3);
         var text = new StringBuilder().AppendLine($"Luma RGB {version}  ·  {Edition(background)}")
@@ -124,7 +136,7 @@ internal static class HardwareSummary
             if (machine.Aura) text.AppendLine("发现 ASUS Aura USB 接口");
             if (machine.CommonMystic) text.AppendLine("发现微星 Mystic Light USB 接口");
             foreach (var port in machine.SteelSeries)
-                text.AppendLine($"{port.Label}  ·  {SteelStatus(port, report)}");
+                text.AppendLine($"{port.Label}  ·  {SteelStatus(port, report, direct)}");
             foreach (var group in machine.Memory.GroupBy(m => (m.Manufacturer, m.Part, m.Standard, m.Capacity)))
             {
                 var m = group.Key;
@@ -180,6 +192,14 @@ internal static class HardwareSummary
             if (state is { IGame: true }) text.AppendLine("iGame Center  ·  正在运行");
             if (state is { Fusion: true }) text.AppendLine("技嘉 RGB Fusion / GCC  ·  正在运行");
             if (state is { MysticLight: true }) text.AppendLine("MSI Mystic Light  ·  正在运行");
+            if ((state?.OtherUsb & UsbOwner.Nzxt) == UsbOwner.Nzxt) text.AppendLine("NZXT CAM / liquidctl  ·  正在运行");
+            if ((state?.OtherUsb & UsbOwner.Corsair) == UsbOwner.Corsair) text.AppendLine("iCUE / liquidctl  ·  正在运行");
+            if ((state?.OtherUsb & UsbOwner.Polychrome) == UsbOwner.Polychrome) text.AppendLine("华擎 Polychrome  ·  正在运行");
+            if ((state?.OtherUsb & UsbOwner.Chroma) == UsbOwner.Chroma) text.AppendLine("雷蛇 Synapse / Chroma SDK  ·  正在运行");
+            if ((state?.OtherUsb & UsbOwner.Logitech) == UsbOwner.Logitech) text.AppendLine("罗技 G HUB / LGS / Options+  ·  正在运行");
+            if ((state?.OtherUsb & UsbOwner.UniHub) == UsbOwner.UniHub) text.AppendLine("联力 L-Connect  ·  正在运行");
+            if ((state?.OtherUsb & UsbOwner.Wooting) == UsbOwner.Wooting) text.AppendLine("Wootility  ·  正在运行");
+            if ((state?.OtherUsb & UsbOwner.Keychron) == UsbOwner.Keychron) text.AppendLine("VIA / Keychron 工具  ·  正在运行");
             if (state is { SteelSeries: true }) text.AppendLine("SteelSeries GG / Engine  ·  正在运行");
             if (background.Trcc) text.AppendLine("TRCC  ·  正在运行");
         }
@@ -194,7 +214,18 @@ internal static class HardwareSummary
         OutputKind.Nvidia => "NVIDIA 灯区",
         OutputKind.Ene => "ENE 内存直连",
         OutputKind.Fusion => "技嘉 USB（实验）",
-        OutputKind.SteelSeries => "赛睿 Aerox 2.4 GHz（实验）",
+        OutputKind.Mystic => "微星 Mystic Light USB（实验）",
+        OutputKind.Nzxt => "NZXT HUE 2 / RGB 2023（实验）",
+        OutputKind.Kraken => "NZXT Kraken X3 / Z3（实验）",
+        OutputKind.Wled => "WLED 局域网（实验）",
+        OutputKind.Polychrome => "华擎 Polychrome USB（实验）",
+        OutputKind.Corsair => "海盗船 Lighting Node / Commander Pro（实验）",
+        OutputKind.Chroma => "雷蛇 Chroma USB（实验）",
+        OutputKind.Logitech => "罗技 LIGHTSYNC USB（实验）",
+        OutputKind.UniHub => "联力 SL V2 灯控（实验）",
+        OutputKind.Wooting => "Wooting RGB 键盘（实验）",
+        OutputKind.Keychron => "Keychron VIA 键盘（实验）",
+        OutputKind.SteelSeries => "赛睿鼠标直连（实验）",
         OutputKind.OpenRgb => "OpenRGB SDK", OutputKind.Windows => "Windows 动态照明", _ => "仅预览"
     };
 

@@ -27,6 +27,7 @@ internal sealed class HidWriteWindow : IDisposable
     // to tell which path a connection really took.
     internal static int Groups;
     private readonly ITransport _transport;
+    private bool _firstFinishesLast;
     private readonly byte[] _data;
     private readonly NativeOverlapped[] _ops;
     private readonly EventWaitHandle[] _events;
@@ -159,7 +160,7 @@ internal sealed class HidWriteWindow : IDisposable
     private void WriteGroup(SafeFileHandle file, int count, CancellationToken cancellation)
     {
         Interlocked.Increment(ref Groups);
-        int posted = 0;
+        int posted = 0, lastPending = -1;
         try
         {
             while (posted < count)
@@ -171,10 +172,12 @@ internal sealed class HidWriteWindow : IDisposable
                 // Avoid a second kernel transition for every report.
                 if (!_transport.Submit(file, _start + pos, (uint)_size, ref _ops[posted], out int code))
                     throw new IOException("USB 传输中断。", code);
+                if (code == 997) lastPending = posted; // ERROR_IO_PENDING
                 posted++;
             }
             Settle(posted, _size, Environment.TickCount64 + GroupMilliseconds,
-                (slot, wait) => Await(file, slot, wait, cancellation));
+                (window: this, file, lastPending, cancellation), static (batch, slot, wait) =>
+                    batch.window.Await(batch.file, slot, wait, batch.lastPending, batch.cancellation));
             posted = 0;
         }
         finally
@@ -205,16 +208,20 @@ internal sealed class HidWriteWindow : IDisposable
     // transfer. A short transfer leaves part of a report on the wire: it is neither
     // a pending report nor a refusal of queued ones and must not look like either.
     internal static void Settle(int count, int size, long deadline, Func<int, int, uint> wait)
+        => Settle(count, size, deadline, wait, static (callback, slot, ms) => callback(slot, ms));
+
+    private static void Settle<T>(int count, int size, long deadline, T state, Func<T, int, int, uint> wait)
     {
         for (int slot = 0; slot < count; slot++)
-            if (wait(slot, (int)Math.Max(0, deadline - Environment.TickCount64)) != size)
+            if (wait(state, slot, (int)Math.Max(0, deadline - Environment.TickCount64)) != size)
                 throw new IOException("USB 数据长度不匹配。", 24);
     }
 
     // Waits up to `wait` milliseconds for one report, in steps the caller's token can
     // interrupt at once. A report that has already completed returns without waiting.
-    private uint Await(SafeFileHandle file, int slot, int wait, CancellationToken cancellation)
+    private uint Await(SafeFileHandle file, int slot, int wait, int lastPending, CancellationToken cancellation)
     {
+        bool triedTail = false;
         while (true)
         {
             if (_transport.Result(file, ref _ops[slot], out uint length, 0, out int error)) return length;
@@ -223,11 +230,23 @@ internal sealed class HidWriteWindow : IDisposable
             cancellation.ThrowIfCancellationRequested();
             if (wait <= 0) throw new IOException("USB 未完成传输（258）。", 258);
             long until = Environment.TickCount64 + wait;
-            if (!cancellation.CanBeCanceled) _events[slot].WaitOne(wait);
+            // For an ordered endpoint, sleep through the rest of the group
+            // instead of waking on each packet. The tail is only a wake hint:
+            // every result and byte count is still checked in submission order.
+            // If it completed first, continue waiting on this slot within
+            // the original budget. Never wait twice on a signaled tail.
+            // Some endpoints signal in reverse order. Learn that per open
+            // window. If another slot later blocks, restore ordered batching.
+            if (triedTail && slot == 0) _firstFinishesLast = true;
+            else if (slot > 0) _firstFinishesLast = false;
+            int wake = _firstFinishesLast ? slot : Math.Max(lastPending, slot);
+            triedTail = wake > slot;
+            lastPending = -1;
+            if (!cancellation.CanBeCanceled) _events[wake].WaitOne(wait);
             else
             {
                 _signals ??= new WaitHandle[2];
-                _signals[0] = _events[slot];
+                _signals[0] = _events[wake];
                 _signals[1] = cancellation.WaitHandle;
                 WaitHandle.WaitAny(_signals, wait);
             }
@@ -255,6 +274,7 @@ internal sealed class HidWriteWindow : IDisposable
     internal interface ITransport
     {
         // False carries the error of a report the controller would not take.
+        // True with 997 means its event will signal asynchronous completion.
         bool Submit(SafeFileHandle file, nint buffer, uint size, ref NativeOverlapped io, out int error);
         // True once a report completed, with the bytes it transferred. False carries
         // 996 while it is still pending after the wait, or the error it failed with.

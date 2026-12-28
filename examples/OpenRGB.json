@@ -1,0 +1,28 @@
+{
+  "profile_name": "Desk",
+  "profile_version": 6,
+  "base_color": 13117610,
+  "controllers": [
+    {
+      "active_mode": 0,
+      "modes": [
+        { "color_mode": 1, "flags": 0 }
+      ],
+      "colors": [0, 15772736, 15772736, 12550399]
+    },
+    {
+      "active_mode": 1,
+      "modes": [
+        { "color_mode": 3, "flags": 0 },
+        {
+          "color_mode": 2,
+          "colors": [4439551],
+          "flags": 16,
+          "brightness_min": 0,
+          "brightness_max": 255,
+          "brightness": 166
+        }
+      ]
+    }
+  ]
+}

@@ -9,18 +9,56 @@ internal static class Files
 
     public static void Register(Action<string, Action> test)
     {
+        test("Per-family USB settings, sensor opt-in and blackout survive an ordinary restart", () => WithTemp(folder =>
+        {
+            var all = Enum.GetValues<UsbLighting>().Aggregate(UsbLighting.None, (set, flag) => set | flag);
+            var configured = new Preferences
+            {
+                Output = OutputKind.Auto, Power = false, DirectUsb = all, CorsairLeds = 172,
+                UniFans = new(2, 0, 3, 6), Screen = new() { Enabled = true, DirectCpu = true },
+                WledAddress = "192.168.10.5"
+            };
+            new SettingsStore(folder).Save(configured);
+            var saved = new SettingsStore(folder).Load();
+            True(saved.Notice == null && saved.Settings.MysticEnabled && !saved.Settings.Power);
+            Equal(all, saved.Settings.DirectUsb);
+            Equal(configured.Screen, saved.Settings.Screen);
+            Equal(configured.WledAddress, saved.Settings.WledAddress);
+            Equal(configured.CorsairLeds, saved.Settings.CorsairLeds);
+            Equal(configured.UniFans, saved.Settings.UniFans);
+            var off = configured with { DirectUsb = UsbLighting.None, WledAddress = null };
+            new SettingsStore(folder).Save(off);
+            var next = new SettingsStore(folder).Load();
+            True(next.Notice == null && next.Settings.DirectUsb == UsbLighting.None && next.Settings.WledAddress == null);
+        }));
+        test("A corrupt main file cannot silently reauthorize a WLED address from backup", () => WithTemp(folder =>
+        {
+            var store = new SettingsStore(folder);
+            var opted = new Preferences { WledAddress = "10.0.0.7", Power = false };
+            store.Save(opted);
+            store.Save(opted with { WledAddress = null });
+            File.WriteAllText(Path.Combine(folder, "settings.json"), "{");
+            var recovered = new SettingsStore(folder).Load();
+            True(recovered.Notice?.Contains("WLED") == true && !recovered.Settings.Power &&
+                recovered.Settings.WledAddress == null);
+        }));
         test("All shipped examples parse and round-trip in the native format", () =>
         {
             var root = Path.Combine(AppContext.BaseDirectory, "examples");
             var files = Directory.GetFiles(root);
-            Equal(4, files.Length);
+            Equal(5, files.Length);
             foreach (var path in files)
             {
                 var example = SceneFile.Read(path).Scenes;
-                var expected = Path.GetExtension(path) == ".hex" ? 6 : Path.GetFileName(path) == "桌面灯光.json" ? 3 : 1;
+                var expected = Path.GetExtension(path) == ".hex" ? 6 :
+                    Path.GetFileName(path) is "桌面灯光.json" or "OpenRGB.json" ? 3 : 1;
                 Equal(expected, example.Length);
                 True(example.SequenceEqual(SceneFile.Parse(SceneFile.Export(example)).Scenes));
             }
+            var imported = SceneFile.Read(Path.Combine(root, "OpenRGB.json"));
+            Equal("OpenRGB", imported.Source);
+            Equal(65, imported.Scenes[2].Brightness);
+            Equal(Effect.Solid, imported.Scenes[1].Effect);
             var deep = SceneFile.Read(Path.Combine(root, "桌面灯光.json")).Scenes[1];
             Equal("静谧深海", deep.Name);
             Equal(48, deep.Brightness);
@@ -160,6 +198,49 @@ internal static class Files
                 ok with { Rules = [rule with { Brightness = 101 }] }, ok with { Rules = [null!] },
                 ok with { Current = null! }, ok with { Current = Scene.Default with { Name = new string('a', 33) } } };
             foreach (var item in invalid) Throws<InvalidDataException>(() => item.Validate());
+        });
+        test("OpenRGB JSON extracts palettes only from active modes, retaining no identifying fields or plug-ins", () =>
+        {
+            var imported = Parse("""
+            {"profile_version":6,"profile_name":"private-profile","base_color":255,
+             "plugins":{"action":"private-url"},"controllers":[
+              {"serial":"private-serial","location":"private-path","name":"private-model",
+               "colors":[0,65280,65280,16711680,255],"active_mode":1,
+               "modes":[{"color_mode":2,"colors":[12345]},{"color_mode":1}]},
+              {"active_mode":0,"modes":[{"color_mode":3,"colors":[1]}],
+               "zones":[{"active_mode":0,"modes":[{"color_mode":2,"colors":[197121,255],
+                   "flags":16,"brightness_min":90,"brightness_max":10,"brightness":70}]}]},
+              {"active_mode":0,"modes":[{"color_mode":2,"colors":[255]}]},
+              {"active_mode":0,"modes":[{"color_mode":1}],"colors":[0,0,0]},
+              {"active_mode":0,"modes":[{"color_mode":0}],"colors":[999]}]}
+            """);
+            var scenes = imported.Scenes;
+            Equal(4, scenes.Length);
+            Equal(new Rgb(255, 0, 0), scenes[0].Color);
+            Equal(new Rgb(0, 255, 0), scenes[1].Color);
+            Equal(new Rgb(0, 0, 255), scenes[1].Secondary);
+            Equal(new Rgb(1, 2, 3), scenes[2].Color);
+            Equal(new Rgb(255, 0, 0), scenes[2].Secondary);
+            Equal(25, scenes[2].Brightness);
+            Equal(Rgb.Black, scenes[3].Color);
+            True(!Encoding.UTF8.GetString(SceneFile.Export(scenes)).Contains("private-"));
+        });
+        test("Malformed OpenRGB modes, untrusted colors and unsupported revisions fail without partial import", () =>
+        {
+            const string before = "{\"profile_version\":6,\"profile_name\":\"test\",\"base_color\":1,\"controllers\":[";
+            foreach (string body in new[] {
+                """{"active_mode":1,"modes":[{"color_mode":1}]}""",
+                """{"active_mode":-2,"modes":[{"color_mode":2}]}""",
+                """{"active_mode":0,"modes":[{"color_mode":2,"colors":[-1]}]}""",
+                """{"active_mode":0,"modes":[{"color_mode":2,"colors":[16777216]}]}""",
+                """{"active_mode":0,"modes":[{"color_mode":2,"colors":[1,2,"bad"]}]}""",
+                """{"active_mode":0,"modes":[{"color_mode":7}]}""",
+                """{"active_mode":0,"modes":[{"color_mode":2,"colors":[0],"flags":16,"brightness":1,"brightness_min":0,"brightness_max":0}]}""",
+                """{"active_mode":0,"modes":[{"color_mode":1}],"colors":[{}]}"""
+            }) Throws<InvalidDataException>(() => Parse(before + body + "]}"));
+            Throws<InvalidDataException>(() => Parse("""{"profile_version":6,"profile_name":"empty"}"""));
+            Throws<InvalidDataException>(() => Parse("""{"profile_version":7,"profile_name":"new","base_color":1}"""));
+            Throws<InvalidDataException>(() => Parse("OPENRGB_PROFILE\0"));
         });
         test("Migration diagnostic belongs to the chosen settings file and cannot re-enable a legacy engine", () => WithTemp(folder =>
         {

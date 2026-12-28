@@ -188,7 +188,7 @@ public partial class MainWindow : Window
         {
             // The successor checks the tray's save and drain verdict. A cancelled
             // prompt leaves both the current process and the login preference alone.
-            var result = await Task.Run(() => UpdateGate.ElevateAsync(LaunchIntent.Switch, UpdateGate.CurrentScope()));
+            var result = await Task.Run(() => UpdateGate.ElevateAsync(LaunchIntent.Admin, UpdateGate.CurrentScope()));
             if (result != Handoff.Ready) ToastMessage(UpdateGate.Explain(result));
         }
         finally { _requestingAdmin = false; }

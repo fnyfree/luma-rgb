@@ -156,7 +156,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                 if (PawnBus.Elevated) throw new DeviceBusyException("仅可在普通权限下启动临时兼容引擎。");
                 session.Record(new(LogArea.Engine, LogState.Start));
                 int port = session.Settings.SdkPort;
-                bool? preserveMsi = session.Settings.PreserveMsiBoard;
+                bool? preserveMsi = session.Settings.ReserveMsiForSdk;
                 var output = session.Settings.Output;
                 if (output is not (OutputKind.Auto or OutputKind.OpenRgb))
                     throw new DeviceBusyException("先把输出方式切换为「自动连接」或「OpenRGB SDK」。");
@@ -176,7 +176,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                         await Task.Run(() => AuraHid.Enumerate().Any(CanReserveAura), token)));
                 using var gate = await router.PauseAsync("正在移交灯光控制权…", token);
                 token.ThrowIfCancellationRequested();
-                if (session.Settings.SdkPort != port || session.Settings.PreserveMsiBoard != preserveMsi ||
+                if (session.Settings.SdkPort != port || session.Settings.ReserveMsiForSdk != preserveMsi ||
                     session.Settings.Output != output)
                     throw new DeviceBusyException("输出方式已改变，取消本次启动。");
                 Show("正在查找更多设备，可随时取消…");

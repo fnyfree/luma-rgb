@@ -18,6 +18,21 @@ internal static class ScreenBusChecks
         internal volatile bool WrongThread;
         internal volatile bool Black;
         internal int FirstPixel;
+        internal volatile bool ThermalActive;
+        internal int ThermalRequests;
+
+        public MonitorSample ReadSensors(bool directCpu)
+        {
+            if (directCpu)
+            {
+                if (Active != 1 || Competing) throw new Exception("CPU sampled without an active screen");
+                Interlocked.Increment(ref ThermalRequests);
+            }
+            ThermalActive = directCpu;
+            return default;
+        }
+
+        public void ReleaseSensors() => ThermalActive = false;
 
         public bool Present() => Attached;
         public bool Busy() => Competing;
@@ -33,7 +48,7 @@ internal static class ScreenBusChecks
         {
             public byte Model => bus.Transfer.Model;
             public ScreenTransfer? LastTransfer { get; private set; }
-            public void Display(byte[] frame, CancellationToken cancellation)
+            public void Display(ReadOnlySpan<byte> frame, CancellationToken cancellation)
             {
                 int thread = Environment.CurrentManagedThreadId;
                 int owner = Interlocked.CompareExchange(ref bus.OwnerThread, thread, 0);
@@ -42,9 +57,9 @@ internal static class ScreenBusChecks
                 if (!bus.Attached) throw new IOException("Simulated unplug");
                 if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2)
                     throw new InvalidDataException("Unexpected packet");
-                bus.Black = frame.AsSpan(20).IndexOfAnyExcept((byte)0) == -1;
+                bus.Black = frame[20..].IndexOfAnyExcept((byte)0) == -1;
                 LastTransfer = bus.Transfer;
-                Volatile.Write(ref bus.FirstPixel, BitConverter.ToUInt16(frame, TrccProtocol.Header));
+                Volatile.Write(ref bus.FirstPixel, BitConverter.ToUInt16(frame[TrccProtocol.Header..]));
                 Interlocked.Increment(ref bus.Writes);
             }
             public void Dispose() => Interlocked.Decrement(ref bus.Active);
@@ -71,6 +86,9 @@ internal static class ScreenBusChecks
 
         var options = new ScreenSettings { Enabled = true, Face = ScreenFace.Clock };
         var request = new ScreenRequest(options, "", false, true, true, false, 0, 0, 1);
+        worker.Update(request with { Options = options with { Face = ScreenFace.Monitor, DirectCpu = true } });
+        await Until("no direct CPU without output", () => !Read().Connected && Read().Preview != null);
+        if (usb.ThermalRequests != 0 || usb.ThermalActive) throw new Exception("Preview used direct CPU");
         worker.Update(request);
         await Until("preview", () => Read().Preview is { PixelWidth: 320, PixelHeight: 240 });
         if (usb.Opens != 0 || usb.Writes != 0 || Read().Connected) throw new Exception("Preview used USB");
@@ -130,6 +148,20 @@ internal static class ScreenBusChecks
         if (!usb.Black) throw new Exception("Disable failed to clear the screen");
         worker.Update(request);
         await Until("enable", () => Read().Connected && !usb.Black);
+        var monitor = request with { Options = options with
+            { Face = ScreenFace.Monitor, UpdateSeconds = 10, DirectCpu = true } };
+        worker.Update(monitor);
+        await Until("direct CPU opt-in", () => usb.ThermalActive);
+        worker.Update(monitor with { Options = monitor.Options with { DirectCpu = false } });
+        await Until("direct CPU opt-out", () => !usb.ThermalActive);
+        worker.Update(monitor);
+        await Until("resume sensors", () => usb.ThermalActive);
+        worker.Update(monitor with { LightsOn = false, Observe = true });
+        await Until("no direct CPU in dark preview", () => !usb.ThermalActive && Read().Preview != null && usb.Black);
+        int requests = usb.ThermalRequests;
+        worker.Update(request);
+        await Until("clock does not sample CPU", () => Read().Connected && !usb.Black && !usb.ThermalActive);
+        if (usb.ThermalRequests != requests) throw new Exception("CPU access outside selected mode");
         // A valid timeline can contain a frame rejected during compositing,
         // after the reusable pixel surface was cleared. Returning to the previous
         // face must redraw it rather than send those partially modified pixels.
@@ -287,7 +319,7 @@ internal static class ScreenBusChecks
             await WaitFor(request with { Seek = 10000 }, () => Volatile.Read(ref bus.FirstPixel) != first);
             int second = Volatile.Read(ref bus.FirstPixel);
             await WaitFor(request with { Seek = 0 }, () => Volatile.Read(ref bus.FirstPixel) == first);
-            if (worker.Renders != 2 || Volatile.Read(ref report).Preview != null)
+            if (worker.Renders != 2 || worker.CanvasBytes != 0 || Volatile.Read(ref report).Preview != null)
                 throw new Exception("A replay decoded twice or leaked a preview");
             await WaitFor(request with { Observe = true, Paused = true, Seek = 10000 },
                 () => Volatile.Read(ref bus.FirstPixel) == second && Volatile.Read(ref report).Preview != null);
@@ -298,6 +330,31 @@ internal static class ScreenBusChecks
                 () => !bus.Black && Volatile.Read(ref bus.FirstPixel) == first);
             if (worker.Transfers?.Timing() == null) throw new Exception("Missing screen transfer sample");
             Console.WriteLine("PASS bounded LCD loop packets survive seek, preview, brightness and blackout");
+
+            var path = Path.Combine(folder.FullName, "still.png");
+            using (var photo = new System.Drawing.Bitmap(320, 240))
+            {
+                using (var graphics = System.Drawing.Graphics.FromImage(photo))
+                    graphics.Clear(System.Drawing.Color.CornflowerBlue);
+                photo.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            var picture = new ScreenSettings { Face = ScreenFace.Picture, Enabled = true,
+                ImageHash = ScreenRenderer.Import(path, folder.FullName), Brightness = 95 };
+            await WaitFor(request with { Options = picture }, () =>
+                Volatile.Read(ref bus.FirstPixel) != first && !bus.Black && worker.CanvasBytes == 0);
+            int photoPixel = Volatile.Read(ref bus.FirstPixel), draws = worker.Renders;
+            await WaitFor(request, () => Volatile.Read(ref bus.FirstPixel) == photoPixel);
+            if (worker.Renders != draws || worker.CanvasBytes != 0) throw new Exception("Still image redrawn during idle");
+            await WaitFor(request with { Options = picture with { Brightness = 25 } }, () =>
+                !bus.Black && Volatile.Read(ref bus.FirstPixel) != photoPixel && worker.CanvasBytes == 0);
+            await WaitFor(request with { Observe = true }, () =>
+                Volatile.Read(ref report).Preview != null && worker.CanvasBytes == TrccProtocol.PixelBytes);
+            await WaitFor(request with { Observe = false }, () =>
+                Volatile.Read(ref report).Preview == null && worker.CanvasBytes == 0);
+            await WaitFor(request with { LightsOn = false }, () => bus.Black && worker.CanvasBytes == 0);
+            await WaitFor(request with { LightsOn = true, Options = picture }, () =>
+                Volatile.Read(ref bus.FirstPixel) == photoPixel && worker.CanvasBytes == 0);
+            Console.WriteLine("PASS hidden still releases canvas, retains the packet and restores full preview and brightness");
         }
         finally { folder.Delete(true); }
     }
@@ -312,7 +369,7 @@ internal static class ScreenBusChecks
         {
             public byte Model => 51;
             // Deliberately ignores the cancellation, like a driver stuck in kernel space.
-            public void Display(byte[] frame, CancellationToken cancellation)
+            public void Display(ReadOnlySpan<byte> frame, CancellationToken cancellation)
             {
                 enter();
                 gate.Wait();

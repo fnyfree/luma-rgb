@@ -1,4 +1,6 @@
+using System.Collections.Frozen;
 using System.Runtime.InteropServices;
+using Luma.Core.Hardware;
 using RunningApps = Luma.Windows.Hardware.OutputFactory.RunningApps;
 
 namespace Luma.Windows.Hardware;
@@ -93,32 +95,80 @@ internal static class ControllerSnapshot
         return false;
     }
 
+    private enum App
+    {
+        OpenRgb, Signal, Lighting, IGame, Trcc, Mystic, Nzxt, Corsair, CorsairUsb, Polychrome,
+        Liquidctl, UniHub, Wooting, Keychron, Logitech, Chroma, Steel, Fusion
+    }
+
+    // Resolve the executable names directly from the native snapshot. No
+    // process strings, lowercase copies or new dictionaries on each scan.
+    private static FrozenDictionary<string, App> BuildIndex()
+    {
+        var names = new Dictionary<string, App>(StringComparer.OrdinalIgnoreCase);
+        void Register(App kind, params ReadOnlySpan<string> aliases)
+        {
+            foreach (var alias in aliases) names.Add(alias, kind);
+        }
+        Register(App.OpenRgb, "OpenRGB.exe");
+        Register(App.Signal, "SignalRGB.exe");
+        Register(App.Lighting, "LightingService.exe");
+        Register(App.IGame, "iGameCenter.exe", "iGameCenterService.exe");
+        Register(App.Trcc, "TRCC.exe", "USBLCD.exe", "USBLCDNEW.exe");
+        Register(App.Mystic, "LEDKeeper2.exe", "LEDKeeper.exe", "Mystic_Light_Service.exe", "MysticLight.exe");
+        Register(App.Nzxt, "NZXT CAM.exe", "NZXT CAM Helper.exe", "cam_helper.exe");
+        Register(App.Corsair, "iCUE.exe", "Corsair.Service.exe");
+        Register(App.CorsairUsb, "Corsair.Service.CpuIdRemote64.exe");
+        Register(App.Polychrome, "AsrPolychromeRGB.exe", "AsrPolychromeRGB64.exe", "AsrPolychromeRGBService.exe", "AsrLed.exe");
+        Register(App.Liquidctl, "liquidctl.exe");
+        Register(App.UniHub, "L-Connect 3.exe", "L-Connect.exe", "L-Connect-Service.exe", "LConnectService.exe");
+        Register(App.Wooting, "Wootility.exe", "Wootility Beta.exe");
+        Register(App.Keychron, "Keychron Launcher.exe", "VIA.exe", "Vial.exe", "Keychron Engine.exe");
+        Register(App.Logitech, "lghub.exe", "lghub_agent.exe", "LCore.exe", "logioptionsplus_agent.exe");
+        Register(App.Chroma, "Razer Synapse.exe", "RazerAppEngine.exe", "Razer Synapse Service.exe", "RazerSynapse.exe",
+            "RzSDKService.exe", "RzChromaStreamServer.exe", "RzChromaConnectServer.exe");
+        Register(App.Steel, "SteelSeriesGG.exe", "SteelSeriesEngine3.exe", "SteelSeriesGGClient.exe");
+        // gcc.exe is also a compiler. Match only the vendor's lighting programs.
+        Register(App.Fusion, "RGBFusion.exe", "RGBFusionRun.exe", "GCCService.exe", "GvLedService.exe");
+        return names.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static readonly FrozenDictionary<string, App>.AlternateLookup<ReadOnlySpan<char>> Programs =
+        BuildIndex().GetAlternateLookup<ReadOnlySpan<char>>();
+
     internal struct Matches
     {
         private int _openRgb;
-        private bool _signal, _lighting, _igame, _trcc, _mystic, _steel, _fusion;
+        private bool _signal, _lighting, _igame, _trcc, _mystic, _steel, _fusion, _otherMemory;
+        private UsbOwner _otherUsb;
         internal readonly RunningApps Apps => new(_signal, _openRgb != 0, _lighting, _igame, _trcc)
-            { SoleEnginePid = Math.Max(0, _openRgb), MysticLight = _mystic, SteelSeries = _steel, Fusion = _fusion };
+            { SoleEnginePid = Math.Max(0, _openRgb), MysticLight = _mystic, SteelSeries = _steel, Fusion = _fusion,
+                OtherUsb = _otherUsb, OtherMemory = _otherMemory };
 
         internal void Add(ReadOnlySpan<char> name, int pid)
         {
-            const StringComparison rule = StringComparison.OrdinalIgnoreCase;
-            if (name.Equals("OpenRGB.exe", rule)) _openRgb = _openRgb == 0 ? pid : -1;
-            else if (name.Equals("SignalRGB.exe", rule)) _signal = true;
-            else if (name.Equals("LightingService.exe", rule)) _lighting = true;
-            else if (name.Equals("iGameCenter.exe", rule) || name.Equals("iGameCenterService.exe", rule))
-                _igame = true;
-            else if (name.Equals("TRCC.exe", rule) || name.Equals("USBLCD.exe", rule) || name.Equals("USBLCDNEW.exe", rule))
-                _trcc = true;
-            else if (name.Equals("LEDKeeper2.exe", rule) || name.Equals("Mystic_Light_Service.exe", rule))
-                _mystic = true;
-            else if (name.Equals("SteelSeriesGG.exe", rule) || name.Equals("SteelSeriesEngine3.exe", rule) ||
-                name.Equals("SteelSeriesGGClient.exe", rule)) _steel = true;
-            // gcc.exe is also a compiler. Use the vendor's lighting service or
-            // dedicated RGB executable, never the ambiguous front-end name alone.
-            else if (name.Equals("RGBFusion.exe", rule) || name.Equals("RGBFusionRun.exe", rule) ||
-                name.Equals("GCCService.exe", rule) ||
-                name.Equals("GvLedService.exe", rule)) _fusion = true;
+            if (!Programs.TryGetValue(name, out var app)) return;
+            switch (app)
+            {
+                case App.OpenRgb: _openRgb = _openRgb == 0 ? pid : -1; break;
+                case App.Signal: _signal = true; break;
+                case App.Lighting: _lighting = true; break;
+                case App.IGame: _igame = true; break;
+                case App.Trcc: _trcc = true; break;
+                case App.Mystic: _mystic = true; break;
+                case App.Nzxt: _otherUsb |= UsbOwner.Nzxt | UsbOwner.Kraken; break;
+                case App.Corsair: _otherUsb |= UsbOwner.Corsair; _otherMemory = true; break;
+                case App.CorsairUsb: _otherUsb |= UsbOwner.Corsair; break;
+                case App.Polychrome: _otherUsb |= UsbOwner.Polychrome; _otherMemory = true; break;
+                case App.Liquidctl: _otherUsb |= UsbOwner.Corsair | UsbOwner.Nzxt | UsbOwner.Kraken; break;
+                case App.UniHub: _otherUsb |= UsbOwner.UniHub; break;
+                case App.Wooting: _otherUsb |= UsbOwner.Wooting; break;
+                case App.Keychron: _otherUsb |= UsbOwner.Keychron; break;
+                case App.Logitech: _otherUsb |= UsbOwner.Logitech; break;
+                case App.Chroma: _otherUsb |= UsbOwner.Chroma; break;
+                case App.Steel: _steel = true; break;
+                case App.Fusion: _fusion = true; break;
+            }
         }
     }
 }

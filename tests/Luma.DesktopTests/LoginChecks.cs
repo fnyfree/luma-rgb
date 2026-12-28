@@ -24,7 +24,13 @@ internal static class LoginChecks
             }
         }
         public LoginTask Task { get; set; }
-        public bool BlockRun, BlockCreate, BlockRemove;
+        public bool BlockRun, BlockCreate, BlockRemove, BlockUpgrade;
+        public void Upgrade()
+        {
+            if (BlockUpgrade) throw new IOException("denied");
+            if (Task != LoginTask.LoginOnly) throw new Exception("Unexpected task update");
+            Task = LoginTask.Active;
+        }
         public void Create()
         {
             if (BlockCreate) throw new IOException("denied");
@@ -99,6 +105,22 @@ internal static class LoginChecks
         Startup.Change(store, LoginMode.Off, true);
         check(Startup.Read(store) == LoginMode.Off && store.Task == LoginTask.Missing,
             "an administrator can remove a disabled login task");
+        store.Task = LoginTask.LoginOnly;
+        store.BlockUpgrade = true;
+        check(Startup.Read(store) == LoginMode.LoginOnly && WindowsLogin.PreferAdmin(store, () => true) &&
+            Refused(store, LoginMode.Automatic, false) && Refused(store, LoginMode.Automatic) &&
+            store.Task == LoginTask.LoginOnly && store.Run == null,
+            "the original login-only task remains effective and survives a cancelled or failed upgrade");
+        store.BlockUpgrade = false;
+        Startup.Change(store, LoginMode.Automatic, true);
+        check(store.Task == LoginTask.Active && store.Run == null && WindowsLogin.PreferAdmin(store, () => true) &&
+            !WindowsLogin.PreferAdmin(store, () => false) &&
+            !WindowsLogin.PreferAdmin(new Fake { Task = LoginTask.Other }, () => true) &&
+            !WindowsLogin.PreferAdmin(new Fake { Task = LoginTask.Disabled }, () => true) &&
+            !WindowsLogin.PreferAdmin(new Fake(), () => true),
+            "only a matching enabled task in a verified installation can request UAC on manual launch");
+        check(Refused(new Fake { Task = LoginTask.LoginOnly, Run = Startup.Command(File) }, LoginMode.Automatic),
+            "an ambiguous Run entry prevents in-place task migration");
         var descriptor = new RawSecurityDescriptor(WindowsLogin.Security(sid));
         var access = descriptor.DiscretionaryAcl!.Cast<CommonAce>().ToArray();
         check(descriptor.Owner!.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) &&
@@ -114,7 +136,25 @@ internal static class LoginChecks
             !WindowsLogin.ProtectedLocation(@"C:\Program Files\%APPDATA%\Luma.exe", root) &&
             !WindowsLogin.ProtectedLocation(@"C:\Users\owner\Luma.exe", root),
             "administrator tasks require a fixed Program Files subdirectory before ACL verification");
-        string xml = WindowsLogin.Definition(sid, File);
+        string xml = WindowsLogin.Definition(sid, File, sid);
+        var old = XElement.Parse(xml);
+        var n = old.Name.Namespace;
+        old.Descendants(n + "Source").Single().Value = "LumaRGB.Login.v1";
+        old.Descendants(n + "MultipleInstancesPolicy").Single().Value = "IgnoreNew";
+        old.Descendants(n + "SessionStateChangeTrigger").Single().Remove();
+        check(WindowsLogin.Matches(old.ToString(), sid, File) &&
+            !WindowsLogin.Matches(old.ToString().Replace("IgnoreNew", "Parallel"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("ConsoleConnect", "RemoteConnect"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("AllowStartOnDemand>false", "AllowStartOnDemand>true"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("PT0S", "PT1H"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("Parallel", "IgnoreNew"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("</SessionStateChangeTrigger>", "<Enabled>false</Enabled></SessionStateChangeTrigger>"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("</Triggers>", "<LogonTrigger/></Triggers>"), sid, File) &&
+            !WindowsLogin.Matches(xml.Replace("LumaRGB.Login.v2", "LumaRGB.Login.v1"), sid, File),
+            "v1 remains readable and v2 requires exactly one local console reconnect and one login trigger");
+        var different = XElement.Parse(xml);
+        different.Descendants(n + "SessionStateChangeTrigger").Single().Element(n + "UserId")!.Value = sid + "0";
+        check(!WindowsLogin.Matches(different.ToString(), sid, File), "the console trigger must target the logon account");
         check(WindowsLogin.Matches(xml, sid, File) && !WindowsLogin.Matches(xml, sid + "0", File) &&
             !WindowsLogin.Matches(xml, sid, File + "x") && !WindowsLogin.Matches(xml.Replace("--tray", "--admin"), sid, File) &&
             !WindowsLogin.Matches(xml.Replace("InteractiveToken", "Password"), sid, File) &&
@@ -128,7 +168,7 @@ internal static class LoginChecks
         string currentSid = current.User!.Value;
         string WithTrigger(string principal, string trigger)
         {
-            var task = XElement.Parse(WindowsLogin.Definition(principal, File));
+            var task = XElement.Parse(WindowsLogin.Definition(principal, File, principal));
             XNamespace ns = task.Name.Namespace;
             task.Descendants(ns + "LogonTrigger").Single().Element(ns + "UserId")!.Value = trigger;
             return task.ToString();
@@ -138,6 +178,10 @@ internal static class LoginChecks
             !WindowsLogin.Matches(WithTrigger(currentSid, ""), currentSid, File) &&
             !WindowsLogin.Matches(WithTrigger(sid, current.Name), sid, File),
             "saved logon triggers may use the current qualified name only with the matching principal SID");
+        check(WindowsLogin.Matches(WindowsLogin.Definition(currentSid, File, current.Name), currentSid, File) &&
+            !WindowsLogin.Matches(WindowsLogin.Definition(currentSid, File, current.Name.Split('\\').Last()), currentSid, File) &&
+            !WindowsLogin.Matches(WindowsLogin.Definition(sid, File, current.Name), sid, File),
+            "a bare name or a qualified name for the wrong principal cannot authorize a console trigger");
     }
 
     // Explicit read-only check. Registration may normalize more than NewTask.
@@ -180,12 +224,13 @@ internal static class LoginChecks
             dynamic task = service.NewTask(0);
             try
             {
-                task.XmlText = WindowsLogin.Definition(sid, File);
+                task.XmlText = WindowsLogin.Definition(sid, File, identity.Name);
                 string xml = task.XmlText;
                 if (!WindowsLogin.Matches(xml, sid, File) || task.Settings.ExecutionTimeLimit != "PT0S" ||
                     task.Settings.DisallowStartIfOnBatteries || task.Settings.StopIfGoingOnBatteries ||
                     task.Settings.AllowDemandStart || task.Settings.Hidden)
-                    throw new Exception("Windows did not preserve the intended login task");
+                    throw new Exception("Windows did not preserve the intended in-memory login task");
+
                 Console.WriteLine("PASS  Windows Task Scheduler in-memory XML round trip. No task registered.");
             }
             finally { Marshal.ReleaseComObject(task); }

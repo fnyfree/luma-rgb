@@ -349,6 +349,7 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
         if (edited == known) return current;
         bool Changed<T>(T a, T b) => !EqualityComparer<T>.Default.Equals(a, b);
         bool ChangedList<T>(T[] a, T[] b) => !ReferenceEquals(a, b) && !a.SequenceEqual(b);
+        var changedUsb = known.DirectUsb ^ edited.DirectUsb;
         return current with
         {
             Power = Changed(edited.Power, known.Power) ? edited.Power : current.Power,
@@ -369,10 +370,14 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             ReduceMotion = Changed(edited.ReduceMotion, known.ReduceMotion) ? edited.ReduceMotion : current.ReduceMotion,
             Output = Changed(edited.Output, known.Output) ? edited.Output : current.Output,
             SdkPort = Changed(edited.SdkPort, known.SdkPort) ? edited.SdkPort : current.SdkPort,
+            WledAddress = Changed(edited.WledAddress, known.WledAddress) ? edited.WledAddress : current.WledAddress,
             OpenRgbMemoryOnly = Changed(edited.OpenRgbMemoryOnly, known.OpenRgbMemoryOnly) ? edited.OpenRgbMemoryOnly : current.OpenRgbMemoryOnly,
             PreserveMsiBoard = Changed(edited.PreserveMsiBoard, known.PreserveMsiBoard) ? edited.PreserveMsiBoard : current.PreserveMsiBoard,
             DirectMemory = Changed(edited.DirectMemory, known.DirectMemory) ? edited.DirectMemory : current.DirectMemory,
             DirectFusion = Changed(edited.DirectFusion, known.DirectFusion) ? edited.DirectFusion : current.DirectFusion,
+            DirectUsb = (current.DirectUsb & ~changedUsb) | (edited.DirectUsb & changedUsb),
+            CorsairLeds = Changed(edited.CorsairLeds, known.CorsairLeds) ? edited.CorsairLeds : current.CorsairLeds,
+            UniFans = Changed(edited.UniFans, known.UniFans) ? edited.UniFans : current.UniFans,
             DirectAddressable = Changed(edited.DirectAddressable, known.DirectAddressable)
                 ? edited.DirectAddressable : current.DirectAddressable,
             DirectSteelSeries = Changed(edited.DirectSteelSeries, known.DirectSteelSeries)

@@ -344,6 +344,108 @@ internal static class Checks
             "only the configured SDK may resize in static mode and direct USB still stays out");
     }
 
+    internal static Inventory UsbInventory() =>
+        new Inventory("MPG B850 EDGE TI WIFI (MS-7E62)", [], [], false).WithUsb(
+        [
+            @"\\?\hid#vid_0db0&pid_0076#board", @"\\?\hid#vid_26ce&pid_01a2#strip",
+            @"\\?\hid#vid_1e71&pid_2001#cooler", @"\\?\hid#vid_1b1c&pid_0c10#node",
+            @"\\?\hid#vid_1e71&pid_2007#kraken",
+            @"\\?\hid#vid_1532&pid_0241&mi_02#keyboard", @"\\?\hid#vid_046d&pid_c08b&mi_01#mouse",
+            @"\\?\hid#vid_31e3&pid_1401&mi_02#keys", @"\\?\hid#vid_3434&pid_0310&mi_01#via",
+            @"\\?\hid#vid_0cf2&pid_a105&mi_01#fans", @"\\?\hid#vid_1038&pid_1836&mi_03#mouse",
+            @"\\?\hid#vid_1038&pid_1836&mi_02#other", @"\\?\hid#vid_3434&pid_ffff&mi_01#unknown"
+        ], []);
+
+    internal static void ShowUsbPanel(DevicesPage page, Session view)
+    {
+        view.Receive(new(PanelOp.Devices)
+        {
+            Devices = new(ConnectionState.Ready, "ENE 内存直连", [
+                new LightDevice("ene-71", "ENE DRAM", "PawnIO", 8, DeviceClass.Memory) { MemoryAddress = 0x71 },
+                new LightDevice("ene-73", "ENE DRAM", "PawnIO", 8, DeviceClass.Memory) { MemoryAddress = 0x73 }
+            ]) { Sources = [new(OutputKind.Ene, ConnectionState.Ready, "ENE 内存直连", 2)] }
+        });
+        page.ApplyInventory(UsbInventory());
+    }
+
+    private static void CheckUsbPanel(MainWindow window, Session view)
+    {
+        var page = (DevicesPage)window.ActivePage;
+        CheckBox Toggle(OutputKind kind) => Find<CheckBox>(page, HardwareSummary.Mode(kind));
+        ComboBox Fans() => Find<ComboBox>(page, "联力灯口 3 风扇数量");
+        bool Has(string text) => Descendants(page).OfType<TextBlock>().Any(t => t.Text.Contains(text));
+        var initial = view.Settings;
+        ShowUsbPanel(page, view);
+        Arrange(window, 875, 588);
+        Require(Has("可选 11 项") && !Has(HardwareSummary.Mode(OutputKind.Wooting)) &&
+            view.Settings == initial && UsbInventory().SteelSeries.Single().Label.Contains("Aerox 3"),
+            "many optional devices collapse without consent or duplicate collections, wired names stay visible");
+        Find<Button>(page, "管理直连").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Arrange(window, 875, 588);
+        foreach (var (flag, kind) in LightingPort.Independent)
+            Require(Toggle(kind).IsChecked == false && Toggle(kind).IsEnabled == (flag != UsbLighting.UniHub),
+                $"USB option {kind} uses its own prerequisites");
+        Require(Toggle(OutputKind.Mystic).IsEnabled && Find<CheckBox>(page, "赛睿扩展鼠标直连（实验）").IsEnabled &&
+            !view.Settings.MysticEnabled, "a recognized board and mouse expose separate opt-ins");
+        Require(Has("可启用「赛睿扩展鼠标直连」") && !Has("已开启直连。"),
+            "a supported wired mouse points to its actual switch before consent");
+        Find<CheckBox>(page, "赛睿扩展鼠标直连（实验）").IsChecked = true;
+        Arrange(window, 875, 588);
+        Require(Has("已开启直连。请退出 GG") && !Has("可启用「赛睿扩展鼠标直连」"),
+            "a pending wired opt-in no longer suggests enabling the same switch");
+        Find<CheckBox>(page, "赛睿扩展鼠标直连（实验）").IsChecked = false;
+        Arrange(window, 875, 588);
+        Toggle(OutputKind.Mystic).IsChecked = true;
+        Arrange(window, 875, 588);
+        Require(view.Settings.MysticEnabled && Has("已开启微星直连") && !Has("由微星控制主板灯光"),
+            "a pending Mystic connection is not misreported as a vendor handoff");
+        Toggle(OutputKind.Mystic).IsChecked = false;
+        Arrange(window, 875, 588);
+        Require(view.Settings.PreserveMsiBoard == true && !Has("已开启微星直连") && Has("由微星控制主板灯光"),
+            "disabling direct MSI leaves the board with the vendor without a scan");
+        view.Set(initial);
+        Arrange(window, 875, 588);
+        Fans().SelectedIndex = 3;
+        Arrange(window, 875, 588);
+        Require(view.Settings.UniFans == new UniFanLayout(0, 0, 3, 0) && Toggle(OutputKind.UniHub).IsEnabled &&
+            view.Settings.DirectUsb == UsbLighting.None, "setting a fan count alone does not authorize USB writes");
+        Toggle(OutputKind.UniHub).IsChecked = true;
+        Arrange(window, 875, 588);
+        Toggle(OutputKind.Keychron).IsChecked = true;
+        Arrange(window, 875, 588);
+        Require(view.Settings.DirectUsb == (UsbLighting.UniHub | UsbLighting.Keychron) && Has("已允许 2 项"),
+            "permission count follows independent USB switches");
+        Fans().SelectedIndex = 0;
+        Arrange(window, 1100, 760);
+        Require(!Toggle(OutputKind.UniHub).IsEnabled && Toggle(OutputKind.UniHub).IsChecked == false &&
+            view.Settings.DirectUsb == UsbLighting.Keychron && view.Settings.UniFans == default,
+            "removing the last fan disables only its own hub");
+        page.ApplyInventory(new("Unknown", [], [], false));
+        Arrange(window, 875, 588);
+        Require(Toggle(OutputKind.Keychron).IsChecked == true && !Has("管理直连"),
+            "saved permission remains revocable after unplugging");
+        Toggle(OutputKind.Keychron).IsChecked = false;
+        Require(view.Settings == initial, "revoking the last permission preserves the scene, output and screen settings");
+        Find<Button>(page, "连接选项").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Arrange(window, 875, 588);
+        var address = Find<TextBox>(page, "WLED 局域网 IPv4 地址");
+        Require(!Has("每个 ARGB 接口的灯珠数"), "unrelated USB controllers do not show ASUS-specific length controls");
+        var connect = Find<Button>(page, "连接 WLED");
+        address.Text = "example.invalid";
+        connect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Require(connect.IsEnabled && view.Settings.WledAddress == null, "WLED has no default and rejects a hostname");
+        address.Text = "192.168.100.59";
+        Require(view.Settings.WledAddress == null, "editing an address alone does not enable a destination");
+        connect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Arrange(window, 875, 588);
+        var log = new System.Text.StringBuilder();
+        DiagnosticSnapshot.AppendCurrent(log, view, 4200);
+        Require(view.Settings.WledAddress == "192.168.100.59" && log.ToString().Contains("UDP 21324") &&
+            !log.ToString().Contains("192.168.100.59"), "the panel can save a WLED setting without putting the IP in the log");
+        Find<Button>(page, "停用 WLED").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Require(view.Settings == initial, "stopping WLED forgets the address without changing other options");
+    }
+
     private static void CheckConnectedPanel(MainWindow window, Session view)
     {
         var page = (DevicesPage)window.ActivePage;
@@ -469,6 +571,7 @@ internal static class Checks
     {
         CheckBusClock();
         Task.Run(() => HandoffChecks.Run(Require)).GetAwaiter().GetResult();
+        Task.Run(() => DesktopOwnershipChecks.Run(Require)).GetAwaiter().GetResult();
         Task.Run(() => LoginChecks.Run(Require)).GetAwaiter().GetResult();
         AuraChecks.Run(Require).GetAwaiter().GetResult();
         Performance.ExitDuringConnection(Require);
@@ -483,7 +586,8 @@ internal static class Checks
         Require(true, "lighting conflict detection validates Windows process records and rejects partial snapshots");
         CheckSelection();
         FusionChecks.Run(Require);
-        SteelChecks.Run(Require);
+        ControllerChecks.Run(Require);
+        PanelFormatChecks.Run(Require);
         Task.Run(() => LampChecks.Run(Require)).GetAwaiter().GetResult();
         CheckNvidiaZones();
         ComponentChecks.Offline(Require);
@@ -515,6 +619,8 @@ internal static class Checks
         Require(true, "a wedged LCD transfer cannot hang the bounded shutdown wait");
         Task.Run(ScreenBusChecks.HiddenBlackout).GetAwaiter().GetResult();
         Require(true, "a hidden, unchanged blackout keeps the deadline of its own keep-alive interval across early wakes");
+        Theme.Apply(Appearance.Light);
+        Program.WithConnectedDevices(Appearance.Light, CheckUsbPanel);
         Theme.Apply(Appearance.Dark);
         Program.WithConnectedDevices(Appearance.Dark, CheckConnectedPanel);
         var settings = new Preferences { Theme = Appearance.Dark, Output = OutputKind.Preview, IdleEnabled = false };

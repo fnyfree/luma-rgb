@@ -12,7 +12,7 @@ Get-FileHash .\dist\compact\Luma.exe -Algorithm SHA256
 Get-AuthenticodeSignature .\dist\compact\Luma.exe
 ```
 
-默认生成精简版 `compact`、便携版 `portable` 和源码归档。便携版自带 .NET 运行时。两个基础版本均不附带安装程序。四种桌面构建都内嵌两份通过 SHA-256 校验的 PawnIO 总线模块，随包附上对应许可。
+默认生成精简版 `compact`、便携版 `portable` 和源码归档。便携版自带 .NET 运行时。两个基础版本均不附带安装程序。四种桌面构建都内嵌两份 PawnIO 总线模块和两份 CPU 测温模块，随包附上对应许可。打包时依据 `Native.json` 分别校验四个原始文件的长度和 SHA-256。
 
 归档按固定顺序和时间戳写入，逐个条目读回并核对哈希。运行目录中可能保存用户自己的 `Data`，**只分发脚本生成的归档**。不要直接压缩运行目录。
 
@@ -21,6 +21,8 @@ Get-AuthenticodeSignature .\dist\compact\Luma.exe
 从源码 ZIP 解压到空目录，用相同版本的工具再次生成未签名包。对照 `SHA256SUMS.txt` 与 `EXECUTABLES.sha256`。时间戳签名会改变二进制文件，签名版本应另行检查签名者、时间戳、文件哈希以及源代码构建记录。
 
 ## 离线包
+
+仅供本地验证时，在打包命令中加 `-LocalTest`。测试包输出到 `artifacts/local-test`，ZIP 文件名和解压根目录含 `-local`，程序包内附 `UNRELEASED.md`。不会更改程序集版本或覆盖正式发布的 `dist` 目录。
 
 新电脑离线接入硬件时，推荐使用 `full`。先在联网的构建机上获取原始文件，再生成两份额外的离线归档。这两条命令不会安装驱动，也不会启动硬件扫描。
 

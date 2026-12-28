@@ -7,8 +7,8 @@ using Microsoft.Win32;
 
 namespace Luma.Windows.Services;
 
-internal enum LoginMode { Off, Normal, Automatic, DisabledTask }
-internal enum LoginTask { Missing, Active, Disabled, Other }
+internal enum LoginMode { Off, Normal, Automatic, DisabledTask, LoginOnly }
+internal enum LoginTask { Missing, Active, Disabled, Other, LoginOnly }
 
 internal interface ILoginStore
 {
@@ -16,6 +16,7 @@ internal interface ILoginStore
     string? Run { get; set; }
     LoginTask Task { get; }
     void Create();
+    void Upgrade();
     void Remove();
 }
 
@@ -30,6 +31,7 @@ internal static class Startup
         var scheduled = store.Task;
         if (scheduled == LoginTask.Other) throw new IOException("同名登录任务属于其他程序或目录，请先检查任务计划程序。");
         if (scheduled == LoginTask.Active) return LoginMode.Automatic;
+        if (scheduled == LoginTask.LoginOnly) return LoginMode.LoginOnly;
         string? run = store.Run;
         if (string.Equals(run, Command(store.Program), StringComparison.OrdinalIgnoreCase)) return LoginMode.Normal;
         return scheduled == LoginTask.Disabled ? LoginMode.DisabledTask : LoginMode.Off;
@@ -61,6 +63,11 @@ internal static class Startup
                 throw new IOException("该任务已停用，请先关闭登录启动，再重新启用。");
             bool created = task == LoginTask.Missing;
             if (created) store.Create();
+            if (task == LoginTask.LoginOnly)
+            {
+                if (previous != null) throw new IOException("检测到重复启动项，请先检查登录设置。");
+                store.Upgrade();
+            }
             try
             {
                 if (store.Task != LoginTask.Active) throw new IOException("无法确认管理员登录任务。");
@@ -101,8 +108,8 @@ internal static class Startup
     }
 }
 
-// No background polling. The settings page opens the local scheduler on a worker,
-// for the duration of one read or edit. No task is run during configuration.
+// No background polling. Only manual starts in a protected location and the
+// settings page read the scheduler. Never run a task to obtain privileges.
 internal sealed class WindowsLogin : ILoginStore, IDisposable
 {
     private const string Key = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -157,14 +164,19 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
             try
             {
                 dynamic registered = item;
-                if (!Matches(registered.Xml, _sid, Program)) return LoginTask.Other;
-                return registered.Enabled ? LoginTask.Active : LoginTask.Disabled;
+                string xml = registered.Xml;
+                if (!Matches(xml, _sid, Program, out bool loginOnly)) return LoginTask.Other;
+                if (!registered.Enabled) return LoginTask.Disabled;
+                return loginOnly ? LoginTask.LoginOnly : LoginTask.Active;
             }
             finally { Marshal.ReleaseComObject(item); }
         }
     }
 
-    public void Create()
+    public void Create() => Register(false);
+    public void Upgrade() => Register(true);
+
+    private void Register(bool upgrade)
     {
         if (!PawnBus.Elevated || !ProtectedLocation(Program, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)))
             throw new IOException("管理员自动启动需要受保护的 Program Files 安装目录。");
@@ -176,11 +188,16 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
         }
         using (pin)
         {
-            // Create only. Administrators and SYSTEM manage the task. The
-            // filtered token of the interactive user only needs read access.
-            const int create = 2, noPrincipalAce = 16, interactiveToken = 3;
-            object result = ((dynamic)_root).RegisterTask(Name, Definition(_sid, Program),
-                create | noPrincipalAce, _sid, null, interactiveToken, Security(_sid));
+            // Never upsert. Only an explicit upgrade of a matching, enabled
+            // v1 task can use UPDATE. No delete/recreate gap or on-demand run.
+            const int create = 2, update = 4, noPrincipalAce = 16, interactiveToken = 3;
+            if (upgrade && (Task != LoginTask.LoginOnly || Run != null))
+                throw new IOException("旧登录任务已变化，未更新。");
+            using var identity = WindowsIdentity.GetCurrent();
+            if (identity.User?.Value != _sid || !identity.Name.Contains('\\'))
+                throw new IOException("无法核对当前 Windows 账户，未修改登录任务。");
+            object result = ((dynamic)_root).RegisterTask(Name, Definition(_sid, Program, identity.Name),
+                (upgrade ? update : create) | noPrincipalAce, _sid, null, interactiveToken, Security(_sid));
             Marshal.ReleaseComObject(result);
         }
     }
@@ -189,7 +206,7 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
 
     public void Remove()
     {
-        if (!PawnBus.Elevated || Task is not (LoginTask.Active or LoginTask.Disabled))
+        if (!PawnBus.Elevated || Task is not (LoginTask.Active or LoginTask.LoginOnly or LoginTask.Disabled))
             throw new IOException("无法确认登录任务归属，未删除。");
         ((dynamic)_root).DeleteTask(Name, 0);
     }
@@ -201,20 +218,48 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
         !string.Equals(Path.GetDirectoryName(file), root, StringComparison.OrdinalIgnoreCase) &&
         Path.GetFileName(file).Equals("Luma.exe", StringComparison.OrdinalIgnoreCase);
 
-    private const string Owner = "LumaRGB.Login.v1";
+    internal static Task<bool> PreferAdminAsync()
+    {
+        string program = Environment.ProcessPath ?? "";
+        if (!ProtectedLocation(program, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)))
+            return System.Threading.Tasks.Task.FromResult(false);
+        return System.Threading.Tasks.Task.Run(() =>
+        {
+            try
+            {
+                using var login = new WindowsLogin();
+                using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                return PreferAdmin(login, () => PanelHost.RemainsLaunchable(program, true, limit.Token)
+                    && !limit.IsCancellationRequested);
+            }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+        });
+    }
+
+    internal static bool PreferAdmin(ILoginStore login, Func<bool> verified) =>
+        login.Task is (LoginTask.Active or LoginTask.LoginOnly) && verified();
+
+    private const string Legacy = "LumaRGB.Login.v1", Owner = "LumaRGB.Login.v2";
     private static readonly XNamespace Ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
-    internal static string Definition(string sid, string file)
+    internal static string Definition(string sid, string file, string consoleAccount)
     {
         var n = Ns;
         var xml = new XElement(n + "Task", new XAttribute("version", "1.2"),
             new XElement(n + "RegistrationInfo", new XElement(n + "Author", "Luma RGB"),
-                new XElement(n + "Description", "登录 Windows 时以管理员身份启动 Luma RGB 到托盘。"),
+                new XElement(n + "Description", "登录或切回本地桌面时，以管理员身份启动 Luma RGB 到托盘。"),
                 new XElement(n + "Source", Owner)),
-            new XElement(n + "Triggers", new XElement(n + "LogonTrigger", new XElement(n + "UserId", sid))),
+            new XElement(n + "Triggers",
+                new XElement(n + "LogonTrigger", new XElement(n + "UserId", sid)),
+                // Windows can strip the domain if this trigger receives a SID.
+                // Pass the current qualified name and keep the principal SID.
+                new XElement(n + "SessionStateChangeTrigger", new XElement(n + "UserId", consoleAccount),
+                    new XElement(n + "StateChange", "ConsoleConnect"))),
             new XElement(n + "Principals", new XElement(n + "Principal", new XAttribute("id", "User"),
                 new XElement(n + "UserId", sid), new XElement(n + "LogonType", "InteractiveToken"),
                 new XElement(n + "RunLevel", "HighestAvailable"))),
-            new XElement(n + "Settings", new XElement(n + "MultipleInstancesPolicy", "IgnoreNew"),
+            // IgnoreNew drops the incoming console trigger while the departing
+            // session still drains. Only DesktopOwnership can grant a writer.
+            new XElement(n + "Settings", new XElement(n + "MultipleInstancesPolicy", "Parallel"),
                 new XElement(n + "DisallowStartIfOnBatteries", false), new XElement(n + "StopIfGoingOnBatteries", false),
                 new XElement(n + "AllowStartOnDemand", false), new XElement(n + "ExecutionTimeLimit", "PT0S")),
             new XElement(n + "Actions", new XAttribute("Context", "User"), new XElement(n + "Exec",
@@ -233,7 +278,9 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
         return identity.User?.Value == sid && string.Equals(value, identity.Name, StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool Matches(string xml, string sid, string file)
+    internal static bool Matches(string xml, string sid, string file) => Matches(xml, sid, file, out _);
+
+    private static bool Matches(string xml, string sid, string file, out bool loginOnly)
     {
         using var reader = XmlReader.Create(new StringReader(xml),
             new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, MaxCharactersInDocument = 65536 });
@@ -242,12 +289,24 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
         var action = root.Element(n + "Actions")?.Elements().ToArray();
         var triggers = root.Element(n + "Triggers")?.Elements().ToArray();
         var principal = root.Element(n + "Principals")?.Elements().ToArray();
-        return root.Name == n + "Task" && root.Element(n + "RegistrationInfo")?.Element(n + "Source")?.Value == Owner &&
+        var source = root.Element(n + "RegistrationInfo")?.Element(n + "Source")?.Value;
+        loginOnly = source == Legacy;
+        var settings = root.Element(n + "Settings");
+        var policy = settings?.Element(n + "MultipleInstancesPolicy")?.Value;
+        if (settings?.Element(n + "AllowStartOnDemand")?.Value != "false" ||
+            settings.Element(n + "ExecutionTimeLimit")?.Value != "PT0S") return false;
+        if (loginOnly ? triggers?.Length != 1 || policy is not (null or "IgnoreNew") :
+                source != Owner || triggers?.Length != 2 || policy != "Parallel") return false;
+        bool Bound(XElement t) => OwnTrigger(t.Element(n + "UserId")?.Value, sid) &&
+            t.Element(n + "Enabled")?.Value is null or "true" && t.Element(n + "Repetition") == null &&
+            t.Element(n + "StartBoundary") == null && t.Element(n + "EndBoundary") == null &&
+            t.Element(n + "Delay")?.Value is null or "PT0M" or "PT0S";
+        if (triggers == null || !triggers.Any(t => t.Name == n + "LogonTrigger" && Bound(t)) ||
+            !loginOnly && !triggers.Any(t => t.Name == n + "SessionStateChangeTrigger" && Bound(t) &&
+                t.Element(n + "StateChange")?.Value == "ConsoleConnect")) return false;
+        return root.Name == n + "Task" &&
             principal is [var user] && user.Name == n + "Principal" && user.Element(n + "UserId")?.Value == sid &&
             user.Element(n + "LogonType")?.Value == "InteractiveToken" && user.Element(n + "RunLevel")?.Value == "HighestAvailable" &&
-            triggers is [var trigger] && trigger.Name == n + "LogonTrigger" && OwnTrigger(trigger.Element(n + "UserId")?.Value, sid) &&
-            trigger.Element(n + "Enabled")?.Value is null or "true" && trigger.Element(n + "Repetition") == null &&
-            trigger.Element(n + "EndBoundary") == null &&
             action is [var exec] && exec.Name == n + "Exec" && exec.Element(n + "Arguments")?.Value == "--tray" &&
             string.Equals(exec.Element(n + "Command")?.Value, file, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(exec.Element(n + "WorkingDirectory")?.Value, Path.GetDirectoryName(file), StringComparison.OrdinalIgnoreCase);

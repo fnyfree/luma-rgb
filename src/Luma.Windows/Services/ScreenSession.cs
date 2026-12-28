@@ -35,8 +35,8 @@ internal sealed partial class Session
     private void SendScreen()
     {
         if (!_started || _disposed || _screen == null || _store == null) return;
-        _screen.Update(new(Settings.Screen, _store.Folder, Settings.Output != OutputKind.Preview, State.IsLit,
-            _watchScreen, ClipPaused, _seek, _seekVersion, _screenGeneration));
+        _screen.Update(new(Settings.Screen, _store.Folder, !DesktopPaused && Settings.Output != OutputKind.Preview,
+            State.IsLit, !DesktopPaused && _watchScreen, ClipPaused, _seek, _seekVersion, _screenGeneration));
     }
 
     public void WatchScreen(bool on)

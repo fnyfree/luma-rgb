@@ -161,5 +161,5 @@ internal sealed record Inventory(string Board, MemoryModule[] Memory, DisplayAda
 internal sealed record SteelSeriesPort(ushort Product, bool Interface3, bool? LampArray)
 {
     internal string? Receiver => SteelSeriesUsb.Receiver(Product);
-    internal string Label => "赛睿  ·  " + (Receiver ?? "USB 外设") + $"  ·  1038:{Product:X4}";
+    internal string Label => "赛睿  ·  " + (SteelSeriesUsb.Mouse(Product) ?? Receiver ?? "USB 外设") + $"  ·  1038:{Product:X4}";
 }

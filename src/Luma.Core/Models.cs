@@ -3,7 +3,14 @@ using System.Text.Json.Serialization;
 namespace Luma.Core;
 
 public enum Effect { Solid, Breathe, Fade, Spectrum }
-public enum OutputKind { Auto, Aura, AuraSdk, Colorful, Nvidia, OpenRgb, Windows, Preview, Ene, Fusion, SteelSeries, AuraAddressable }
+public enum OutputKind { Auto, Aura, AuraSdk, Colorful, Nvidia, OpenRgb, Windows, Preview, Ene, Fusion, SteelSeries,
+    AuraAddressable, Mystic, Nzxt, Polychrome, Corsair, Chroma, Logitech, UniHub, Wooting, Keychron, Kraken, Wled }
+[Flags]
+public enum UsbLighting
+{
+    None = 0, Mystic = 1, Nzxt = 2, Polychrome = 4, Corsair = 8, SteelExtra = 16, Chroma = 32, Logitech = 64,
+    UniHub = 128, Wooting = 256, Keychron = 512, Kraken = 1024
+}
 public enum Appearance { System, Light, Dark }
 public enum ColorOrder { RGB, GRB, BRG, BGR, RBG, GBR }
 public enum ScreenFace { Monitor, Clock, Picture, Motion }
@@ -15,6 +22,7 @@ public sealed record ScreenSettings
     public int Angle { get; init; }
     public int Brightness { get; init; } = 90;
     public bool FollowPower { get; init; } = true;
+    public bool DirectCpu { get; init; }
     public bool FitImage { get; init; }
     public string? ImageHash { get; init; }
     public string? ClipHash { get; init; }
@@ -100,6 +108,8 @@ public sealed record Preferences
     public bool ReduceMotion { get; init; }
     [JsonRequired] public OutputKind Output { get; init; } = OutputKind.Auto;
     public int SdkPort { get; init; } = 6742;
+    // Only device preferences can enable LAN output. A scene has no destination.
+    public string? WledAddress { get; init; }
     public bool OpenRgbMemoryOnly { get; init; }
     // Automatic discovery is by controller capabilities, never a retail SKU.
     // False opts out of probing the primary SMBus even when elevated.
@@ -107,6 +117,22 @@ public sealed record Preferences
     public bool DirectFusion { get; init; }
     public bool DirectAddressable { get; init; }
     public bool DirectSteelSeries { get; init; }
+    public UsbLighting DirectUsb { get; init; }
+    public int CorsairLeds { get; init; } = 60;
+    public Hardware.UniFanLayout UniFans { get; init; }
+    // This value intentionally excludes colours, media and timing settings.
+    internal (bool Fusion, bool Addressable, bool Steel, UsbLighting Extra, bool ReserveMsi) UsbScan =>
+        (DirectFusion, DirectAddressable, DirectSteelSeries, DirectUsb, PreserveMsiBoard == true);
+    internal bool SameSteelSelection(Preferences other) =>
+        DirectSteelSeries == other.DirectSteelSeries && ((DirectUsb ^ other.DirectUsb) & UsbLighting.SteelExtra) == 0;
+    internal bool MysticEnabled => (DirectUsb & UsbLighting.Mystic) != 0 && PreserveMsiBoard != true;
+    internal bool? ReserveMsiForSdk => MysticEnabled ? true : PreserveMsiBoard;
+    internal Preferences SetUsb(UsbLighting flag, bool enable) => this with
+    {
+        DirectUsb = enable ? DirectUsb | flag : DirectUsb & ~flag,
+        // Leaving direct mode must not hand the board to an SDK by surprise.
+        PreserveMsiBoard = flag == UsbLighting.Mystic ? enable ? null : true : PreserveMsiBoard
+    };
     // Auto protects a fresh companion's zero-length Mystic Light 761 layout.
     // An existing SDK can already have a working layout, so keep its previous policy.
     public bool? PreserveMsiBoard { get; init; }
@@ -126,6 +152,13 @@ public sealed record Preferences
         new(new("caaf01ec-2a36-43e3-9f58-c6f18cb63006"), new("极光漫游", new(99, 150, 255), new(255, 124, 216), Effect.Spectrum, 65, 26))
     ];
 
+    // Native extensions share Auto with other outputs. Keep the public
+    // drop-down and persisted settings on the same explicit allowlist.
+    internal static bool Selectable(OutputKind kind) => kind is
+        OutputKind.Auto or OutputKind.Aura or OutputKind.AuraSdk or OutputKind.Colorful or OutputKind.Nvidia or
+        OutputKind.OpenRgb or OutputKind.Windows or OutputKind.Preview or OutputKind.Ene or OutputKind.Fusion or
+        OutputKind.SteelSeries or OutputKind.AuraAddressable;
+
     public Preferences Validate()
     {
         if (Version != 1) throw new InvalidDataException("当前版本无法读取这份设置。");
@@ -133,7 +166,13 @@ public sealed record Preferences
             || Presets.Length > MaxPresets || Rules.Length > MaxRules
             || IdleMinutes is < 1 or > 240 || IdleBrightness is < 0 or > 100
             || HeaderLeds is < 1 or > 240 || SdkPort is < 1 or > 65535
-            || !Enum.IsDefined(Theme) || !Enum.IsDefined(Output) || !Enum.IsDefined(Order)
+            || WledAddress != null && !Hardware.WledProtocol.PrivateAddress(WledAddress)
+            || !Enum.IsDefined(Theme) || !Selectable(Output) || !Enum.IsDefined(Order)
+            || (DirectUsb & ~(UsbLighting.Mystic | UsbLighting.Nzxt | UsbLighting.Polychrome | UsbLighting.Corsair |
+                UsbLighting.SteelExtra | UsbLighting.Chroma | UsbLighting.Logitech | UsbLighting.UniHub |
+                UsbLighting.Wooting | UsbLighting.Keychron | UsbLighting.Kraken)) != 0
+            || !UniFans.Valid || (DirectUsb & UsbLighting.UniHub) != 0 && UniFans == default
+            || CorsairLeds is < 1 or > Hardware.CorsairProtocol.Limit
             || Excluded.Length > 512 || Excluded.Any(id => string.IsNullOrEmpty(id) || id.Length > 256))
             throw new InvalidDataException("设置值超出范围。");
         if (Screen == null) throw new InvalidDataException("水冷屏设置无效。");

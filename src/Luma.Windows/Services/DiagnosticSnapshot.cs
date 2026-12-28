@@ -15,6 +15,21 @@ internal static class DiagnosticSnapshot
             $"  ·  显卡温度 {Present(sample.GpuTemp)} / 占用 {Present(sample.GpuUsage)}";
     }
 
+    // Only well-known provider flags. Never interpolate sensor strings,
+    // measurements, GPU names or paths from shared memory.
+    internal static string SensorProviders(MonitorSample sample)
+    {
+        var names = new List<string>(5);
+        if (sample.Afterburner) names.Add("MSI Afterburner");
+        if (sample.Nvml) names.Add("NVIDIA NVML");
+        if (sample.Adl) names.Add("AMD ADL");
+        if (sample.HwInfo) names.Add("HWiNFO");
+        if (sample.CoreTemp) names.Add("Core Temp");
+        if (sample.CpuDirect == MemoryChipset.Amd) names.Add("PawnIO · AMD Tctl");
+        if (sample.CpuDirect == MemoryChipset.Intel) names.Add("PawnIO · Intel 封装温度");
+        return string.Join("、", names);
+    }
+
     internal static string Decision(Reason reason) => reason switch
     {
         Reason.PoweredOff => "总开关已关", Reason.ScheduledOff => "定时关灯", Reason.Locked => "锁屏关灯",
@@ -80,6 +95,12 @@ internal static class DiagnosticSnapshot
         text.AppendLine().Append($"当前状态  ·  +{age / 1000}s  ·  ");
         if (session.IsPackaged) text.Append("商店版  ·  ");
         text.AppendLine(HardwareSummary.Mode(settings.Output));
+        if (session.Desktop is { } desktop)
+        {
+            var control = session.DesktopPaused ? "桌面已断开，暂停输出" : "本地桌面独占";
+            var launch = desktop.TookOver ? "已接管普通权限进程" : desktop.Tray ? "托盘启动" : "手动启动";
+            text.AppendLine($"控制权  ·  {control}  ·  {(desktop.Elevated ? "管理员" : "普通权限")}  ·  {launch}");
+        }
         DiagnosticLog.Append(text, LogEvent.Connection(report));
         text.AppendLine();
         session.History.Append(text, session.DataFolder);
@@ -117,18 +138,39 @@ internal static class DiagnosticSnapshot
         if (session.SaveProblem != null) text.AppendLine("配置  有未保存的更改");
         if (session.TrayWarning != null) text.AppendLine("托盘  图标不可用");
         if (session.Engine?.Running == true) text.AppendLine("Luma 扩展引擎  运行中");
-        if (settings.PreserveMsiBoard == true || session.Engine?.PreservingMsi == true)
+        if (settings.MysticEnabled)
+            text.AppendLine("主板策略  ·  已选择微星 USB 直连，跳过 OpenRGB 主板写入");
+        else if (settings.PreserveMsiBoard == true || session.Engine?.PreservingMsi == true)
             text.AppendLine("主板策略  ·  由微星控制，跳过 OpenRGB 主板写入");
         else if (settings.PreserveMsiBoard == false) text.AppendLine("主板策略  ·  已允许 OpenRGB 接管微星主板");
         else if (session.Engine?.Running == true) text.AppendLine("主板策略  ·  本次引擎默认跳过微星共用 USB 接口");
         if (settings.OpenRgbMemoryOnly && settings.Output == OutputKind.Auto) text.AppendLine("已允许 OpenRGB 仅接管内存");
+        if ((settings.DirectUsb & UsbLighting.Nzxt) != 0) text.AppendLine("已允许 NZXT HUE 2 / RGB 2023 灯口直连");
+        if ((settings.DirectUsb & UsbLighting.Kraken) != 0) text.AppendLine("已允许 NZXT Kraken 灯口直连");
+        if (settings.WledAddress != null) text.AppendLine("WLED  ·  已配置局域网单播，UDP 21324");
+        if ((settings.DirectUsb & UsbLighting.Chroma) != 0) text.AppendLine("已允许雷蛇 Chroma USB 直连");
+        if ((settings.DirectUsb & UsbLighting.Logitech) != 0) text.AppendLine("已允许罗技 LIGHTSYNC USB 直连");
+        if ((settings.DirectUsb & UsbLighting.Wooting) != 0) text.AppendLine("已允许 Wooting RGB 多报告直连");
+        if ((settings.DirectUsb & UsbLighting.Keychron) != 0) text.AppendLine("已允许 Keychron VIA 常亮调色");
+        if ((settings.DirectUsb & UsbLighting.UniHub) != 0)
+        {
+            var fans = settings.UniFans;
+            text.AppendLine($"已允许联力 SL V2 灯控  ·  各口风扇数 {fans.First} / {fans.Second} / {fans.Third} / {fans.Fourth}");
+        }
+        if ((settings.DirectUsb & UsbLighting.SteelExtra) != 0) text.AppendLine("已允许赛睿扩展鼠标直连");
+        if ((settings.DirectUsb & UsbLighting.Polychrome) != 0) text.AppendLine("已允许华擎 Polychrome USB 直连");
+        if ((settings.DirectUsb & UsbLighting.Corsair) != 0)
+            text.AppendLine($"已允许海盗船灯口直连  ·  每口 {settings.CorsairLeds} 颗");
         if (!session.IsPackaged && settings.Output is OutputKind.Auto or OutputKind.Ene)
         {
             string policy = settings.Output == OutputKind.Ene ? "仅内存" : settings.DirectMemory switch
             {
                 null => "自动匹配", true => "手动启用", false => "已关闭"
             };
-            text.AppendLine($"内存直连  ·  {policy}  ·  {(PawnBus.Elevated ? "管理员" : "普通权限")}");
+            var admin = session.Desktop?.Elevated ?? PawnBus.Elevated;
+            int zones = report.Sources.Where(source => source.Kind == OutputKind.Ene &&
+                source.State == ConnectionState.Ready).Sum(source => source.Devices);
+            text.AppendLine($"内存直连  ·  {policy}  ·  {(admin ? "管理员" : "普通权限")}  ·  ENE 已连接 {zones} 区");
         }
         AppendDevices(text, report, settings.Excluded);
         var face = settings.Screen.Face switch
@@ -149,9 +191,16 @@ internal static class DiagnosticSnapshot
         }
         else if (session.Screen.Diagnostic is { State: not LogState.Disabled }) text.Append("  ·  开关已关");
         text.AppendLine();
-        if (settings.Screen is { Enabled: true, Face: ScreenFace.Monitor } &&
+        if (settings.Screen.Enabled && (settings.Screen.Face == ScreenFace.Monitor ||
+            settings.Screen.Overlay && settings.Screen.Face is ScreenFace.Picture or ScreenFace.Motion) &&
             session.Screen.Diagnostic is { State: LogState.Written })
+        {
             text.AppendLine($"  每 {settings.Screen.UpdateSeconds} 秒采样  ·  {SensorStatus(session.Screen.Sensors)}");
+            var providers = SensorProviders(session.Screen.Sensors);
+            if (providers.Length > 0) text.AppendLine($"  监控接口  ·  {providers}");
+            if (settings.Screen.DirectCpu && session.Screen.Sensors.CpuDirect == MemoryChipset.Unknown)
+                text.AppendLine("  CPU 直读未返回温度  ·  请核对管理员权限、PawnIO 与处理器型号。");
+        }
         if (settings.Screen.Enabled && session.ScreenTransfers?.Timing() is { } framesTiming)
             text.AppendLine($"  最近 {framesTiming.Count} 次屏幕传输（含保活）  ·  间隔中位数 {framesTiming.MedianMs:F1} ms" +
                 $"  ·  间隔 P95 {framesTiming.P95Ms:F1} ms  ·  USB 耗时 P95 {framesTiming.WriteP95Ms:F1} ms");
@@ -194,7 +243,7 @@ internal static class DiagnosticSnapshot
                 text.AppendLine($"{indent}最近 {timing.Count} 次动态输出  ·  间隔中位数 {timing.MedianMs:F1} ms" +
                     $"  ·  间隔 P95 {timing.P95Ms:F1} ms  ·  写入耗时 P95 {timing.WriteP95Ms:F1} ms");
         }
-        void AddDevice(string label, LightDevice light, SkippedLight? skip, OutputKind? _)
+        void AddDevice(string label, LightDevice light, SkippedLight? skip, OutputKind? kind)
         {
             if (++shown > 256) return;
             text.Append($"  {label}  ·  ");
@@ -207,8 +256,10 @@ internal static class DiagnosticSnapshot
             else
             {
                 text.Append(ZoneSelection.Muted(light.Id, excluded) ? "已单独关闭" : "已启用");
-                if (light.LedCount > 0) text.Append($"  ·  {light.LedCount} 颗灯珠");
-                if (light.UniformColor) text.Append($"  ·  统一调色（模式间隔 {OpenRgbOutput.ModeIntervalMs} ms）");
+                if (light.LedCount > 0 && !(light.UniformColor && light.DirectUsb != null))
+                    text.Append($"  ·  {light.LedCount} 颗灯珠");
+                if (light.UniformColor) text.Append(kind == OutputKind.OpenRgb
+                    ? $"  ·  统一调色（模式间隔 {OpenRgbOutput.ModeIntervalMs} ms）" : "  ·  统一调色");
                 if (light.Sections.Length > 0)
                 {
                     text.Append($"  ·  {light.Sections.Length} 个分区");
@@ -283,7 +334,9 @@ internal static class DiagnosticSnapshot
                 {
                     true => "  ·  Windows 已列出灯区", false => "  ·  Windows 未列出灯区", _ => ""
                 });
-                text.AppendLine("  " + HardwareSummary.SteelStatus(port, report));
+                var direct = background?.Controllers?.OpenRgb == true || background?.OpenRgbService == OutputFactory.ServiceState.Running
+                    ? null : settings;
+                text.AppendLine("  " + HardwareSummary.SteelStatus(port, report, direct));
             }
         }
         if (background == null) return text.Append("灯控程序与服务状态暂不可读").ToString();

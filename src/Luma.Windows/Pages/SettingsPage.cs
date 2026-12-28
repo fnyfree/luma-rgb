@@ -46,7 +46,7 @@ internal sealed class SettingsPage : UserControl, IPage
         var login = Switch("登录 Windows 时启动", enabled, on =>
             ChangeLogin(on ? LoginMode.Normal : LoginMode.Off));
         login.IsEnabled = ready;
-        bool automatic = _login == LoginMode.Automatic;
+        bool automatic = _login is LoginMode.Automatic or LoginMode.LoginOnly;
         bool location = Model.IsPreviewSession || automatic ||
             WindowsLogin.ProtectedLocation(Environment.ProcessPath ?? "", Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
         var permission = Combo("登录启动权限", ["普通权限", "管理员 · 自动"], automatic ? 1 : 0, 164);
@@ -63,7 +63,8 @@ internal sealed class SettingsPage : UserControl, IPage
         var hint = _loginError ?? (_saving ? "正在更新登录设置…" :
             !location ? "管理员自动启动需安装在受保护的 Program Files 子目录。" : _login switch
         {
-            LoginMode.Automatic => "登录后以管理员身份进入托盘，无需再次确认。",
+            LoginMode.Automatic => "登录或切回本地桌面时自动以管理员身份启动。手动打开可能需要确认。",
+            LoginMode.LoginOnly => "登录时自动以管理员身份启动。手动打开可能需要确认。",
             LoginMode.Normal => PawnBus.Elevated ? "选择「管理员 · 自动」后，登录时将以管理员身份启动。" :
                 "如需自动控制内存，先点上方「以管理员身份重启」。",
             _ => "开启后可选择登录时的运行权限。"
@@ -78,7 +79,7 @@ internal sealed class SettingsPage : UserControl, IPage
     private void ChangeLogin(LoginMode value)
     {
         if (!_loaded || _saving || Model.IsPackaged || Model.IsPreviewSession || value == _login) return;
-        if (value == LoginMode.Automatic || _login is LoginMode.Automatic or LoginMode.DisabledTask)
+        if (value == LoginMode.Automatic || _login is LoginMode.Automatic or LoginMode.LoginOnly or LoginMode.DisabledTask)
         {
             if (!PawnBus.Elevated)
             {
@@ -86,9 +87,11 @@ internal sealed class SettingsPage : UserControl, IPage
                 Refresh();
                 return;
             }
-            if (value == LoginMode.Automatic && !Prompt.Ask(_window, "启用管理员自动启动？",
-                "Windows 将创建当前账户的登录任务。以后每次登录，Luma 都会以管理员身份进入托盘，无需逐次确认。\n\n关闭登录启动或改用普通权限时会移除该任务。",
-                "启用自动启动"))
+            bool upgrade = _login == LoginMode.LoginOnly;
+            if (value == LoginMode.Automatic && !Prompt.Ask(_window, upgrade ? "更新登录任务？" : "启用管理员自动启动？",
+                (upgrade ? "Windows 将更新当前账户的登录任务。" : "Windows 将创建当前账户的登录任务。") +
+                "登录或切回本地桌面时，Luma 会以管理员身份进入托盘，无需逐次确认。\n\n关闭登录启动或改用普通权限时会移除该任务。",
+                upgrade ? "更新登录任务" : "启用自动启动"))
             {
                 Refresh();
                 return;
@@ -151,6 +154,13 @@ internal sealed class SettingsPage : UserControl, IPage
             start.Children.Add(Line());
         }
         start.Children.Add(StartupRow());
+        if (_login == LoginMode.LoginOnly)
+        {
+            start.Children.Add(Line());
+            var upgrade = Button("更新登录任务", "Start", () => ChangeLogin(LoginMode.Automatic));
+            upgrade.IsEnabled = _loaded && !_saving && !Model.IsPreviewSession;
+            start.Children.Add(Row("Start", "切回本地桌面时启动", "更新后，切换用户再返回也能自动恢复控制。", upgrade));
+        }
         start.Children.Add(Line());
         var keep = Switch("关闭到托盘", Settings.CloseToTray, on => Model.Set(Settings with { CloseToTray = on }));
         keep.IsEnabled = !Model.IsPreviewSession;

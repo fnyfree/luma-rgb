@@ -5,13 +5,30 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Luma.Windows.Hardware;
 
-internal readonly record struct ScreenTransfer(byte Model, byte Variant, int GroupSize, HidShape? Hid = null);
+internal readonly record struct ScreenTransfer(byte Model, byte Variant, int GroupSize, HidShape? Hid = null)
+{
+    // Variable JPEG sizes are a counter, not a change to the transport.
+    // Keep a single reference for one connection so that the UI is not
+    // notified of every video frame while minimized.
+    internal sealed class FrameSize { internal volatile int Blocks; }
+    private FrameSize? Variable { get; init; }
+    internal int Blocks => Variable?.Blocks ??
+        (Model == 36 ? TrccPanel.SquareFrame : TrccProtocol.FrameBytes) / TrccProtocol.Block;
+    internal ScreenTransfer Transferred(int length)
+    {
+        if (Model != 128) return this;
+        var size = Variable ?? new FrameSize();
+        size.Blocks = length / TrccProtocol.Block;
+        return this with { Variable = size };
+    }
+}
 
 internal interface IScreenPanel : IDisposable
 {
     byte Model { get; }
+    PanelFormat Format => PanelFormat.Classic;
     ScreenTransfer? LastTransfer => null;
-    void Display(byte[] frame, CancellationToken cancellation);
+    void Display(ReadOnlySpan<byte> frame, CancellationToken cancellation);
 }
 
 internal interface IScreenBus
@@ -20,14 +37,14 @@ internal interface IScreenBus
     bool Busy();
     IScreenPanel Connect(CancellationToken token);
     // Test buses must never fall through to installed monitoring software or NVML.
-    MonitorSample ReadSensors() => default;
+    MonitorSample ReadSensors(bool directCpu) => default;
     void ReleaseSensors() { }
 }
 
-internal sealed class ScreenBus : IScreenBus
+internal sealed class ScreenBus(bool allowDirectCpu = false) : IScreenBus
 {
     private readonly ScreenSensors _sensors = new();
-    public MonitorSample ReadSensors() => _sensors.Read();
+    public MonitorSample ReadSensors(bool directCpu) => _sensors.Read(allowDirectCpu && directCpu);
     public void ReleaseSensors() => _sensors.Dispose();
     public bool Present() => CoolerHid.Find() != null;
     public bool Busy() => CoolerHid.OtherApp();
@@ -43,6 +60,7 @@ internal sealed class CoolerHid : IScreenPanel
     private HidWriteWindow? _window;
     private static volatile int _depth = HidWriteWindow.Depth;
     public byte Model { get; private set; }
+    public PanelFormat Format { get; private set; }
     public byte Variant { get; private set; }
     public ScreenTransfer? LastTransfer { get; private set; }
     private HidShape _shape;
@@ -113,7 +131,7 @@ internal sealed class CoolerHid : IScreenPanel
             panel.Transfer(true, 37, 1700);
             if (panel._packet[0] != 0)
                 throw new InvalidDataException("屏幕应答不完整，未写入画面。");
-            (panel.Model, panel.Variant) = TrccProtocol.Identify(panel._packet.AsSpan(1, 36));
+            (panel.Model, panel.Variant, panel.Format) = TrccPanel.Identify(panel._packet.AsSpan(1, 36));
             return panel;
         }
         catch
@@ -144,9 +162,9 @@ internal sealed class CoolerHid : IScreenPanel
         if (length != size) throw new IOException("水冷屏 USB 数据长度不匹配。");
     }
 
-    public void Display(byte[] frame, CancellationToken cancellation)
+    public void Display(ReadOnlySpan<byte> frame, CancellationToken cancellation)
     {
-        if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2 || frame[12] != 2)
+        if (!TrccPanel.Valid(Format, frame))
             throw new InvalidDataException("屏幕画面长度或类型不匹配。");
         if (_window is { Usable: false }) _window = null;
         // Reclaim before the serial short-circuit: retired windows must be released as
@@ -179,10 +197,11 @@ internal sealed class CoolerHid : IScreenPanel
         {
             cancellation.ThrowIfCancellationRequested();
             if (Environment.TickCount64 > deadline) throw new IOException("水冷屏响应超时。");
-            frame.AsSpan(offset, TrccProtocol.Block).CopyTo(_packet.AsSpan(1));
+            frame.Slice(offset, TrccProtocol.Block).CopyTo(_packet.AsSpan(1));
             Transfer(false, 513, 650);
         }
-        LastTransfer = new(Model, Variant, 1, _shape);
+        var serial = LastTransfer is { GroupSize: 1 } active ? active : new ScreenTransfer(Model, Variant, 1, _shape);
+        LastTransfer = serial.Transferred(frame.Length);
     }
 
     internal static bool SupportsWindow(byte model, byte variant) => model == 51 && variant == 0;

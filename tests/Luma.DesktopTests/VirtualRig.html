@@ -81,7 +81,7 @@ footer{margin:14px 2px 0}p{margin:6px 0}
 <footer>
 <p id="details"></p>
 <p>CPU 以单个逻辑核心为 100%。工作集为阶段结束时的进程占用，含共享页面。测量包括仿真和记录开销，不含真实 USB、SMBus、驱动与灯珠响应。短时采样可能显示 0%。</p>
-<p>间隔 P95 取呼吸过渡区内相邻两次不同颜色的完成时间差，前后绿色值都在 24–86 之间。回放按记录保持每个色阶，屏幕刷新率会影响肉眼所见。</p>
+<p>间隔只统计呼吸过渡段中相邻的不同颜色，前后绿色值均在 24–86 之间。P95 表示 95% 的间隔不超过这个时间。回放按记录保持每个色阶，屏幕刷新率会影响肉眼所见。</p>
 </footer>
 </main>
 <script>
@@ -137,7 +137,7 @@ function select(i){
     chart+='<path d="'+d+' H1000" fill="none" stroke="'+palette[n]+'" stroke-width="'+(3-n*.8)+'" vector-effect="non-scaling-stroke"/>';
     const measured=gaps.find(r=>r.stage===s.name&&r.zone===zone.name);
     legend+='<span style="color:'+palette[n]+'">● '+(n===0?"风扇口":zone.name)+
-      (measured?"　P95 "+measured.p95+" ms　最大 "+measured.max+" ms":"")+"</span>";
+      (measured?"　P95 "+measured.p95+" ms　最大 "+measured.max+" ms　≥100 ms "+measured.longGaps+"/"+measured.count:"")+"</span>";
   });
   $("plot").querySelector("svg").innerHTML=chart;
   $("legend").innerHTML=legend;
@@ -146,6 +146,7 @@ function select(i){
     ["私有提交",s.privateMiB.toFixed(1)+" MiB"],["屏幕发送",(s.frames/seconds).toFixed(1)+" 帧/秒"]]
     .map(v=>"<div class='stat'><small>"+v[0]+"</small><b>"+v[1]+"</b></div>").join("");
   $("notes").textContent="本阶段稳定采样 "+seconds.toFixed(1)+" 秒，传感器更新 "+s.reads+" 次，屏幕发送 "+s.frames+" 帧，其中 "+s.repeats+" 帧重复。"+
+    " 每秒分配 "+(s.allocated/seconds/1024).toFixed(1)+" KiB，消耗 "+(s.cycles/seconds/1e6).toFixed(1)+" 百万处理器周期。"+
     (s.previews?" 编辑器预览更新 "+s.previews+" 次，虚拟屏幕保持黑色。":"");
 }
 function show(t){

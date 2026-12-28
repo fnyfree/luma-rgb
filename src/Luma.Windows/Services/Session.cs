@@ -5,6 +5,8 @@ using Microsoft.Win32;
 
 namespace Luma.Windows.Services;
 
+internal readonly record struct DesktopControl(bool Elevated, bool TookOver, bool Tray);
+
 /// <summary>All user intent is serialized on the UI thread. Hardware IO has its own single consumer.</summary>
 internal sealed partial class Session : IAsyncDisposable
 {
@@ -25,7 +27,7 @@ internal sealed partial class Session : IAsyncDisposable
     private bool _renderPreview;
     private bool _started;
     private bool _disposed;
-    private DateTime _lastMinute;
+    private long _lastMinute = -1;
     // The override deadline of the current state snapshot, captured at evaluation time.
     private DateTime? _stateOverrideEnds;
 
@@ -37,6 +39,8 @@ internal sealed partial class Session : IAsyncDisposable
     private readonly PanelClient? _client;
     public bool IsPreviewSession => _store == null && _client == null;
     public bool IsPackaged { get; }
+    internal DesktopControl? Desktop { get; init; }
+    internal bool DesktopPaused { get; private set; }
     public IHardwareEngine? Engine => IsPackaged ? null : _client as IHardwareEngine ?? _engine;
     public string? DataFolder => _store?.Folder ?? _client?.Folder;
     internal bool LegacyEngineRequested => _store?.LegacyEngineRequested == true;
@@ -68,6 +72,7 @@ internal sealed partial class Session : IAsyncDisposable
     public event Action? Minute;
     public event Action? AppearanceChanged;
     public event Action? DevicesChanged;
+    internal event Action? CheckDesktop;
 
     internal Session(Preferences preferences, SettingsStore? store = null, IOutputFactory? factory = null,
         Func<TimeSpan>? idle = null, bool packaged = false)
@@ -79,9 +84,10 @@ internal sealed partial class Session : IAsyncDisposable
         if (IsPackaged && Settings.Output == OutputKind.Ene)
             Settings = Settings with { Output = OutputKind.Preview };
         _dirty = Settings != preferences || store is { HasData: false };
-        State = Automation.Evaluate(Settings, DateTime.Now, TimeSpan.Zero, false);
-        _stateOverrideEnds = HeldOverride(DateTime.Now);
-        NextChange = Automation.NextChange(Settings, DateTime.Now);
+        var localNow = DateTime.Now;
+        State = Automation.Evaluate(Settings, localNow, TimeSpan.Zero, false);
+        _stateOverrideEnds = HeldOverride(State, localNow);
+        NextChange = Automation.NextChange(Settings, localNow);
         PreviewColor = State.ColorAt(0);
         Report = store == null ? new(ConnectionState.Preview, "预览会话，设备输出与设置保存已暂停。", [])
             : DeviceReport.Searching;
@@ -89,7 +95,7 @@ internal sealed partial class Session : IAsyncDisposable
         {
             Record(new(LogArea.Session, LogState.Start));
             Record(new(LogArea.Mode, LogState.Applied, Source: Settings.Output));
-            var transport = factory ?? new OutputFactory(allowDirectMemory: !IsPackaged);
+            var transport = factory ?? new OutputFactory(allowDirectMemory: !IsPackaged, allowLan: !IsPackaged);
             _hardware = transport as OutputFactory;
             _output = new OutputRouter(transport, report =>
             {
@@ -108,7 +114,7 @@ internal sealed partial class Session : IAsyncDisposable
                         else DevicesChanged?.Invoke();
                     };
                 }
-                _screen = new ScreenRuntime(PostScreenReport);
+                _screen = new ScreenRuntime(PostScreenReport, new ScreenBus(allowDirectCpu: !IsPackaged));
             }
             else if (factory is IScreenBus bus)
             {
@@ -118,7 +124,11 @@ internal sealed partial class Session : IAsyncDisposable
             }
         }
         _heartbeat.Interval = TimeSpan.FromSeconds(1);
-        _heartbeat.Tick += (_, _) => Tick();
+        _heartbeat.Tick += (_, _) =>
+        {
+            CheckDesktop?.Invoke();
+            Tick();
+        };
         _animation.Interval = TimeSpan.FromMilliseconds(50);
         _animation.Tick += (_, _) => PaintPreview(false);
         _saveDelay.Interval = TimeSpan.FromMilliseconds(500);
@@ -136,6 +146,24 @@ internal sealed partial class Session : IAsyncDisposable
         SystemEvents.TimeChanged += TimeChanged;
         _heartbeat.Start();
         Tick(true);
+    }
+
+    // A modal dialog or an unsaved change can veto retirement. While waiting,
+    // drain both transports without overwriting the user's selected output.
+    internal void PauseDesktop(bool pause)
+    {
+        if (_disposed || !_started || DesktopPaused == pause || _output == null) return;
+        DesktopPaused = pause;
+        if (!pause)
+        {
+            _screenGeneration++;
+            Tick(true);
+            return;
+        }
+        _headerChange?.Cancel();
+        UpdateTimers();
+        _output.Send(Settings with { Output = OutputKind.Preview }, Rgb.Black, true);
+        SendScreen();
     }
 
     public void SetPreviewVisible(bool visible)
@@ -172,7 +200,10 @@ internal sealed partial class Session : IAsyncDisposable
             }
             // Keep the fastest enabled writer fed. Each slower writer has
             // its own latest-only channel and cannot block another device.
-            int cost = light.UniformColor ? OpenRgbOutput.ModeIntervalMs : light.Cadence?.PeriodMs ?? 0;
+            // A USB keyboard can accept a whole-device color at the native
+            // cadence. Only the SDK mode command needs its fixed cooldown.
+            int cost = light.UniformColor && light.DirectUsb == null
+                ? OpenRgbOutput.ModeIntervalMs : light.Cadence?.PeriodMs ?? 0;
             if (light.WindowsLamp?.IntervalMs is int minimum) cost = Math.Max(cost, minimum);
             if (cost <= interval.TotalMilliseconds) return interval;
             fastest = Math.Min(fastest, cost);
@@ -199,7 +230,7 @@ internal sealed partial class Session : IAsyncDisposable
     private bool UpdateTimers()
     {
         bool show = _renderPreview && !Settings.ReduceMotion;
-        bool active = !_disposed && _started && State.Animated;
+        bool active = !_disposed && !DesktopPaused && _started && State.Animated;
         var interval = active && Report.State == ConnectionState.Ready
             ? HardwareInterval(State, Report.Devices, Settings.Excluded) : TimeSpan.Zero;
         // Bound how long this snapshot may speak for the user: while the dispatcher is
@@ -258,7 +289,8 @@ internal sealed partial class Session : IAsyncDisposable
         if (_store != null && Settings.Output != previous.Output)
             Record(new(LogArea.Mode, LogState.Applied, Source: Settings.Output));
         if (Settings.SdkPort != previous.SdkPort || Settings.Output != previous.Output ||
-            Settings.OpenRgbMemoryOnly != previous.OpenRgbMemoryOnly || Settings.PreserveMsiBoard != previous.PreserveMsiBoard)
+            Settings.OpenRgbMemoryOnly != previous.OpenRgbMemoryOnly || Settings.ReserveMsiForSdk != previous.ReserveMsiForSdk ||
+            Settings.DirectUsb != previous.DirectUsb)
             _headerChange?.Cancel();
         _client?.Edit(next);
         if (previous.Screen.ClipHash != next.Screen.ClipHash || previous.Screen.Face != next.Screen.Face)
@@ -281,10 +313,9 @@ internal sealed partial class Session : IAsyncDisposable
         }
         if (next.Rules != previous.Rules || previous.ScheduleEnabled != next.ScheduleEnabled)
             NextChange = Automation.NextChange(next, DateTime.Now);
-        Update(true, next.DirectMemory != previous.DirectMemory || next.DirectFusion != previous.DirectFusion ||
-            next.DirectSteelSeries != previous.DirectSteelSeries || next.DirectAddressable != previous.DirectAddressable ||
-            next.OpenRgbMemoryOnly != previous.OpenRgbMemoryOnly || next.PreserveMsiBoard != previous.PreserveMsiBoard ||
-            next.SdkPort != previous.SdkPort && next.Output == OutputKind.Auto);
+        // The router sees every edit and re-evaluates changed ownership. Reserve
+        // a forced disconnect of all devices for an explicit refresh or resume.
+        Update(true);
     }
 
     public void Edit(Scene scene, bool turnOn = false)
@@ -342,8 +373,8 @@ internal sealed partial class Session : IAsyncDisposable
         var now = DateTimeOffset.Now;
         var expired = Automation.Expire(Settings, now);
         if (expired != Settings) Set(expired);
-        var minute = now.LocalDateTime.Date.AddMinutes(now.Hour * 60 + now.Minute);
-        if (minute != _lastMinute || refresh || NextChange <= now.LocalDateTime)
+        var minute = now.Ticks / TimeSpan.TicksPerMinute;
+        if (minute != _lastMinute || refresh || NextChange <= now.DateTime)
         {
             _lastMinute = minute;
             NextChange = Automation.NextChange(Settings, now.LocalDateTime);
@@ -354,19 +385,19 @@ internal sealed partial class Session : IAsyncDisposable
 
     // An override holds while a rule is actually held back, matching Evaluate's own
     // decision at the same instant.
-    private DateTime? HeldOverride(DateTime localNow) =>
-        Settings.OverrideUntil is { } ends && ends > localNow &&
-        Automation.ActiveRule(Settings, localNow) != null ? ends : null;
+    private DateTime? HeldOverride(LightingState state, DateTime localNow) =>
+        state.Rule != null && Settings.OverrideUntil is { } ends && ends > localNow ? ends : null;
 
     private void Update(bool changed, bool refresh = false)
     {
-        var idle = _started && Settings.IdleEnabled ? _idle() : TimeSpan.Zero;
+        var idle = _started && Settings.IdleEnabled && Settings.Power && !(_locked && Settings.LockOff)
+            ? _idle() : TimeSpan.Zero;
         // UI Automation and some accessibility devices do not advance LASTINPUTINFO.
         if (_lastIntent.IsRunning && _lastIntent.Elapsed < idle) idle = _lastIntent.Elapsed;
         var localNow = DateTime.Now;
         var state = Automation.Evaluate(Settings, localNow, idle, _locked);
         // Snapshot the override deadline together with the state it belongs to.
-        _stateOverrideEnds = HeldOverride(localNow);
+        _stateOverrideEnds = HeldOverride(state, localNow);
         if (state.Scene.Effect != State.Scene.Effect) _phaseStart = Stopwatch.GetTimestamp();
         if (_store != null && state.Reason != State.Reason)
             Record(new(LogArea.Control, LogState.Applied, Decision: state.Reason));
@@ -382,7 +413,7 @@ internal sealed partial class Session : IAsyncDisposable
     private void Publish(bool refresh = false, bool forcePreview = false)
     {
         var color = State.ColorAt(Stopwatch.GetElapsedTime(_phaseStart).TotalSeconds);
-        if (_started) _clock?.Publish(Settings, color, refresh, HeaderTest);
+        if (_started && !DesktopPaused) _clock?.Publish(Settings, color, refresh, HeaderTest);
         if (forcePreview || _renderPreview && !_animation.IsEnabled) PaintPreview(forcePreview);
     }
 
@@ -427,9 +458,12 @@ internal sealed partial class Session : IAsyncDisposable
     private void SessionSwitch(object sender, SessionSwitchEventArgs e)
     {
         if (e.Reason is not (SessionSwitchReason.SessionLock or SessionSwitchReason.SessionUnlock
-            or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.ConsoleConnect)) return;
+            or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.ConsoleConnect
+            or SessionSwitchReason.RemoteConnect or SessionSwitchReason.RemoteDisconnect)) return;
         _dispatcher.BeginInvoke(() =>
         {
+            CheckDesktop?.Invoke();
+            if (e.Reason is SessionSwitchReason.RemoteConnect or SessionSwitchReason.RemoteDisconnect) return;
             _locked = e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.ConsoleDisconnect;
             if (!_locked) _lastIntent.Restart();
             Tick(!_locked);
@@ -468,14 +502,14 @@ internal sealed partial class Session : IAsyncDisposable
         }
         _import?.Cancel();
         if (_output == null) return;
-        var screen = _screen?.CloseAsync(Settings.OffOnExit).AsTask();
+        var screen = _screen?.CloseAsync(!DesktopPaused && Settings.OffOnExit).AsTask();
         _headerChange?.Cancel();
         await _headerWork;
         if (_engine != null) await _engine.BeginShutdownAsync();
         // A late handshake may still be in flight before its Ready notification reaches the UI.
         // Make black the last desired frame even then. Preview and conflict checks still apply.
-        if (_started && Settings.OffOnExit) _output.Send(Settings, Rgb.Black);
-        else if (_started && HeaderTest != HeaderPhase.None)
+        if (_started && !DesktopPaused && Settings.OffOnExit) _output.Send(Settings, Rgb.Black);
+        else if (_started && !DesktopPaused && HeaderTest != HeaderPhase.None)
             _output.Send(Settings, State.ColorAt(Stopwatch.GetElapsedTime(_phaseStart).TotalSeconds));
         try { await _output.DisposeAsync().ConfigureAwait(false); }
         finally

@@ -5,7 +5,9 @@ namespace Luma.Core.Hardware;
 // One source of truth for the collections that must be released by
 // LampArray before an independent USB transport can take ownership.
 [Flags]
-internal enum UsbOwner { None = 0, Aura = 1, Fusion = 2, Steel = 4, Addressable = 8 }
+internal enum UsbOwner { None = 0, Aura = 1, Fusion = 2, Steel = 4, Addressable = 8,
+    Mystic = 16, Nzxt = 32, Polychrome = 64, Corsair = 128, SteelExtra = 256, Chroma = 512, Logitech = 1024,
+    UniHub = 2048, Wooting = 4096, Keychron = 8192, Kraken = 16384 }
 
 internal static class UsbOwnership
 {
@@ -15,12 +17,35 @@ internal static class UsbOwnership
         OutputKind.Fusion => UsbOwner.Fusion,
         OutputKind.SteelSeries => UsbOwner.Steel,
         OutputKind.AuraAddressable => UsbOwner.Addressable,
+        OutputKind.Mystic => UsbOwner.Mystic,
+        OutputKind.Nzxt => UsbOwner.Nzxt,
+        OutputKind.Kraken => UsbOwner.Kraken,
+        OutputKind.Polychrome => UsbOwner.Polychrome,
+        OutputKind.Corsair => UsbOwner.Corsair,
+        OutputKind.Chroma => UsbOwner.Chroma,
+        OutputKind.Logitech => UsbOwner.Logitech,
+        OutputKind.UniHub => UsbOwner.UniHub,
+        OutputKind.Wooting => UsbOwner.Wooting,
+        OutputKind.Keychron => UsbOwner.Keychron,
         _ => UsbOwner.None
     };
 }
 
 public sealed record OutputPlan(OutputKind[] Kinds, DeviceReport? Idle = null)
 {
+    // Includes devices deliberately left with vendor software. A change of
+    // filter must release the old LampArray handles even if Kinds is identical.
+    internal UsbOwner? LampFilter { get; init; }
+    internal UsbOwner LampOwners
+    {
+        get
+        {
+            if (LampFilter is { } filter) return filter;
+            var owners = UsbOwner.None;
+            foreach (var kind in Kinds) owners |= kind.ClaimedBy();
+            return owners;
+        }
+    }
     public static OutputPlan Paused(string reason, OutputFault? fault = null) =>
         new([], new(ConnectionState.Paused, reason, []) { Fault = fault });
     public static OutputPlan None(string reason) => new([], new(ConnectionState.Unavailable, reason, [])
@@ -57,13 +82,14 @@ public sealed class OutputRouter : IAsyncDisposable
     private readonly object _input = new();
     private Frame? _latest;
     // Reuse a snapshot of ALL current destinations. Between plan checks, an
-    // animation tick fans out directly to their independent bounded queues.
+    // animation tick or an unchanged heartbeat fans out to the worker queues.
     // No discovery or hardware work runs on the producer's thread.
     private readonly record struct Destination(OutputWorker Worker, Preferences Target);
     private readonly record struct RouteCache(Preferences Input, Destination[] Outputs, DateTimeOffset Recheck);
     private RouteCache? _stable;
     private volatile OutputWorker? _sdkWorker;
     private volatile OutputWorker? _windowsWorker;
+    private UsbOwner _lampOwners;
     public bool NeedsRepeat => _sdkWorker?.ModeDue == true || _windowsWorker?.ModeDue == true;
     private Pause? _pause;
     private bool _closed;
@@ -85,16 +111,19 @@ public sealed class OutputRouter : IAsyncDisposable
         {
             if (_closed) return;
             if (refresh) _generation++;
+            bool heartbeat = animation == null && _latest is { Animation: null, Phase: HeaderPhase.None } last &&
+                last.Color == color && ReferenceEquals(last.Settings, settings);
             var frame = new Frame(settings, color, _generation, Interlocked.Increment(ref _intent), phase, animation);
             _latest = frame;
-            if (animation.HasValue && !refresh && phase == HeaderPhase.None && _pause == null &&
+            if ((animation.HasValue || heartbeat) && !refresh && phase == HeaderPhase.None && _pause == null &&
                 _stable is { } route && ReferenceEquals(settings, route.Input))
             {
-                var remaining = route.Recheck - _time.GetUtcNow();
+                var now = _time.GetUtcNow();
+                var remaining = route.Recheck - now;
                 if (remaining > TimeSpan.Zero && remaining <= TimeSpan.FromSeconds(5))
                 {
                     foreach (var destination in route.Outputs)
-                        destination.Worker.Send(destination.Target, color, intent: frame.Intent, animation: animation);
+                        destination.Worker.SendStable(destination.Target, color, frame.Intent, animation, now);
                     return;
                 }
             }
@@ -168,25 +197,54 @@ public sealed class OutputRouter : IAsyncDisposable
             Fault = null, SdkVersion = 0, Activity = null });
     }
 
-    private async Task<bool> Route(OutputPlan plan)
+    private bool SameWriters(OutputKind[] kinds)
+    {
+        if (kinds.Length == 0 || kinds.Length != _active.Count) return false;
+        // Insertion order can change after a partial handover.
+        foreach (var kind in kinds)
+            if (!_active.ContainsKey(kind)) return false;
+        return true;
+    }
+
+    private Task<bool> Route(OutputPlan plan, bool steelChanged = false)
+    {
+        // The planner has just rechecked conflicts. Commit even a stable plan:
+        // its device filters can change without changing the list of transports.
+        bool renewWindows = _windowsWorker != null && _lampOwners != plan.LampOwners &&
+            plan.Kinds.Contains(OutputKind.Windows);
+        const UsbOwner mice = UsbOwner.Steel | UsbOwner.SteelExtra;
+        bool renewSteel = (steelChanged || ((_lampOwners ^ plan.LampOwners) & mice) != 0) &&
+            _active.ContainsKey(OutputKind.SteelSeries) && plan.Kinds.Contains(OutputKind.SteelSeries);
+        if (renewWindows || renewSteel || !SameWriters(plan.Kinds))
+            return ChangeWriters(plan, renewWindows, renewSteel);
+        if (_factory is IOutputPlanner planner) planner.Activate(plan);
+        _lampOwners = plan.LampOwners;
+        return Task.FromResult(false);
+    }
+
+    private async Task<bool> ChangeWriters(OutputPlan plan, bool renewWindows, bool renewSteel)
     {
         var removed = _active.Keys.Except(plan.Kinds).ToArray();
         var added = plan.Kinds.Except(_active.Keys).ToArray();
         // A surviving LampArray writer may still hold a device now reserved for
         // native USB. Return its leases before any new writer is connected.
-        static bool ChangesFilter(OutputKind k) => k.ClaimedBy() != UsbOwner.None;
-        bool renewWindows = _active.ContainsKey(OutputKind.Windows) && plan.Kinds.Contains(OutputKind.Windows) &&
-            (removed.Any(ChangesFilter) || added.Any(ChangesFilter));
         if (renewWindows)
         {
             removed = [.. removed, OutputKind.Windows];
             added = [.. added, OutputKind.Windows];
         }
+        // The two mouse families share one worker. Retire it before LampArray
+        // can reclaim a receiver dropped from the selection.
+        if (renewSteel)
+        {
+            removed = [.. removed, OutputKind.SteelSeries];
+            added = [.. added, OutputKind.SteelSeries];
+        }
         lock (_sync)
         {
             foreach (var key in removed) _reports.Remove(key);
             foreach (var key in added)
-                if (!(renewWindows && key == OutputKind.Windows)) _reports.Add(key, DeviceReport.Searching);
+                if (!removed.Contains(key)) _reports.Add(key, DeviceReport.Searching);
             if (_reports.Count == 0) _publish(plan.Idle ?? DeviceReport.Searching);
             else if (removed.Length != 0 || added.Length != 0) PublishCombined();
         }
@@ -210,9 +268,13 @@ public sealed class OutputRouter : IAsyncDisposable
                 finally { lock (_sync) _active.Remove(leaving.key); }
             })).ConfigureAwait(false);
         }
-        if (renewWindows)
+        if (renewWindows || renewSteel)
         {
-            lock (_sync) _reports.Add(OutputKind.Windows, DeviceReport.Searching);
+            lock (_sync)
+            {
+                if (renewWindows) _reports.Add(OutputKind.Windows, DeviceReport.Searching);
+                if (renewSteel) _reports.Add(OutputKind.SteelSeries, DeviceReport.Searching);
+            }
         }
         if (_factory is IOutputPlanner planner) planner.Activate(plan);
         foreach (var key in added)
@@ -220,6 +282,7 @@ public sealed class OutputRouter : IAsyncDisposable
                 intent => intent == Interlocked.Read(ref _intent)));
         _sdkWorker = _active.GetValueOrDefault(OutputKind.OpenRgb);
         _windowsWorker = _active.GetValueOrDefault(OutputKind.Windows);
+        _lampOwners = plan.LampOwners;
         return added.Length != 0 || removed.Length != 0;
     }
 
@@ -236,7 +299,7 @@ public sealed class OutputRouter : IAsyncDisposable
     private async Task Pump()
     {
         var check = DateTimeOffset.MinValue;
-        var previous = OutputKind.Preview;
+        Preferences? planned = null;
         long generation = -1;
         bool pendingRefresh = false;
         Preferences? cached = null;
@@ -260,24 +323,35 @@ public sealed class OutputRouter : IAsyncDisposable
                 }
                 var now = _time.GetUtcNow();
                 var settings = frame.Settings;
-                var refresh = previous != settings.Output || generation != frame.Generation;
-                if (refresh || now >= check || check - now > TimeSpan.FromSeconds(5))
+                var refresh = planned?.Output != settings.Output || generation != frame.Generation;
+                // A settings edit may need a new plan immediately, even if the
+                // periodic check isn't due. Only refresh invalidates ALL workers.
+                bool edited = !ReferenceEquals(planned, settings) && planned != null;
+                bool sdkChanged = edited && settings.Output == OutputKind.Auto &&
+                    (planned!.SdkPort != settings.SdkPort || planned.OpenRgbMemoryOnly != settings.OpenRgbMemoryOnly ||
+                        planned.ReserveMsiForSdk != settings.ReserveMsiForSdk);
+                bool replan = edited && (settings.Output == OutputKind.Auto &&
+                    (planned!.UsbScan != settings.UsbScan || planned.DirectMemory != settings.DirectMemory ||
+                        planned.WledAddress != settings.WledAddress) ||
+                    settings.Output == OutputKind.Windows && planned!.PreserveMsiBoard != settings.PreserveMsiBoard);
+                if (refresh || replan || sdkChanged || now >= check || check - now > TimeSpan.FromSeconds(5))
                 {
                     OutputPlan plan;
                     try
                     {
                         plan = settings.Output == OutputKind.Preview ? OutputPlan.Preview :
-                            _factory is IOutputPlanner planner ? planner.Plan(settings, refresh) : new([settings.Output]);
+                            _factory is IOutputPlanner planner ? planner.Plan(settings, refresh || sdkChanged) : new([settings.Output]);
                     }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or DeviceBusyException)
                     {
                         plan = OutputPlan.Paused(e.Message, OutputFault.From(e, OutputStage.Routing, 1));
                     }
                     check = now.AddSeconds(plan.Idle?.State == ConnectionState.Paused ? 1 : 3);
-                    if (await Route(plan).ConfigureAwait(false)) cached = null;
+                    if (await Route(plan, edited && !settings.SameSteelSelection(planned!)).ConfigureAwait(false))
+                        cached = null;
                     // A changing animation must not restart a slow device scan on every
                     // frame. Remember the scan and forward its refresh to the newest frame.
-                    previous = settings.Output;
+                    planned = settings;
                     generation = frame.Generation;
                     pendingRefresh |= refresh;
                     if (_frames.Reader.TryPeek(out _)) continue;

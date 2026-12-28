@@ -4,7 +4,8 @@ PawnIO 2.2.0 driver and its PawnPP dependency
 See PawnIO-GPL-2.0.txt for the full GPL and the exception below.
 PawnIOLib 2.2.0 (installed by PawnIO Setup), copyright (C) 2026 namazso.
 PawnIO.Modules 0.2.11 SmbusPIIX4 and SmbusI801, copyright (C) 2025 Steve-Tech.
-These two modules and PawnIOLib are licensed under the GNU Lesser General
+PawnIO.Modules 0.2.11 AMDFamily17 and IntelMSR, copyright (C) 2025 namazso.
+These four modules and PawnIOLib are licensed under the GNU Lesser General
 Public License version 2.1 or later. See PawnIO.Modules-LGPL-2.1.txt.
 Source, attribution and rebuilding instructions are in NOTICE.md.
 

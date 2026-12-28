@@ -11,7 +11,7 @@ internal enum PawnLibrary { Missing, Unreadable, Different, Verified }
 
 // No third-party executable, socket, permanent helper, writable plugin folder
 // or new kernel component. Use the x64 library from the signed PawnIO setup.
-internal sealed class PawnBus : IEneBus
+internal sealed partial class PawnBus : IEneBus
 {
     private const string LockName = @"Global\Access_SMBUS.HTP.Method";
     private readonly MemoryChipset _host;
@@ -70,6 +70,11 @@ internal sealed class PawnBus : IEneBus
             MemoryChipset.Intel => "SmbusI801.bin",
             _ => throw Unsupported()
         };
+        return ReadPinnedModule(file);
+    }
+
+    private static byte[] ReadPinnedModule(string file)
+    {
         var expected = ComponentStore.Native.Modules.Single(f => f.Path == file);
         using var stream = typeof(PawnBus).Assembly.GetManifestResourceStream("Luma.PawnIO." + file);
         if (stream == null || stream.Length != expected.Size) throw BadModule();

@@ -19,6 +19,16 @@ public sealed record SdkHeader(int Zone, int Number, string Section, int First, 
 
 internal readonly record struct LampProfile(ushort Vendor, ushort Product, int? IntervalMs);
 
+// Only the normalized fields used to construct an already-authorized USB
+// report. No input data, serial, location, device name or free-form strings.
+internal readonly record struct UsbLightProfile(ushort Vendor, ushort Product, int Port = 0)
+{
+    internal bool SwapRedGreen { get; init; }
+    internal byte ViaVersion { get; init; }
+    internal LogitechProtocol.Feature HidPlus { get; init; }
+    internal byte StaticIndex { get; init; }
+}
+
 public sealed record LightDevice(string Id, string Name, string Detail, int LedCount,
     DeviceClass Category = DeviceClass.Other)
 {
@@ -41,6 +51,7 @@ public sealed record LightDevice(string Id, string Name, string Detail, int LedC
     internal OutputCommand? Command { get; init; }
     internal TransferCadence? Cadence { get; init; }
     internal LampProfile? WindowsLamp { get; init; }
+    internal UsbLightProfile? DirectUsb { get; init; }
     internal IEneTiming? MemoryTiming { get; init; }
     public static string Key(string prefix, string identity) =>
         prefix + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)).AsSpan(0, 12));
@@ -136,6 +147,16 @@ public sealed class OutputWorker : IAsyncDisposable
     private readonly Func<long, bool>? _isCurrent;
     private readonly OutputActivity _activity = new();
     private volatile bool _board;
+    // Created after a direct board's first successful write. The router is
+    // the only writer of its fields, under its input lock. Reconnects discard
+    // the entire object, even if a producer is still using the old one.
+    private sealed class BoardTarget
+    {
+        internal Rgb Color;
+        internal long Intent;
+        internal DateTimeOffset RepeatAt;
+    }
+    private volatile BoardTarget? _liveBoard;
     private long _pendingAt;
     internal bool ModeDue => Volatile.Read(ref _pendingAt) is > 0 and var at && IAnimatedOutput.ClockMs >= at;
     private long _generation;
@@ -166,6 +187,50 @@ public sealed class OutputWorker : IAsyncDisposable
         _frames.Writer.TryWrite(new(settings, color, stamp, intent, phase, animation));
     }
 
+    // Only the router's unchanged-plan path can coalesce a board target.
+    // The first sample is still in the single-reader queue or already being
+    // written. Fast devices can advance without waking that queue twice.
+    internal void SendStable(Preferences settings, Rgb color, long intent, AnimationSample? animation,
+        DateTimeOffset now)
+    {
+        if (_liveBoard is { } last && animation is { Effect: Effect.Breathe, BoardColor: Rgb board }
+            && board != Rgb.Black && color != Rgb.Black)
+        {
+            // A manual write, new route, header test, heartbeat or new plan
+            // breaks the sequence. Preserve retries and periodic owner checks.
+            bool repeat = intent == last.Intent + 1 && last.Color == board && now < last.RepeatAt;
+            last.Intent = intent;
+            if (repeat) return;
+            last.Color = board;
+            last.RepeatAt = now.AddMilliseconds(950);
+        }
+        Send(settings, color, intent: intent, animation: animation);
+    }
+
+    // Compare only settings consumed by this backend's Connect. An unrelated
+    // USB toggle should not interrupt an active RAM, GPU or motherboard stream.
+    internal static bool SameConnection(Preferences old, Preferences next)
+    {
+        if (ReferenceEquals(old, next)) return true;
+        if (old.Output != next.Output) return false;
+        return next.Output switch
+        {
+            OutputKind.Aura or OutputKind.AuraAddressable =>
+                old.HeaderLeds == next.HeaderLeds && old.Order == next.Order,
+            OutputKind.OpenRgb => old.SdkPort == next.SdkPort && old.ReserveMsiForSdk == next.ReserveMsiForSdk,
+            OutputKind.Corsair => old.CorsairLeds == next.CorsairLeds,
+            OutputKind.UniHub => old.UniFans == next.UniFans,
+            OutputKind.Wled => old.WledAddress == next.WledAddress,
+            OutputKind.SteelSeries => old.SameSteelSelection(next),
+            // Standalone workers may be used without an OutputRouter in tests or by embedders.
+            OutputKind.Auto => old.SdkPort == next.SdkPort && old.ReserveMsiForSdk == next.ReserveMsiForSdk &&
+                old.HeaderLeds == next.HeaderLeds && old.Order == next.Order && old.UsbScan == next.UsbScan &&
+                old.DirectMemory == next.DirectMemory && old.OpenRgbMemoryOnly == next.OpenRgbMemoryOnly &&
+                old.CorsairLeds == next.CorsairLeds && old.UniFans == next.UniFans && old.WledAddress == next.WledAddress,
+            _ => true
+        };
+    }
+
     private async Task PumpAsync()
     {
         ILightOutput? output = null;
@@ -183,10 +248,8 @@ public sealed class OutputWorker : IAsyncDisposable
         // Shutdown gives it one bounded final attempt: on exit it is usually the
         // blackout, and silently dropping it would leave the hardware lit.
         Request? stashed = null;
-        bool ConnectedTo(Request old, Request next) => old.Generation == next.Generation
-            && old.Settings.Output == next.Settings.Output && old.Settings.SdkPort == next.Settings.SdkPort
-            && old.Settings.PreserveMsiBoard == next.Settings.PreserveMsiBoard
-            && old.Settings.HeaderLeds == next.Settings.HeaderLeds && old.Settings.Order == next.Settings.Order;
+        static bool ConnectedTo(Request old, Request next) => old.Generation == next.Generation &&
+            SameConnection(old.Settings, next.Settings);
         void Reset()
         {
             // Refresh and error recovery also run here while this worker is still live.
@@ -194,6 +257,7 @@ public sealed class OutputWorker : IAsyncDisposable
             // error or make the next frame reuse a half-closed transport.
             var previous = output;
             output = null;
+            _liveBoard = null;
             _board = false;
             deadline?.Dispose();
             deadline = null;
@@ -312,6 +376,8 @@ public sealed class OutputWorker : IAsyncDisposable
                     output.Devices[0].Cadence is { } cadence)
                     cadence.Measure(System.Diagnostics.Stopwatch.GetElapsedTime(started));
                 if (firstWrite) _activity.FirstWrite(started);
+                if (firstWrite && _board && output is not IAnimatedOutput && settings.Output != OutputKind.OpenRgb)
+                    _liveBoard = new();
                 _activity.Written(started, request.Animation.HasValue);
                 last = request.Color;
                 lastBoard = request.Animation?.BoardColor;

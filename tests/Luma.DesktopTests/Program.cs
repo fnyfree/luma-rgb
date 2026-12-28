@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -21,6 +22,60 @@ internal static class Program
     {
         try
         {
+            if (args.Any(a => a.StartsWith("--virtual-handoffs", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (args is not ["--virtual-handoffs"]) throw new ArgumentException("Run --virtual-handoffs alone.");
+                HandoffChecks.Repeat(500).GetAwaiter().GetResult();
+                Console.WriteLine("PASS  all 1500 listener lifetimes released before replacement");
+                return 0;
+            }
+            if (args.Any(a => a.StartsWith("--virtual-panels", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (args is not ["--virtual-panels"]) throw new ArgumentException("Run --virtual-panels alone.");
+                PanelFormatChecks.Run((ok, title) =>
+                {
+                    if (!ok) throw new Exception(title);
+                    Console.WriteLine("PASS  " + title);
+                }, true);
+                return 0;
+            }
+            if (args.Any(a => a.StartsWith("--virtual-controllers", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (args is not ["--virtual-controllers"]) throw new ArgumentException("Run --virtual-controllers alone.");
+                ControllerChecks.Run((ok, title) =>
+                {
+                    if (!ok) throw new Exception(title);
+                    Console.WriteLine("PASS  " + title);
+                });
+                return 0;
+            }
+            if (args.Any(a => a.StartsWith("--virtual-usb", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (args is not ["--virtual-usb"]) throw new ArgumentException("Run --virtual-usb alone.");
+                VirtualUsb.Run();
+                return 0;
+            }
+            if (args.Any(a => a.StartsWith("--virtual-performance", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (args is not ["--virtual-performance"])
+                    throw new ArgumentException("Run --virtual-performance alone.");
+                VirtualPerformance.Run();
+                return 0;
+            }
+            if (args.Any(a => a.StartsWith("--virtual-sessions", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (args is ["--virtual-sessions-owner", var token] && Guid.TryParseExact(token, "N", out var id))
+                    return DesktopOwnershipChecks.OwnerProcess(id).GetAwaiter().GetResult();
+                if (args is not ["--virtual-sessions"])
+                    throw new ArgumentException("Run --virtual-sessions alone.");
+                DesktopOwnershipChecks.Run((ok, title) =>
+                {
+                    if (!ok) throw new Exception(title);
+                    Console.WriteLine("PASS  " + title);
+                }).GetAwaiter().GetResult();
+                DesktopOwnershipChecks.ProcessExit().GetAwaiter().GetResult();
+                return 0;
+            }
             if (args is ["--login-inspect", var executable] && Path.IsPathFullyQualified(executable) &&
                 string.Equals(Path.GetFileName(executable), "Luma.exe", StringComparison.OrdinalIgnoreCase))
             {
@@ -44,6 +99,13 @@ internal static class Program
             if (args.Any(a => a.StartsWith("--login-", StringComparison.OrdinalIgnoreCase)))
                 throw new ArgumentException("Run --login-schema, --login-checks or --login-inspect <absolute Luma.exe path> alone.");
             // Exclusive mode. Never fall through to a physical probe or panel suite.
+            if (args.Any(a => a.StartsWith("--virtual-steady", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (args is not ["--virtual-steady"])
+                    throw new ArgumentException("Run --virtual-steady alone.");
+                VirtualRig.Run(steady: true);
+                return 0;
+            }
             if (args.Any(a => a.StartsWith("--virtual-rig", StringComparison.OrdinalIgnoreCase)))
             {
                 if (args is not ["--virtual-rig"])
@@ -400,6 +462,18 @@ internal static class Program
                 window.Width = 875;
                 window.Height = 588;
                 Capture(window, Path.Combine(folder, $"native-compact-{appearance}.png"));
+                Checks.ShowUsbPanel(devices, view);
+                Capture(window, Path.Combine(folder, $"usb-compact-{appearance}.png"));
+                Checks.Find<Button>(devices, "管理直连").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                window.Width = 1100;
+                window.Height = 800;
+                Capture(window, Path.Combine(folder, $"usb-{appearance}.png"));
+                Checks.Find<Button>(devices, "收起选项").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Checks.Arrange(window, 875, 588);
+                Checks.Find<Button>(devices, "连接选项").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Checks.Arrange(window, 875, 588);
+                window.Scroller.ScrollToEnd();
+                Capture(window, Path.Combine(folder, $"links-{appearance}.png"));
             });
         }
     }

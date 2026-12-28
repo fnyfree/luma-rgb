@@ -52,8 +52,9 @@ internal sealed class LampOutput : IAnimatedOutput
             { Vendor: AuraProtocol.Vendor, Product: var pid } =>
                 AuraProtocol.Addressable(pid) ? UsbOwner.Addressable : UsbOwner.Aura,
             { Vendor: FusionProtocol.Vendor } => UsbOwner.Fusion,
+            { Vendor: 0x1462 } => UsbOwner.Mystic,
             { Vendor: 0x1038, Product: var pid } when SteelSeriesUsb.Direct(pid) => UsbOwner.Steel,
-            _ => UsbOwner.None
+            var model => LightingPort.Owner(model)
         })) != 0;
 
     internal static bool HasDevices(UsbOwner owners = UsbOwner.None)

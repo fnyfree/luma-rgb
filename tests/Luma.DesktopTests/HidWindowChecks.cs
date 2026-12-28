@@ -26,7 +26,7 @@ internal static class HidWindowChecks
         CheckBlackout(verify).GetAwaiter().GetResult();
         CheckUndrained(verify).GetAwaiter().GetResult();
         verify(CoolerHid.SupportsWindow(51, 0) && !CoolerHid.SupportsWindow(51, 1) &&
-               !CoolerHid.SupportsWindow(53, 0) && !CoolerHid.SupportsWindow(58, 0),
+               !CoolerHid.SupportsWindow(52, 0) && !CoolerHid.SupportsWindow(53, 0) && !CoolerHid.SupportsWindow(58, 0),
             "only PM51 variant 0 uses the measured USB submission window");
         // Only definitive refusals may pin the process to single-report writes. Pending
         // waits, cancellations and gone devices recover on their own after sleep, resume

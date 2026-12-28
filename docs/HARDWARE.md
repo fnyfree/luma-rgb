@@ -4,6 +4,8 @@
 
 ## 这台电脑能用哪些接口
 
+新增实验性 USB 直连默认关闭。在「设备」选自动连接，再按[硬件直连与兼容范围](INTEGRATIONS.md)核对型号和控制模式。每个接口都可独立关闭。
+
 | 接口 | 设备与前提 | 验证范围 |
 | --- | --- | --- |
 | 华硕 Aura USB | 有匹配 HID 描述和已知布局的主板，含固定 RGB 及各路 ARGB | X870-A 系列实机读取固件和布局，主板与 3 路 ARGB 接受了写入。其他控制器只做协议测试 |
@@ -12,6 +14,11 @@
 | NVIDIA 驱动灯区 | 驱动提供的 RGB、RGBW 和亮度灯区，排除已由 iGame 接管的型号 | 有模拟测试。实测的 5080 在通用接口返回 0 个灯区，走 iGame 专用接口 |
 | ENE 内存直连 | x64 桌面版、管理员、PawnIO 2.2.0、匹配的主总线与固件 | AMD PIIX4 下两条光威 DDR5 各 8 颗，在 OpenRGB 停止后实机写入黑色，48 字节回读一致。Intel、DDR4 及其他布局仅做模拟测试。[直连范围](#内存与更多品牌) |
 | 赛睿 Aerox 3 / 5 无线直连（实验） | 匹配的 2.4 GHz 接收器和厂商 HID 灯控接口 | 默认关闭。仅完成协议、唤醒和冲突模拟，详情见下文 |
+| 微星 Mystic Light / 华擎 Polychrome | 匹配的 761 字节主板，或 01A2 / 01A6 灯区表 | 使用已配置的直控灯口或活动灯区，仅模拟验证 |
+| NZXT HUE 2 / Corsair / 联力 SL V2 | 配件枚举或用户填写的接线布局 | 仅灯光，未做实机测试 |
+| 赛睿扩展、Razer、Logitech、Wooting、Keychron | 匹配的鼠标、键盘或桌面配件和专用 HID 描述 | 只接入选定灯光协议，已加入协议模拟测试 |
+| NZXT Kraken X3 / Z3 | 匹配指定型号的灯口与配件回复 | X3 灯环、标志与外接灯口，Z3 仅外接灯口。仅模拟验证 |
+| WLED 局域网灯带 | 可手动指定一台开启实时输入的 RGB 控制器 | [设置与限制](INTEGRATIONS.md#wled-局域网灯带)。只做内存模拟，状态表示完成设备信息读取和单播发送，UDP 无逐帧确认 |
 | 技嘉 RGB Fusion USB 直连（实验） | 匹配的技嘉主板、IT5702 / IT5711 和 HID 描述 | 仅整板同步。默认关闭，已通过握手、发送和失败模拟测试，未做实体灯效验证 |
 | ASUS Aura SDK | 已安装厂商 COM 服务，服务愿意交出主板、内存、显卡或其他灯区 | 测试机普通登录会话能激活 SDK，但未枚举到可写灯区 |
 | 本机 OpenRGB SDK | 服务端支持调色的内存、显卡、主板、键鼠、集线器和灯带等 | 官方 1.1 普通权限实测返回 X870-A 系列主板、iGame RTX 5080，未返回内存。自动连接保留主板直连、显卡走引擎，停止引擎后两者恢复直连 |
@@ -48,9 +55,15 @@
 | 登录启动权限 | 登录时的行为 |
 | --- | --- |
 | 普通权限 | 默认选项。沿用当前用户的启动项，直接进入托盘。 |
-| 管理员 · 自动 | 先将整套程序放在受保护的 `Program Files` 子目录，例如 `C:\Program Files\Luma RGB`，再以管理员身份打开 Luma 并确认启用。以后当前账户登录时，Windows 以最高可用权限启动该目录的 `Luma.exe --tray`。 |
+| 管理员 · 自动 | 先将整套程序放在受保护的 `Program Files` 子目录，例如 `C:\Program Files\Luma RGB`，再以管理员身份打开 Luma 并确认启用。当前账户登录或切回本地桌面时，Windows 以最高可用权限启动该目录的 `Luma.exe --tray`。 |
 
 自动模式只允许管理员、SYSTEM 或 TrustedInstaller 拥有和修改程序目录与内容，且上级路径不可被普通用户替换。在个人目录中，可使用普通自启和手动提权。启用自动模式时创建当前账户可见的登录任务，移除原普通启动项，不保存密码。**搬移或删除程序前**，请在原目录以管理员身份打开 Luma，关闭登录启动或切回普通权限，确认任务已移除。同名任务与账户、程序路径或命令不匹配时，Luma 会停止修改。商店版由 Windows 管理启动项。
+
+**已有管理员任务**　原来只在登录时触发的任务继续有效。要在切换用户后自动恢复，请以管理员身份打开「设置 → 更新登录任务」并确认。Luma 会在同一任务中加入本地桌面重新连接的触发条件。普通自启和未更新的旧任务在切回已登录的桌面后可能需要手动打开程序。
+
+**手动打开**　若已为当前目录启用管理员自动启动，手动打开时会核对安装位置、目录权限和任务归属，再通过 Windows 请求管理员确认。取消后保留已有进程。后台登录启动不会弹出 UAC。若 Windows 仅授予普通权限，可在「设置 → 运行权限」核对本次权限。确认脱敏日志里的「控制权」和「内存直连」两行，检查 ENE 已连接的灯区数。设备交给其他软件、禁用直连或缺少驱动时，提权也不会强制接管。
+
+**多个桌面**　控制器只在 [Windows 当前连接的本地桌面](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-wtsgetactiveconsolesessionid)启动。其他会话的登录任务会退出，远程会话可以用 `--preview` 独立预览。同一安装目录的管理员进程可接替本桌面的普通权限进程。短暂断开或锁屏会保留原进程。切到其他用户后，原进程先保存并释放设备，新桌面等它退出后再连接。若保存、导入或对话框阻止退出，旧桌面暂停输出并保留控制权，请先回到原桌面处理。若看到其他桌面还有旧版进程，请逐个从托盘退出。
 
 从 1.3.0 开始，两份桌面版均支持交接时，打开另一目录中的版本可选择切换。先安装完成、解压到新目录，再切换。若在程序旁使用 `Data`，先备份并随版本迁移。旧程序按「退出时关灯」设置结束输出，切换时可能短暂改变灯光。保存失败、面板正在导入或组件仍在安装时，请处理完成后重试。
 
@@ -60,11 +73,11 @@
 | `Luma.exe --switch` | 请求同一账户和会话中的旧实例保存并退出，然后启动这份 Luma |
 | `Luma.exe --prepare-update` | 仅请求旧实例保存并退出，等待其释放设备。不打开面板，不连接硬件 |
 
-交接命令只用于 1.3.0 或后续兼容版本。1.2.x 需在「设置」中手动完全退出。各实例通过当前用户会话的本机事件请求退出或返回忙碌状态。旧实例不会执行新实例提供的程序或命令。交接不需要后台服务或轮询。只有明确启用「管理员 · 自动」才会创建登录任务。
+交接命令只用于 1.3.0 或后续兼容版本。1.2.x 需在「设置」中手动完全退出。各实例通过当前账户和会话的本机事件请求退出或返回忙碌状态。旧实例不会执行新实例提供的程序或命令。跨会话只检查[全局命名对象](https://learn.microsoft.com/windows/win32/termserv/kernel-object-namespaces)是否存在，不传递命令。程序复用每秒一次的定时检查确认桌面状态，无需增加后台服务。只有明确启用「管理员 · 自动」才会创建登录任务。
 
-交接时若 Windows 拒绝普通权限访问该事件，Luma 会请求 UAC。新程序不会继承原进程的管理员权限。需要继续直连内存时，直接用新版的 `--admin` 发起切换。确认权限前，核对弹窗里的程序路径。
+交接时若 Windows 拒绝普通权限访问该事件，Luma 会请求 UAC。新程序不会继承原进程的管理员权限。需要更换程序目录并继续直连内存时，以管理员身份运行新目录里的 `Luma.exe --switch`。确认权限前，核对弹窗里的程序路径。
 
-打包工具可通过 `Start-Process -FilePath .\Luma.exe -ArgumentList '--prepare-update' -Wait -PassThru` 读取返回对象的 `ExitCode`。退出码 0 表示原实例已释放设备或没有运行。其余状态应停止换包。1 表示忙碌或保存失败，2 表示版本不支持，3 表示权限受限，4 表示超时，5 表示取消，6 表示启动失败，7 表示参数或会话不匹配。请保留原文件，勿强制终止进程。
+打包工具可通过 `Start-Process -FilePath .\Luma.exe -ArgumentList '--prepare-update' -Wait -PassThru` 读取返回对象的 `ExitCode`。退出码 0 表示原实例已释放设备或没有运行。其余状态应停止换包。1 表示忙碌或保存失败，2 表示版本不支持，3 表示权限受限，4 表示超时，5 表示取消，6 表示启动失败，7 表示参数或会话不匹配，8 表示当前会话未连接本地桌面，9 表示机器上的设备仍被占用，10 表示另一会话中有无法确认的旧进程。请保留原文件，勿强制终止进程。
 
 确认旧实例已退出、新文件已校验、原设置已保留后，普通权限可用 `Luma.exe --tray` 直接进入托盘。需要管理员权限时，在程序目录的 PowerShell 里运行 `Start-Process -FilePath .\Luma.exe -Verb RunAs -ArgumentList '--tray'`，由本人确认 Windows 提示。首次迁移建议先打开面板核对灯区。即使使用托盘启动，遇到配置异常仍可能显示面板。
 
@@ -108,6 +121,8 @@
 
 ### 赛睿无线接收器
 
+测试分支增加独立的「赛睿扩展鼠标直连」选项，覆盖两个其他接收器和八个有线编号。原有选项不会自动取得这些设备的控制权。参见[型号列表](INTEGRATIONS.md#核对-usb-产品编号)。
+
 Windows 能看到 2.4 GHz 接收器时，设备报告列出产品编号和匹配到的产品系列。同款接收器的多个 HID 接口会合并。默认日志显示接口 3、Windows 动态照明和灯区状态。手动开启「附带适配参数」后，才会读取 Windows 保存的匹配接口描述，加入产品编号、接口编号、用途和报告长度。不会读取鼠标移动、键盘输入或序列号。
 
 **Aerox 3 / 5 直连（实验）**　默认关闭。只连接一个接收器，先退出 SteelSeries GG、Engine 和其他灯控，唤醒鼠标。在「设备」的自动连接模式下开启「赛睿 Aerox 2.4 GHz 直连（实验）」。关闭该选项即可退回原连接方式。
@@ -149,6 +164,7 @@ SDK 匹配范围依照 [OpenRGB 1.1 接收器编号](https://github.com/CalcProg
 | 显卡 | PCI 设备和子系统编号 | 各灯区是否能单独调色、哪种连接正常 |
 | 键鼠 | 接收器编号、接口、HID 用途及输入 / 输出 / 特征报告长度、LampArray 状态 | 有线、2.4 GHz 或蓝牙，唤醒前后的表现 |
 | 水冷屏 | 已知 USB 编号、PM / SUB、实际传输分组、亮度、方向、刷新及播放速度 | 屏幕版本、哪种内容出现卡顿 |
+| 直连 USB 扩展 | 设备编号、灯口或灯区、色序、选用的报告或协议、最近成功提交的值 | 硬件修订、连接方式、集线器接线及原厂可用模式 |
 | 效果 | 主色和副色、有效亮度、速度、更新间隔和耗时 | 实体和预览的差异、原厂程序能否复现 |
 
 这些值只表示当前连接中成功提交的命令，读回控制器缓冲区时会另行标注。日志无法测量实体亮度，也无法还原其他程序发过的颜色。颜色仅存在本次会话的内存中，关闭「附带适配参数」后，预览、复制和另存为都会去掉这部分内容。正常退出只保存各类别的上次输出概要。
@@ -201,7 +217,7 @@ OpenRGB SDK v6  已写入  灯区 5  跳过 1
 
 ## 内存与更多品牌
 
-**ENE 直连。** 使用 64 位桌面版、[PawnIO 2.2.0](https://github.com/namazso/PawnIO/releases/tag/2.2.0) 和管理员权限。无需 OpenRGB 后台服务或常驻提权助手。安装驱动须手动确认。普通启动不主动提权。商店包不提供这条驱动路径。
+**ENE 直连。** 使用 64 位桌面版、[PawnIO 2.2.0](https://github.com/namazso/PawnIO/releases/tag/2.2.0) 和管理员权限。无需 OpenRGB 后台服务或常驻提权助手。安装驱动须手动确认。商店包不提供这条驱动路径。
 
 **进程数量。** 管理员模式和普通模式均由一个托盘进程持有设备。普通模式下打开控制面板时，能看到第二个相同权限的 Luma.exe。管理员模式下，只有程序所在目录及其中全部文件只允许管理员、SYSTEM 和 TrustedInstaller 修改，向上的各级路径不能被替换或改动权限时（例如位于 `Program Files`），才会再启动一个高权限界面进程，每次打开面板前都会重新核验，约 3 秒内没有结果时不再等待；解压到普通账户可写的目录时，面板在托盘进程内显示，退出程序不等待核验。两种模式下，收起面板约两秒、导入和下载完成后，界面进程都会退出。无法验证程序路径、所在目录或建立本地通信时同样改在托盘进程内显示，这种情况下关窗后可能保留更多界面内存。
 
@@ -310,4 +326,4 @@ Luma 只读华硕保存的工作状态（S0）灯效。要修改预设，请使�
 
 [ASUS Aura SDK](https://www.asus.com/microsite/aurareadydevportal/tutorial_csharp.html) · [NVIDIA NVAPI](https://docs.nvidia.com/nvapi/group__oglapi.html) · [OpenRGB SDK 协议](https://gitlab.com/CalcProgrammer1/OpenRGB/-/blob/master/Documentation/OpenRGBSDK.md) · [Aura USB 协议](https://openrgb-wiki.readthedocs.io/en/latest/asus/ASUS-Aura-USB/) · [主板通道资料](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/AsusAuraUSBController/AsusAuraUSBController/AsusAuraMainboardController.cpp) · [七彩虹控制器资料](https://gitlab.com/CalcProgrammer1/OpenRGB/-/tree/master/Controllers/ColorfulGPUController)
 
-分享参数参照 [SignalRGB 应用链接](https://docs.signalrgb.com/guides/advanced-features/application-urls/) 与 [WLED JSON API](https://kno.wled.ge/interfaces/json-api/)。Luma 仅解析有限的颜色和亮度字段。
+配色导入参照 [SignalRGB 应用链接](https://docs.signalrgb.com/guides/advanced-features/application-urls/)、[WLED JSON API](https://kno.wled.ge/interfaces/json-api/) 和 [OpenRGB 配置格式](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/ProfileManager.cpp)。导入不会连接设备。WLED 实时同步另需在「设备 → 连接选项」填写地址并主动连接。

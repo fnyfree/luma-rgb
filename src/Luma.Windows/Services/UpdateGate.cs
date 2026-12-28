@@ -4,7 +4,11 @@ using System.Text;
 
 namespace Luma.Windows.Services;
 
-internal enum Handoff { Ready, Busy, Legacy, Access, Timeout, Cancelled, Failed, Invalid }
+internal enum Handoff
+{
+    Ready, Busy, Legacy, Access, Timeout, Cancelled, Failed, Invalid,
+    OtherDesktop, HardwareBusy, LegacyDesktop
+}
 internal enum LaunchIntent { Normal, Prepare, Switch, Admin, Invalid }
 
 // One bounded request to save and retire the current owner. These local events
@@ -13,48 +17,95 @@ internal enum LaunchIntent { Normal, Prepare, Switch, Admin, Invalid }
 internal sealed class UpdateGate : IDisposable
 {
     private static readonly NamedWaitHandleOptions Local = new() { CurrentSessionOnly = true, CurrentUserOnly = true };
-    private readonly EventWaitHandle _request, _busy;
+    private readonly EventWaitHandle _request, _busy, _changed;
     private readonly RegisteredWaitHandle _wait;
-    private int _pending, _disposed;
+    private readonly Lock _signal = new();
+    private bool _pending, _disposed;
 
-    private UpdateGate(EventWaitHandle request, EventWaitHandle busy, Func<Task<bool>> retire)
+    private UpdateGate(EventWaitHandle request, EventWaitHandle busy, EventWaitHandle changed, Func<Task<bool>> retire)
     {
         _request = request;
         _busy = busy;
+        _changed = changed;
         _wait = ThreadPool.RegisterWaitForSingleObject(request, async (_, _) =>
         {
-            if (Volatile.Read(ref _disposed) != 0 || Interlocked.Exchange(ref _pending, 1) != 0) return;
+            lock (_signal)
+            {
+                if (_disposed || _pending) return;
+                _pending = true;
+            }
             bool accepted = false;
             try { accepted = await retire().ConfigureAwait(false); }
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
             finally
             {
-                if (!accepted)
+                // A wake can let the caller immediately tear us down. Finish
+                // both Set calls before Dispose closes either named event.
+                // Never hold the lock over retire (it can dispose this gate).
+                lock (_signal)
                 {
-                    try { _busy.Set(); }
-                    catch (ObjectDisposedException) { }
+                    _pending = false;
+                    if (!_disposed)
+                    {
+                        if (!accepted) _busy.Set();
+                        _changed.Set();
+                    }
                 }
-                Volatile.Write(ref _pending, 0);
             }
         }, null, Timeout.Infinite, false);
     }
 
+    internal static string UpgradeChannel(string owner, string file) =>
+        owner + "-upgrade-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(file.ToUpperInvariant())));
+
     internal static UpdateGate? Listen(string owner, Func<Task<bool>> retire)
     {
-        EventWaitHandle? request = null, busy = null;
+        EventWaitHandle? request = null, busy = null, changed = null;
         try
         {
             request = new(false, EventResetMode.AutoReset, owner + "-retire-v1", Local, out var created);
             if (!created) return null;
             busy = new(false, EventResetMode.AutoReset, owner + "-busy-v1", Local, out created);
             if (!created) return null;
-            var gate = new UpdateGate(request, busy, retire);
-            request = busy = null;
+            changed = new(false, EventResetMode.AutoReset, owner + "-changed-v2", Local, out created);
+            if (!created) return null;
+            var gate = new UpdateGate(request, busy, changed, retire);
+            request = busy = changed = null;
             return gate;
         }
         catch (Exception error) when (error is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException)
         { return null; }
-        finally { request?.Dispose(); busy?.Dispose(); }
+        finally { request?.Dispose(); busy?.Dispose(); changed?.Dispose(); }
+    }
+
+    // A wake-up is only a hint. Never infer that the owner retired from an
+    // acknowledgement: an accepted save can still have native I/O in flight.
+    // One short-lived waiter per switch. A registered wait on the named
+    // change event can still pin that name after the task has completed.
+    // Keep the entire wait and its handles inside the requesting lifetime.
+    private static Handoff WaitForExit(string owner, EventWaitHandle busy, EventWaitHandle? changed,
+        int timeoutMs, long start)
+    {
+        WaitHandle[]? notices = changed == null ? null : [busy, changed];
+        int retry = 250;
+        while (true)
+        {
+            if (busy.WaitOne(0)) return Handoff.Busy;
+            // Never pin the activation object between checks.
+            if (!Running(owner)) return Handoff.Ready;
+            int left = timeoutMs - (int)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            if (left <= 0) return Handoff.Timeout;
+            if (notices == null)
+            {
+                if (busy.WaitOne(Math.Min(60, left))) return Handoff.Busy;
+                continue;
+            }
+            int fired = WaitHandle.WaitAny(notices, Math.Min(retry, left));
+            if (fired == 0) return Handoff.Busy;
+            // Teardown may notify just before process exit. A stale or
+            // early hint cannot substitute for checking the activation name.
+            retry = fired == 1 ? 8 : Math.Min(250, retry * 2);
+        }
     }
 
     private static bool Running(string owner)
@@ -64,32 +115,33 @@ internal sealed class UpdateGate : IDisposable
         return true;
     }
 
-    internal static async Task<Handoff> PrepareAsync(string owner, int timeoutMs = 20000)
+    internal static async Task<Handoff> PrepareAsync(string owner, int timeoutMs = 20000, string? channel = null)
     {
         try
         {
             if (!Running(owner)) return Handoff.Ready;
             using var client = new EventWaitHandle(false, EventResetMode.AutoReset, owner + "-requester-v1", Local, out var first);
             if (!first) return Handoff.Busy;
-            if (!EventWaitHandle.TryOpenExisting(owner + "-retire-v1", Local, out var request))
+            channel ??= owner;
+            if (!EventWaitHandle.TryOpenExisting(channel + "-retire-v1", Local, out var request))
                 return Running(owner) ? Handoff.Legacy : Handoff.Ready;
             using (request)
             {
-                if (!EventWaitHandle.TryOpenExisting(owner + "-busy-v1", Local, out var busy))
+                if (!EventWaitHandle.TryOpenExisting(channel + "-busy-v1", Local, out var busy))
                     return Running(owner) ? Handoff.Legacy : Handoff.Ready;
                 using (busy)
                 {
-                    busy.Reset();
-                    request.Set();
-                    long start = Stopwatch.GetTimestamp();
-                    while (true)
+                    // A v1 listener has no change event. It keeps its original
+                    // bounded polling path, including after a process crash.
+                    EventWaitHandle.TryOpenExisting(channel + "-changed-v2", Local, out var changed);
+                    using (changed)
                     {
-                        await Task.Delay(60).ConfigureAwait(false);
-                        if (busy.WaitOne(0)) return Handoff.Busy;
-                        // Do not hold an activation handle between checks. Its
-                        // disappearance follows the tray's full hardware drain.
-                        if (!Running(owner)) return Handoff.Ready;
-                        if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= timeoutMs) return Handoff.Timeout;
+                        busy.Reset();
+                        changed?.Reset();
+                        long start = Stopwatch.GetTimestamp();
+                        request.Set();
+                        return await Task.Run(() => WaitForExit(owner, busy, changed, timeoutMs, start))
+                            .ConfigureAwait(false);
                     }
                 }
             }
@@ -100,10 +152,26 @@ internal sealed class UpdateGate : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _wait.Unregister(null);
-        _request.Dispose();
+        lock (_signal)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+        StopListening(_wait, _request);
+        _changed.Set();
+        _changed.Dispose();
         _busy.Dispose();
+    }
+
+    // The portable thread pool can acknowledge unregister just before
+    // dropping its SafeHandle reference. Wait only for our own handle, never
+    // for another process or the retire callback (it can be the caller).
+    internal static void StopListening(RegisteredWaitHandle? listener, EventWaitHandle handle)
+    {
+        var local = handle.SafeWaitHandle;
+        listener?.Unregister(null);
+        handle.Dispose();
+        if (!local.IsClosed) SpinWait.SpinUntil(() => local.IsClosed, 50);
     }
 
     internal static string Scope(string owner, int session) =>
@@ -129,7 +197,7 @@ internal sealed class UpdateGate : IDisposable
             return args.All(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase) ||
                 a.Equals("--preview", StringComparison.OrdinalIgnoreCase)) ? action : LaunchIntent.Invalid;
         if (args.Length == 1) return action;
-        return elevated && action != LaunchIntent.Admin && args is [_, "--elevated-for", var id] && id == scope
+        return elevated && args is [_, "--elevated-for", var id] && id == scope
             ? action : LaunchIntent.Invalid;
     }
 
@@ -139,12 +207,15 @@ internal sealed class UpdateGate : IDisposable
     {
         if (program == null || !Path.IsPathFullyQualified(program) ||
             !Path.GetFileName(program).Equals("Luma.exe", StringComparison.OrdinalIgnoreCase) ||
-            intent is not (LaunchIntent.Prepare or LaunchIntent.Switch) ||
+            intent is not (LaunchIntent.Prepare or LaunchIntent.Switch or LaunchIntent.Admin) ||
             scope.Length != 64 || !scope.All(char.IsAsciiHexDigit)) return null;
         return new ProcessStartInfo(program)
         {
             UseShellExecute = true, Verb = "runas", WorkingDirectory = Path.GetDirectoryName(program)!,
-            ArgumentList = { intent == LaunchIntent.Prepare ? "--prepare-update" : "--switch", "--elevated-for", scope }
+            ArgumentList = { intent switch
+            {
+                LaunchIntent.Prepare => "--prepare-update", LaunchIntent.Admin => "--admin", _ => "--switch"
+            }, "--elevated-for", scope }
         };
     }
 
@@ -178,6 +249,9 @@ internal sealed class UpdateGate : IDisposable
         Handoff.Cancelled => "已取消管理员启动。",
         Handoff.Timeout => "等待原程序释放设备超时，请检查托盘状态。",
         Handoff.Invalid => "请使用相同的 Windows 登录账户和会话。",
+        Handoff.OtherDesktop => "请在这台电脑连接显示器的本地桌面打开 Luma RGB。其他会话可用 --preview 预览。",
+        Handoff.HardwareBusy => "另一桌面仍在使用设备。请等它保存并退出，或在原桌面处理未完成的操作后重试。",
+        Handoff.LegacyDesktop => "另一桌面仍有 Luma 进程，无法确认它是否已释放设备。请先从原桌面的托盘退出旧版，再重试。",
         _ => "切换失败，请检查旧版是否仍在运行。"
     };
 }

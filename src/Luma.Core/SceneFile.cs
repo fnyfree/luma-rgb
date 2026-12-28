@@ -23,6 +23,8 @@ public static class SceneFile
     public static ImportedScenes Parse(byte[] data)
     {
         if (data.Length > JsonFormat.MaxFileSize) throw new InvalidDataException("文件不能超过 1 MB。");
+        if (data.AsSpan().StartsWith("OPENRGB_PROFILE"u8))
+            return OpenRgbProfile.Legacy(data);
         try
         {
             var text = StrictUtf8.GetString(data).TrimStart('\uFEFF').Trim();
@@ -45,6 +47,8 @@ public static class SceneFile
                 if (root.TryGetProperty("version", out var version) && version.GetInt32() != 1)
                     throw new InvalidDataException("需要版本 1 的场景文件。");
                 if (root.TryGetProperty("scenes", out var scenes)) root = scenes;
+                else if (!root.TryGetProperty("format", out _) && root.TryGetProperty("profile_version", out _))
+                    return OpenRgbProfile.Import(root);
                 else if (root.TryGetProperty("seg", out _) ||
                          root.EnumerateObject().Any(p => int.TryParse(p.Name, out _)))
                     return Wled(root);

@@ -12,10 +12,11 @@ internal sealed partial class DevicesPage : UserControl, IPage
     private Session Model => _window.Session;
     private Preferences Settings => Model.Settings;
     private Inventory? _machine;
-    private bool _memoryCandidate;
+    private bool _memoryCandidate, _usbOpen;
     private TextBlock? _screenStatus;
     private bool _loading, _reload, _expanded, _wide = true, _testing, _reporting;
     private string? _probe;
+    private string? _wledDraft;
 
     internal DevicesPage(MainWindow window)
     {
@@ -232,12 +233,93 @@ internal sealed partial class DevicesPage : UserControl, IPage
         Model.Report.Sources.Any(s => s.Kind == OutputKind.OpenRgb && s.SdkVersion > 0) ||
         _components is { OtherEngine: true } or { Service: OutputFactory.ServiceState.Running };
 
-    private bool KeepMystic => Model.Engine?.PreservingMsi == true || (Settings.PreserveMsiBoard ?? (_machine is { } machine &&
+    private bool KeepMystic => Model.Engine?.PreservingMsi == true || (Settings.ReserveMsiForSdk ?? (_machine is { } machine &&
         (machine.CommonMystic || OpenRgbOutput.HasCommonMsiLayout(machine.Board)) &&
         (Model.Engine?.Running == true || !Model.IsPackaged && !UsesExternalSdk)));
 
+    private Preferences? DirectOptions => Settings.Output == OutputKind.Auto && !UsesExternalSdk &&
+        Model.Engine?.Running != true ? Settings : null;
+
+    private string BoardStatus(Inventory machine)
+    {
+        if (machine.Aura) return "ASUS Aura USB";
+        if (machine.IsMsi)
+        {
+            // A direct opt-in reserves this board against an SDK scan. That
+            // reservation alone does not mean Mystic Light owns the board.
+            if (DirectOptions is { MysticEnabled: true })
+                return !machine.CommonMystic || MysticProtocol.PortCount(machine.Board) == 0
+                    ? "已开启微星直连，未找到匹配的灯控接口。"
+                    : "已开启微星直连。请核对灯口的直控模式和灯珠数。";
+            if (KeepMystic) return "由微星控制主板灯光";
+            if (DirectOptions != null && machine.CommonMystic && MysticProtocol.PortCount(machine.Board) > 0)
+                return "退出 Mystic Light 后可启用「微星 Mystic Light USB」。";
+        }
+        return "尚未取得主板灯控。可在「硬件扩展」检查 OpenRGB。";
+    }
+
+    private void AddUsbExtensions(Inventory inventory)
+    {
+        // Keep saved opt-ins accessible even after disconnecting a device.
+        // Unknown brands and other collections on the same receiver stay hidden.
+        var available = inventory.LightingUsb.Aggregate(UsbOwner.None, (flags, usb) => flags | LightingPort.Owner(usb));
+        var enabled = Settings.DirectUsb;
+        if (!Settings.MysticEnabled) enabled &= ~UsbLighting.Mystic;
+        var options = enabled;
+        foreach (var (flag, kind) in LightingPort.Independent)
+            if ((available & kind.ClaimedBy()) != 0) options |= flag;
+        if ((available & UsbOwner.Mystic) != 0 && MysticProtocol.PortCount(inventory.Board) != 0)
+            options |= UsbLighting.Mystic;
+        if (inventory.SteelSeries.Any(p => p.Interface3 && SteelSeriesUsb.Extra(p.Product)))
+            options |= UsbLighting.SteelExtra;
+
+        int total = System.Numerics.BitOperations.PopCount((uint)options);
+        if (total > 2)
+        {
+            int allowed = System.Numerics.BitOperations.PopCount((uint)enabled);
+            _stack.Children.Add(Card(Row("Plug", "USB 直连", $"可选 {total} 项  ·  已允许 {allowed} 项",
+                Button(_usbOpen ? "收起选项" : "管理直连", _usbOpen ? "Up" : "Chevron", () =>
+                {
+                    _usbOpen = !_usbOpen;
+                    Refresh();
+                }, "Quiet")), new(17, 12, 17, 12)));
+            if (!_usbOpen) return;
+        }
+        if ((options & UsbLighting.Chroma) != 0)
+            AddUsbOption(UsbLighting.Chroma, OutputKind.Chroma, "每台外设同步一种颜色。请先退出雷云。");
+        if ((options & UsbLighting.Logitech) != 0)
+            AddUsbOption(UsbLighting.Logitech, OutputKind.Logitech, "仅支持部分有线鼠标。请先退出 G HUB。");
+        if ((options & UsbLighting.Wooting) != 0)
+            AddUsbOption(UsbLighting.Wooting, OutputKind.Wooting, "整把键盘同色。请先关闭 Wootility 和网页控制。");
+        if ((options & UsbLighting.Keychron) != 0)
+            AddUsbOption(UsbLighting.Keychron, OutputKind.Keychron, "有线 Q / V 系列。请先设为常亮，再退出 VIA 和 Launcher。");
+        if ((options & UsbLighting.UniHub) != 0)
+            AddUniHub();
+        if ((options & UsbLighting.Mystic) != 0)
+            AddUsbOption(UsbLighting.Mystic, OutputKind.Mystic, "同步已配置的直控灯口。请先退出 Mystic Light。");
+        if ((options & UsbLighting.Nzxt) != 0)
+            AddUsbOption(UsbLighting.Nzxt, OutputKind.Nzxt, "自动识别已接线的灯口。请先退出 NZXT CAM。");
+        if ((options & UsbLighting.Kraken) != 0)
+            AddUsbOption(UsbLighting.Kraken, OutputKind.Kraken, "X3 灯环、标志和外接灯口，Z3 仅外接灯口。请先退出 NZXT CAM。");
+        if ((options & UsbLighting.Polychrome) != 0)
+            AddUsbOption(UsbLighting.Polychrome, OutputKind.Polychrome, "沿用原有灯区和色序。请先退出华擎灯控。");
+        if ((options & UsbLighting.SteelExtra) != 0)
+            AddUsbOption(UsbLighting.SteelExtra, OutputKind.SteelSeries,
+                "支持 Aerox 有线、Aerox 9 和 Rival 3 接收器。请退出 GG，只保留一个已启用的接口。");
+        if ((options & UsbLighting.Corsair) != 0)
+        {
+            var count = Number("海盗船灯珠数", Settings.CorsairLeds, CorsairProtocol.Limit,
+                n => Model.Set(Settings with { CorsairLeds = n }));
+            count.IsEnabled = CanSetUsbLayout;
+            AddUsbOption(UsbLighting.Corsair, OutputKind.Corsair, "请先退出 iCUE 和 liquidctl。",
+                Row("Strip", "每口灯珠数", "按最长一路填写，范围 1–204。", count));
+        }
+    }
+
     private void AddDeviceOptions()
     {
+        if (Settings.Output == OutputKind.Auto && _machine is { } inventory)
+            AddUsbExtensions(inventory);
         if (Settings.Output == OutputKind.Auto && _machine is { Aura: false, HasAddressable: true })
         {
             const string option = "华硕独立 ARGB 直连（实验）";
@@ -272,20 +354,81 @@ internal sealed partial class DevicesPage : UserControl, IPage
                 UsesExternalSdk ? "退出 OpenRGB 后才能直连。" :
                 "主板和灯带整板同步。请先退出技嘉灯控，保留原有灯珠配置。", direct)));
         }
-        if (!MysticPresent || Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb)) return;
+        if (!MysticPresent || Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb) ||
+            Settings.MysticEnabled && Settings.Output == OutputKind.Auto) return;
         bool owned = Model.Engine?.Running == true;
         bool keep = KeepMystic;
         const string label = "由微星控制主板灯光";
         var toggle = Switch(label, keep, on =>
         {
             _probe = null;
-            Model.Set(Settings with { PreserveMsiBoard = on });
+            Model.Set(Settings with { PreserveMsiBoard = on, DirectUsb = Settings.DirectUsb & ~UsbLighting.Mystic });
         });
         toggle.IsEnabled = !Model.IsPreviewSession && !owned && !Model.ChangingHeaders && !Working;
         string detail = owned ? "要切换控制方式，请先停止本次扩展引擎。" :
             keep ? "Luma 跳过微星主板，其他灯区照常同步。已熄灭时在 Mystic Light 重选灯效。" :
             "OpenRGB 可接管主板。若灯口为 0 颗，扫描时灯光可能熄灭。";
         _stack.Children.Add(Card(Row("Chip", label, detail, toggle), new(17, 12, 17, 12)));
+    }
+
+    private bool CanSetUsbLayout => !Model.IsPreviewSession && !Model.ChangingHeaders && !Working &&
+        Model.Engine?.Running != true && !UsesExternalSdk;
+
+    private void AddUniHub()
+    {
+        var ports = new WrapPanel { Margin = new Thickness(38, 0, 0, 0) };
+        for (int i = 0; i < 4; i++)
+        {
+            int port = i;
+            var box = new StackPanel { Margin = new Thickness(0, 0, 12, 4) };
+            box.Children.Add(Text($"灯口 {i + 1}"));
+            var count = Combo($"联力灯口 {i + 1} 风扇数量", ["跳过", "1", "2", "3", "4", "5", "6"],
+                Settings.UniFans.Count(i), 86);
+            count.IsEnabled = CanSetUsbLayout;
+            count.SelectionChanged += (_, _) =>
+            {
+                if (count.SelectedIndex < 0) return;
+                var next = Settings with { UniFans = Settings.UniFans.Change(port, count.SelectedIndex) };
+                Model.Set(next.UniFans == default ? next.SetUsb(UsbLighting.UniHub, false) : next);
+            };
+            box.Children.Add(count);
+            ports.Children.Add(box);
+        }
+        AddUsbOption(UsbLighting.UniHub, OutputKind.UniHub, Settings.UniFans == default
+            ? "请先选择各灯口的风扇数量，空口选「跳过」。" : "每口按风扇数同步。请退出 L-Connect 并关闭主板灯光同步。", ports);
+    }
+
+    private void AddUsbOption(UsbLighting flag, OutputKind kind, string detail, FrameworkElement? layout = null)
+    {
+        bool enabled = flag == UsbLighting.Mystic ? Settings.MysticEnabled : (Settings.DirectUsb & flag) != 0;
+        string name = flag == UsbLighting.SteelExtra ? "赛睿扩展鼠标直连（实验）" : HardwareSummary.Mode(kind);
+        var option = Switch(name, enabled, on =>
+        {
+            _probe = null;
+            Model.Set(Settings.SetUsb(flag, on));
+        });
+        option.IsEnabled = !Model.IsPreviewSession && !Model.ChangingHeaders && !Working &&
+            Model.Engine?.Running != true && (enabled || !UsesExternalSdk) &&
+            (flag != UsbLighting.UniHub || Settings.UniFans != default);
+        string icon = kind switch
+        {
+            OutputKind.Wooting or OutputKind.Keychron => "Keyboard",
+            OutputKind.SteelSeries or OutputKind.Logitech => "Mouse",
+            OutputKind.Mystic or OutputKind.Polychrome => "Chip",
+            OutputKind.Kraken or OutputKind.UniHub => "Fan",
+            OutputKind.Corsair or OutputKind.Nzxt => "Strip",
+            _ => "Plug"
+        };
+        var row = Row(icon, name, UsesExternalSdk ? "退出 OpenRGB 后才能直连。" : detail, option);
+        if (layout == null) _stack.Children.Add(Card(row));
+        else
+        {
+            var body = new StackPanel();
+            body.Children.Add(row);
+            body.Children.Add(Line());
+            body.Children.Add(layout);
+            _stack.Children.Add(Card(body));
+        }
     }
 
     private Border Zone(LightDevice device)
@@ -397,7 +540,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
         {
             if (report.Devices.Any(d => d.SteelSeriesProduct == port.Product) ||
                 report.Skipped.Any(s => s.Device.SteelSeriesProduct == port.Product)) continue;
-            Add("Plug", port.Label, HardwareSummary.SteelStatus(port, report));
+            Add("Plug", port.Label, HardwareSummary.SteelStatus(port, report, DirectOptions));
         }
         if (machine.Memory.Length != 0 && !report.Devices.Any(d => d.Category == DeviceClass.Memory))
         {
@@ -412,9 +555,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
         }
         if ((machine.Aura || machine.Board.Length > 0) &&
             !report.Devices.Concat(report.Skipped.Select(s => s.Device)).Any(d => d.Category == DeviceClass.Motherboard))
-            Add("Chip", "主板  ·  " + machine.Board, machine.Aura ? "ASUS Aura USB" :
-                machine.IsMsi && KeepMystic ? "由微星控制主板灯光" :
-                "尚未取得主板灯控。可在「硬件扩展」检查 OpenRGB。");
+            Add("Chip", "主板  ·  " + machine.Board, BoardStatus(machine));
         int indirect = report.Devices.Count(d => d.Category == DeviceClass.Graphics && d.PciDevice == null);
         foreach (var gpu in machine.Adapters.Where(g => !g.IsIntegrated).OrderByDescending(a => a.IsColorful))
         {
@@ -444,7 +585,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
         finally { _reporting = false; }
         if (!IsVisible || !IsLoaded || !_window.IsVisible || _hardware) return;
         var report = HardwareSummary.Describe(_machine, Model.Report, Settings.Output, status,
-            Model.Engine?.Running == true);
+            Model.Engine?.Running == true, DirectOptions);
         var prompt = new Prompt(_window, "设备兼容报告", "复制报告", 510);
         var log = Button("查看脱敏日志", "", () => ShowLog(prompt), "Quiet");
         log.HorizontalAlignment = HorizontalAlignment.Left;
@@ -466,7 +607,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
         {
             using var timeout = new CancellationTokenSource(6500);
             using var sdk = await OpenRgbOutput.ConnectAsync(port, timeout.Token, allowEmpty: true,
-                localBoard: _machine?.Board ?? Inventory.BoardProduct(), preserveMsiBoard: Settings.PreserveMsiBoard == true);
+                localBoard: _machine?.Board ?? Inventory.BoardProduct(), preserveMsiBoard: Settings.ReserveMsiForSdk == true);
             foreach (var entry in LogEvent.Probe(sdk.Version, sdk.Devices, sdk.Skipped)) Model.Record(entry);
             var labels = string.Join("、", sdk.Devices.Take(5).Select(d =>
                 HardwareSummary.DisplayName(d, null, null)).Select(n => n.Length > 64 ? n[..64] : n));
@@ -493,6 +634,45 @@ internal sealed partial class DevicesPage : UserControl, IPage
         finally { _testing = false; Refresh(); }
     }
 
+    private FrameworkElement WledOptions()
+    {
+        const string name = "WLED 局域网灯带（实验）";
+        bool editable = !Model.IsPreviewSession && !Model.ChangingHeaders && !Working;
+        if (Settings.WledAddress is { } address)
+        {
+            var stop = Button("停用 WLED", "", () =>
+            {
+                _wledDraft = null;
+                Model.Set(Settings with { WledAddress = null });
+            });
+            stop.IsEnabled = editable;
+            string note = UsesExternalSdk ? "已让出控制权，请退出 OpenRGB 后重连。" :
+                "停止发送约 6 秒后，设备恢复自己的灯效。";
+            return Row("Strip", name, address + "  ·  " + note, stop);
+        }
+        var input = Input("WLED 局域网 IPv4 地址", _wledDraft ?? "", 64, 146);
+        input.ToolTip = "例如 192.168.1.50";
+        input.TextChanged += (_, _) => _wledDraft = input.Text;
+        var connect = Button("连接 WLED", "", () =>
+        {
+            var target = input.Text.Trim();
+            if (!WledProtocol.PrivateAddress(target))
+            {
+                Model.Inform("请输入完整的局域网 IPv4 地址，例如 192.168.1.50。");
+                return;
+            }
+            _wledDraft = null;
+            Model.Set(Settings with { WledAddress = target });
+        });
+        input.IsEnabled = connect.IsEnabled = editable && Model.Engine?.Running != true && !UsesExternalSdk;
+        connect.Margin = new(8, 0, 0, 0);
+        var controls = new StackPanel { Orientation = Orientation.Horizontal };
+        controls.Children.Add(input);
+        controls.Children.Add(connect);
+        return Row("Strip", name, UsesExternalSdk ? "请先退出 OpenRGB。" :
+            "填写局域网 IPv4 地址。连接后会同步当前场景。", controls);
+    }
+
     private void AddOptions()
     {
         var advanced = new StackPanel();
@@ -504,7 +684,8 @@ internal sealed partial class DevicesPage : UserControl, IPage
             _stack.Children.Add(expand);
             if (!_expanded) return;
         }
-        if (automatic || Settings.Output is OutputKind.Aura or OutputKind.AuraAddressable)
+        if (automatic && (_machine is not { Aura: false, HasAddressable: false } || Settings.DirectAddressable) ||
+            Settings.Output is OutputKind.Aura or OutputKind.AuraAddressable)
         {
             advanced.Children.Add(Row("Strip", "每个 ARGB 接口的灯珠数", "华硕 USB 直连  ·  1–240 颗", Number(
                 "灯珠数", Settings.HeaderLeds, 240, n => Model.Set(Settings with { HeaderLeds = n }))));
@@ -533,6 +714,11 @@ internal sealed partial class DevicesPage : UserControl, IPage
                     "仅检测到内存时，保留主板与显卡直连。",
                     Switch("OpenRGB 仅接入内存", Settings.OpenRgbMemoryOnly,
                         on => Model.Set(Settings with { OpenRgbMemoryOnly = on }))));
+                if (!Model.IsPackaged && !Model.IsPreviewSession)
+                {
+                    advanced.Children.Add(Line());
+                    advanced.Children.Add(WledOptions());
+                }
             }
         }
         if (Settings.Output == OutputKind.Windows)
@@ -550,7 +736,7 @@ internal sealed partial class DevicesPage : UserControl, IPage
     }
 
     internal static OutputKind[] OutputOptions(bool packaged = false) =>
-        Enum.GetValues<OutputKind>().Where(kind => !packaged || kind != OutputKind.Ene).ToArray();
+        Enum.GetValues<OutputKind>().Where(kind => Preferences.Selectable(kind) && (!packaged || kind != OutputKind.Ene)).ToArray();
 
     internal static string OptionName(OutputKind kind) =>
         kind == OutputKind.Auto ? "自动连接（推荐）" : HardwareSummary.Mode(kind);

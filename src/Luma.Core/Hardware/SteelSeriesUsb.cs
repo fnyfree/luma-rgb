@@ -6,25 +6,67 @@ namespace Luma.Core.Hardware;
 // receiver can expose many HID collections. Never treat those as separate lights.
 public static class SteelSeriesUsb
 {
-    // Only the three-zone, 2.4 GHz receivers that share the 0x61 command.
-    // The wired, Bluetooth, Rival, Apex and reactive Aerox 9 layouts differ.
+    // Keep the original six receivers under their original opt-in. Wiring
+    // support and the two other wireless protocols require a separate choice.
     internal static bool Direct(ushort product) => product is 0x1838 or 0x1878 or 0x1890 or 0x1852 or 0x185C or 0x1860;
+    internal static bool Extra(ushort product) => product is 0x1830 or 0x1858 or 0x1836 or 0x1850 or
+        0x183A or 0x187A or 0x1854 or 0x185E or 0x1862 or 0x185A;
+    internal static bool Native(ushort product) => Direct(product) || Extra(product);
+    internal static bool Radio(ushort product) => Direct(product) || product is 0x1830 or 0x1858;
+    internal static string? Mouse(ushort product) => product switch
+    {
+        0x1836 => "Aerox 3",
+        0x1850 => "Aerox 5",
+        0x183A or 0x187A => "Aerox 3 Wireless · USB",
+        0x1854 or 0x185E or 0x1862 => "Aerox 5 Wireless · USB",
+        0x185A => "Aerox 9 Wireless · USB",
+        _ => Radio(product) ? Receiver(product) : null
+    };
+
+    internal static int Zones(ushort product) => product switch
+    {
+        0x1830 => 1,
+        0x1858 or 0x185A or 0x1850 => 4,
+        _ when Native(product) => 3,
+        _ => 0
+    };
     internal const int ReportSize = 65;
 
-    internal static void ZoneColor(Span<byte> report, int zone, Rgb color)
+    // The USB-only Aerox uses a bitmask and an RGB slot for each zone.
+    // Dual-mode devices use indexed RGB even while attached by cable.
+    internal static void ZoneColor(Span<byte> report, ushort product, int zone, Rgb color)
     {
-        if (report.Length != ReportSize || (uint)zone >= 3) throw new ArgumentOutOfRangeException();
+        if (report.Length != ReportSize || (uint)zone >= (uint)Zones(product)) throw new ArgumentOutOfRangeException();
         report.Clear();
-        report[1] = 0x61;
-        report[2] = 1;
-        report[3] = (byte)zone;
-        report[4] = color.R;
-        report[5] = color.G;
-        report[6] = color.B;
+        int offset = 4;
+        if (product == 0x1830)
+        {
+            report[1] = 0x53;
+            report[2] = 1;
+            offset = 3;
+        }
+        else
+        {
+            bool reactive = zone == 3;
+            report[1] = (byte)((Radio(product) ? 0x40 : 0) | (reactive ? 0x26 : 0x21));
+            report[2] = 1;
+            if (!reactive)
+            {
+                if (product is 0x1836 or 0x1850)
+                {
+                    report[2] = (byte)(1 << zone);
+                    offset = 3 + 3 * zone;
+                }
+                else report[3] = (byte)zone;
+            }
+        }
+        report[offset] = color.R;
+        report[offset + 1] = color.G;
+        report[offset + 2] = color.B;
     }
 
-    internal static bool ColorAcknowledged(ReadOnlySpan<byte> report) =>
-        report.Length == ReportSize && report[0] == 0 && report[1] == 0x61;
+    internal static bool ColorAcknowledged(ReadOnlySpan<byte> report, byte expected = 0x61) =>
+        expected is 0x53 or 0x61 or 0x66 && report.Length == ReportSize && report[0] == 0 && report[1] == expected;
 
     public static ushort? Product(string location)
     {

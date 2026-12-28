@@ -14,7 +14,7 @@ namespace Luma.DesktopTests;
 
 // Only the test assembly knows this transport. Nothing in this file resolves a
 // device path, engine, driver, user profile, SDK endpoint or running instance.
-internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputPlanner, IScreenBus, IScreenPanel
+internal sealed class VirtualRig(Stream captures, OutputPlan? plan = null) : IOutputFactory, IOutputPlanner, IScreenBus, IScreenPanel
 {
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private int Now => (int)_clock.ElapsedMilliseconds;
@@ -46,7 +46,33 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
     }
 
     public OutputPlan Plan(Preferences settings, bool refresh) =>
-        new([OutputKind.Aura, OutputKind.Ene, OutputKind.Colorful]);
+        plan ?? new([OutputKind.Aura, OutputKind.Ene, OutputKind.Colorful]);
+
+    internal static async Task<int> CheckBlackoutAsync(OutputPlan targets, Preferences settings)
+    {
+        var bus = new VirtualRig(Stream.Null, targets);
+        var connected = new TaskCompletionSource<DeviceReport>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var router = new OutputRouter(bus, report =>
+        {
+            // Combined state becomes Ready with the very first bus. Wait for
+            // each planned transport so a partial report never proves control.
+            if (report.State == ConnectionState.Ready && report.Sources.Count == targets.Kinds.Length &&
+                report.Sources.All(s => s.State == ConnectionState.Ready)) connected.TrySetResult(report);
+        });
+        var command = Automation.Evaluate(settings, DateTime.Now, TimeSpan.Zero, false).ColorAt(0);
+        Require(command == Rgb.Black, "Unexpected simulated lights-on request");
+        router.Send(settings, command);
+        var report = await connected.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        bool memory = targets.Kinds.Contains(OutputKind.Ene);
+        bool WroteBlack(Zone zone) => zone.Black == (zone.Device.Category == DeviceClass.Memory && !memory ? -1 : 1);
+        for (int tries = 0; tries < 200 && !bus._zones.All(WroteBlack); ++tries) await Task.Delay(10);
+        Require(bus._zones.All(WroteBlack), "Simulated blackout delivery failed");
+        Require(bus._zones.All(zone => zone.Trace.All(entry => entry.Color == Rgb.Black)),
+            "Unexpected transient color while acquiring a dark controller");
+        Require(report.Devices.Count(d => d.Category == DeviceClass.Memory) == (memory ? 2 : 0),
+            "Unexpected simulated memory topology");
+        return report.Devices.Count;
+    }
     public string? Conflict(OutputKind kind) => null;
     public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken token)
     {
@@ -128,14 +154,15 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
         _connections++;
         return this;
     }
-    public MonitorSample ReadSensors()
+    public MonitorSample ReadSensors(bool directCpu)
     {
         int n = Interlocked.Increment(ref _samples);
         return new(48 + n % 10, 12 + 3 * n % 70, 39 + n % 15, 4 + 7 * n % 60, null, false);
     }
-    public byte Model => 51;
+    private int _modelReads;
+    public byte Model { get { _modelReads++; return 51; } }
     public ScreenTransfer? LastTransfer { get; private set; }
-    public void Display(byte[] frame, CancellationToken cancellation)
+    public void Display(ReadOnlySpan<byte> frame, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         if (_active != 1 || frame.Length != TrccProtocol.FrameBytes || frame[4] != 2)
@@ -144,12 +171,12 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
         if (!_last.AsSpan().SequenceEqual(frame))
         {
             captures.Write(frame);
-            frame.CopyTo(_last, 0);
+            frame.CopyTo(_last);
             _capture++;
         }
         _lcd.Add((now, _capture));
         LastTransfer = new(51, 0, 32);
-        _panelBlack = frame.AsSpan(TrccProtocol.Header, TrccProtocol.PayloadBytes).IndexOfAnyExcept((byte)0) < 0 ? 1 : 0;
+        _panelBlack = frame.Slice(TrccProtocol.Header, TrccProtocol.PayloadBytes).IndexOfAnyExcept((byte)0) < 0 ? 1 : 0;
     }
     public void Dispose()
     {
@@ -157,7 +184,7 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
         Interlocked.Exchange(ref _active, 0);
     }
 
-    private static string MakeClip(string folder)
+    private static string MakeClip(string folder, int frameMs = 125)
     {
         using var file = new FileStream(Path.Combine(folder, "screen.lmc"), FileMode.CreateNew, FileAccess.ReadWrite);
         var writer = new ScreenClip.ClipWriter(file, true, null, default);
@@ -174,19 +201,52 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
             double a = Math.Tau * i / 16;
             g.FillEllipse(brush, 149 + (int)(86 * Math.Sin(a)), 109 - (int)(86 * Math.Cos(a)), 22, 22);
             g.DrawString($"{i + 1:00} / 16", font, brush, 117, 103);
-            writer.Add(frame, i * 125);
+            writer.Add(frame, i * frameMs);
         }
-        return writer.Finish(2000).Hash;
+        return writer.Finish(16 * frameMs).Hash;
     }
+    // A held GIF cell still needs PM51 keep-alives. Count real worker passes
+    // at its model query, excluding the one connection label. No polling by
+    // the test thread and no extra instrumentation in the shipped worker.
+    internal static ScreenSettings HeldFrames(string folder)
+    {
+        var bus = new VirtualRig(Stream.Null);
+        var options = new ScreenSettings
+        {
+            Face = ScreenFace.Motion, ClipHash = MakeClip(folder, 1000), Enabled = true
+        };
+        var runtime = new ScreenRuntime(_ => { }, bus);
+        try
+        {
+            runtime.Update(new(options, folder, true, true, false, false, 0, 0, 1));
+            Thread.Sleep(5650);
+        }
+        finally { runtime.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        var packets = bus._lcd;
+        Require(bus._connections == 1 && bus._active == 0 && packets.Count >= 19 &&
+            bus._samples == 0 && bus._capture == 5 && runtime.Renders == 6, "Held frame playback stalled");
+        var largest = packets.Zip(packets.Skip(1), (a, b) => b.At - a.At).Max();
+        Console.WriteLine($"held-gif polls={bus._modelReads - 1} frames={packets.Count} changed={runtime.Renders} max-ms={largest}");
+        return options;
+    }
+
     private sealed record Stage(string Name, int Start, int Sample, int End, double Core, double WorkingMiB,
-        double PrivateMiB, int Reads, int Previews, int Frames, int Repeats, bool Breath, bool Dark);
+        double PrivateMiB, int Reads, int Previews, int Frames, int Repeats, bool Breath, bool Dark,
+        long Allocated, double CpuMs, ulong Cycles);
     private static void Require(bool ok, string reason)
     {
         if (!ok) throw new InvalidOperationException(reason);
     }
 
-    private async Task Exercise(string folder)
+    private async Task Exercise(string folder, bool steady)
     {
+        if (steady)
+        {
+            // Keep the trace itself from growing mid-measurement. The rest
+            // of the fixture, including the wire delays, stays identical.
+            foreach (var zone in _zones) zone.Trace.EnsureCapacity(4096);
+            _lcd.EnsureCapacity(1024);
+        }
         var options = new ScreenSettings { Enabled = true, Brightness = 88, FollowPower = true,
             Face = ScreenFace.Monitor, UpdateSeconds = 2 };
         var clip = MakeClip(folder);
@@ -211,21 +271,28 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
                 _zones.All(zone => zone.Black == black) && _panelBlack == black;
             while (!Ready() && Now - start < 5000) await Task.Delay(25);
             Require(Ready(), $"{name} did not settle. {session.Report.Message} / {session.Screen.Message}");
-            await Task.Delay(900);
+            await Task.Delay(steady && breath ? 6000 : 900);
             int reads = _samples, previews = _previews, writes = session.ScreenFrames, repeats = session.ScreenRepeats;
             process.Refresh();
             var cpu = process.TotalProcessorTime;
+            ulong cycles = BreathProfile.Cycles(process);
+            long before = GC.GetTotalAllocatedBytes(precise: true);
             int sample = Now;
             await Task.Delay(seconds * 1000);
             int end = Now;
+            long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+            cycles = BreathProfile.Cycles(process) - cycles;
             process.Refresh();
-            double core = (process.TotalProcessorTime - cpu).TotalMilliseconds * 100 / (end - sample);
+            double cpuMs = (process.TotalProcessorTime - cpu).TotalMilliseconds;
+            double core = cpuMs * 100 / (end - sample);
             var stage = new Stage(name, start, sample, end, Math.Round(core, 3),
                 Math.Round(process.WorkingSet64 / 1048576d, 2), Math.Round(process.PrivateMemorySize64 / 1048576d, 2),
-                _samples - reads, _previews - previews, session.ScreenFrames - writes, session.ScreenRepeats - repeats, breath, dark);
+                _samples - reads, _previews - previews, session.ScreenFrames - writes, session.ScreenRepeats - repeats,
+                breath, dark, allocated, cpuMs, cycles);
             _stages.Add(stage);
             Console.WriteLine($"{name}: CPU {stage.Core:F3}% of one core, WS {stage.WorkingMiB} MiB, private {stage.PrivateMiB} MiB, " +
-                $"LCD {stage.Frames} frames ({stage.Repeats} repeats), sensors {stage.Reads}, previews {stage.Previews}");
+                $"LCD {stage.Frames} frames ({stage.Repeats} repeats), sensors {stage.Reads}, previews {stage.Previews}, " +
+                $"allocated {allocated} B, CPU {cpuMs:F3} ms, {cycles / (1000d * (end - sample)):F2} MCycles/s");
             Require(Ready() && session.SaveProblem == null && session.State.IsLit != dark, name + ": state changed");
             Require(stage.Frames >= seconds && stage.Frames <= (playback ? 9 : 3) * seconds + 2, name + ": LCD cadence");
             if (monitor) Require(stage.Reads > 0 && stage.Frames > stage.Repeats, name + ": stalled telemetry");
@@ -238,6 +305,24 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
         {
             session.Start();
             await Hold("启动关灯", 4, true);
+            var original = session.Settings;
+            session.Downloading = true;
+            Require(!session.CanRetire, "Busy session did not veto retirement");
+            session.PauseDesktop(true);
+            for (int i = 0; i < 200 && (session.Report.State != ConnectionState.Preview || _active != 0); i++)
+                await Task.Delay(20);
+            Require(_active == 0 && session.Report.Devices.Count == 0 && session.DesktopPaused,
+                "Detached desktop still owns transports");
+            int writes = _lcd.Count;
+            session.Tick(true);
+            await Task.Delay(1100);
+            Require(_lcd.Count == writes && session.Report.Devices.Count == 0 && session.Settings == original,
+                "A paused desktop resumed writes or changed saved settings");
+            session.Downloading = false;
+            session.PauseDesktop(false);
+            await Hold("切回原桌面", 3, true);
+            Require(session.CanRetire && _connections == 2 && session.Settings == original,
+                "Desktop reconnect changed owner state");
             session.Set(prefs with { Power = true });
             await Hold("常亮与监控", 6, false, monitor: true);
             _idle = TimeSpan.FromMinutes(2);
@@ -256,11 +341,11 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
             await Hold("定时关灯", 3, true);
             var breath = mint with { Effect = Effect.Breathe };
             session.Set(session.Settings with { Rules = [], Current = breath });
-            await Hold("呼吸 · 速度 16", 18, false, breath: true, monitor: true);
+            await Hold("呼吸 · 速度 16", steady ? 45 : 18, false, breath: true, monitor: true);
             session.Set(session.Settings with { Current = breath with { Speed = 45 } });
-            await Hold("呼吸 · 速度 45", 14, false, breath: true, monitor: true);
+            await Hold("呼吸 · 速度 45", steady ? 45 : 14, false, breath: true, monitor: true);
             session.Set(session.Settings with { Screen = options with { Face = ScreenFace.Motion, ClipHash = clip } });
-            await Hold("呼吸与动画", 8, false, breath: true, playback: true);
+            await Hold("呼吸与动画", steady ? 30 : 8, false, breath: true, playback: true);
             session.WatchScreen(true);
             session.Set(session.Settings with { Power = false });
             await Hold("熄屏时预览", 5, true, watch: true);
@@ -274,7 +359,7 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
             await Hold("睡眠定时结束", 4, true);
         }
         finally { await session.DisposeAsync(); }
-        Require(_active == 0 && _connections == 2 && _panelBlack == 1 &&
+        Require(_active == 0 && _connections == 3 && _panelBlack == 1 &&
             _zones.All(z => z.Black == 1), "Unexpected reconnect or exit color");
     }
 
@@ -329,11 +414,28 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
                 "Incomplete or unexpected breathing ramp for " + zone.Device.Name);
             var ms = ramp.Select(t => t.Second.At - t.First.At).Order().ToArray();
             var p95 = ms[(95 * ms.Length - 1) / 100];
+            var p99 = ms[(99 * ms.Length - 1) / 100];
             var step = ramp.Max(t => Math.Abs(t.Second.Color.G - t.First.Color.G));
-            gaps.Add(new { stage = stage.Name, zone = zone.Device.Name, p95, max = ms[^1],
-                longGaps = ms.Count(t => t >= 100), count = ms.Length, step });
+            // All channels of this mint fixture are proportional to the same
+            // envelope. A stale write cannot legitimately reverse direction
+            // in the middle of a ramp, even if it arrives on time.
+            int direction = 0, reversals = 0;
+            for (int i = 1; i < frames.Length; ++i)
+            {
+                var a = frames[i - 1].Color;
+                var b = frames[i].Color;
+                if (a.G is < 24 or > 86 || b.G is < 24 or > 86) { direction = 0; continue; }
+                int dr = b.R - a.R, dg = b.G - a.G, db = b.B - a.B;
+                int next = Math.Sign(dr + dg + db);
+                if (next == 0 || direction * next < 0 || dr * next < 0 || dg * next < 0 || db * next < 0)
+                    reversals++;
+                direction = next;
+            }
+            Require(reversals == 0, $"{stage.Name} {zone.Device.Name}: stale color inside ramp");
+            gaps.Add(new { stage = stage.Name, zone = zone.Device.Name, p95, p99, max = ms[^1],
+                longGaps = ms.Count(t => t >= 100), count = ms.Length, step, reversals });
             if (zone == _zones[3] || zone == _zones[4] || zone == _zones[6])
-                Console.WriteLine($"{stage.Name} {zone.Device.Name} p95={p95} ms, max={ms[^1]} ms, >=100 ms {ms.Count(t => t >= 100)}/{ms.Length}, step={step}");
+                Console.WriteLine($"{stage.Name} {zone.Device.Name} p95={p95} ms, p99={p99} ms, max={ms[^1]} ms, >=100 ms {ms.Count(t => t >= 100)}/{ms.Length}, step={step}, reversals={reversals}");
         }
         var images = Images(out int[] lookup);
         // Wait for the writers to finish before inspecting every transition.
@@ -363,7 +465,7 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
         Console.WriteLine($"PASS  virtual rig, 7 zones, {_stages.Count} stages, {_lcd.Count} LCD writes, {images.Length} unique screens. All off.");
     }
 
-    internal static void Run()
+    internal static void Run(bool steady = false)
     {
         var folder = Directory.CreateTempSubdirectory("LumaVirtual-");
         try
@@ -372,7 +474,7 @@ internal sealed class VirtualRig(FileStream captures) : IOutputFactory, IOutputP
                 FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.DeleteOnClose);
             var rig = new VirtualRig(captures);
             var loop = new DispatcherFrame();
-            var task = Dispatcher.CurrentDispatcher.InvokeAsync(() => rig.Exercise(folder.FullName)).Task.Unwrap();
+            var task = Dispatcher.CurrentDispatcher.InvokeAsync(() => rig.Exercise(folder.FullName, steady)).Task.Unwrap();
             _ = task.ContinueWith(_ => loop.Continue = false, TaskScheduler.Default);
             Dispatcher.PushFrame(loop);
             task.GetAwaiter().GetResult();

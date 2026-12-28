@@ -8,7 +8,10 @@ internal readonly record struct MonitorSample(int? CpuTemp, int? CpuUsage, int? 
     string? Graphics, bool Afterburner)
 {
     public bool HwInfo { get; init; }
+    public bool Adl { get; init; }
+    public bool Nvml { get; init; }
     public bool CoreTemp { get; init; }
+    public MemoryChipset CpuDirect { get; init; }
     internal static MonitorSample Example => new(53, 26, 42, 14, null, false);
 }
 
@@ -16,25 +19,41 @@ internal readonly record struct MonitorSample(int? CpuTemp, int? CpuUsage, int? 
 internal sealed class ScreenSensors : IDisposable
 {
     private readonly SharedSensors _shared = new();
+    private readonly RadeonSensors _radeon = new();
+    private readonly CpuThermometer _thermal = new(PawnBus.Thermal.Open, TimeProvider.System);
     private long _total, _idle;
     private bool _nvml;
     private long _nextNv, _nextMonitor;
     private nint _device;
     private string? _graphics;
 
-    internal MonitorSample Read()
+    internal MonitorSample Read(bool directCpu = false)
     {
         int? cpu = CpuUsage();
-        var sample = ReadMonitor();
+        var sample = _thermal.Sample(directCpu, ReadMonitor());
         if (sample.GpuTemp.HasValue && sample.GpuUsage.HasValue)
             return _shared.Supplement(sample with { CpuUsage = sample.CpuUsage ?? cpu });
-        var nvidia = ReadNvidia();
-        return _shared.Supplement(sample with
+        var gpu = ReadNvidia();
+        if (!gpu.GpuTemp.HasValue && !gpu.GpuUsage.HasValue) gpu = _radeon.Read();
+        return _shared.Supplement(Combine(sample, cpu, gpu));
+    }
+
+    // A temperature from one board and load from another would be misleading.
+    // Prefer a complete pair. Fill a gap only when both sources name the same GPU.
+    internal static MonitorSample Combine(MonitorSample monitor, int? cpu, MonitorSample driver)
+    {
+        var sample = monitor with { CpuUsage = monitor.CpuUsage ?? cpu };
+        if (driver.GpuTemp == null && driver.GpuUsage == null) return sample;
+        bool same = !string.IsNullOrEmpty(driver.Graphics) &&
+            driver.Graphics.Equals(monitor.Graphics, StringComparison.OrdinalIgnoreCase);
+        if (!same && (monitor.GpuTemp != null || monitor.GpuUsage != null) &&
+            (driver.GpuTemp == null || driver.GpuUsage == null)) return sample;
+        return sample with
         {
-            CpuUsage = sample.CpuUsage ?? cpu,
-            GpuTemp = nvidia.GpuTemp ?? sample.GpuTemp, GpuUsage = nvidia.GpuUsage ?? sample.GpuUsage,
-            Graphics = nvidia.Graphics ?? sample.Graphics
-        });
+            GpuTemp = driver.GpuTemp ?? (same ? sample.GpuTemp : null),
+            GpuUsage = driver.GpuUsage ?? (same ? sample.GpuUsage : null),
+            Graphics = driver.Graphics, Adl = driver.Adl, Nvml = driver.Nvml
+        };
     }
 
     private MonitorSample ReadMonitor()
@@ -132,7 +151,7 @@ internal sealed class ScreenSensors : IDisposable
                 if (nvmlInit_v2() != 0) return default;
                 _nvml = true;
                 if (nvmlDeviceGetHandleByIndex_v2(0, out _device) != 0 || _device == 0)
-                { Dispose(); return default; }
+                { ReleaseNvidia(); return default; }
                 var name = new byte[96];
                 if (nvmlDeviceGetName(_device, name, (uint)name.Length) == 0)
                     _graphics = Encoding.ASCII.GetString(name).TrimEnd('\0');
@@ -140,18 +159,25 @@ internal sealed class ScreenSensors : IDisposable
             }
             int? temp = nvmlDeviceGetTemperature(_device, 0, out uint t) == 0 ? Measurement(t, 130) : null;
             int? usage = nvmlDeviceGetUtilizationRates(_device, out var rates) == 0 ? Measurement(rates.Gpu, 100) : null;
-            if (temp == null && usage == null) { Dispose(); _nextNv = Environment.TickCount64 + 60_000; }
-            return new(null, null, temp, usage, _graphics, false);
+            if (temp == null && usage == null) { ReleaseNvidia(); _nextNv = Environment.TickCount64 + 60_000; }
+            return new(null, null, temp, usage, _graphics, false) { Nvml = temp != null || usage != null };
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
-            Dispose();
+            ReleaseNvidia();
             _nextNv = Environment.TickCount64 + 60_000;
             return default;
         }
     }
 
     public void Dispose()
+    {
+        _thermal.Dispose();
+        ReleaseNvidia();
+        _radeon.Dispose();
+    }
+
+    private void ReleaseNvidia()
     {
         if (!_nvml) return;
         _nvml = false;

@@ -190,8 +190,13 @@ public sealed class SettingsStore
             // Announce a recovery only when a fallback really happened: a file that would
             // have outranked the winner is damaged. A stale broken copy beside a healthy,
             // newer main file must not raise the recovery notice at all.
-            return new(restored, winner.Backup ? "设置文件不可用，已从上一次备份恢复。" :
-                damaged.Any(time => time > winner.Written) ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
+            var recovery = winner.Backup ? "设置文件不可用，已从上一次备份恢复。" :
+                damaged.Any(time => time > winner.Written) ? "已从另一配置目录恢复设置。原文件仍保留。" : null;
+            // A backup can predate a revocation or a network change. Never
+            // resume sending to a retired destination from a fallback copy.
+            if (recovery != null && restored.WledAddress != null)
+                return new(restored with { WledAddress = null }, recovery + "请重新确认 WLED 地址。");
+            return new(restored, recovery);
         }
         return new(HasData ? new Preferences { Output = OutputKind.Preview } : new Preferences(),
             HasData ? "未能读取设置，已安全切换到仅预览。原文件会保留。" : null);

@@ -37,6 +37,13 @@ internal readonly record struct UsbModel(ushort Vendor, ushort Product)
         return (vendor, product) switch
         {
             (0x0B05, _) when AuraProtocol.Supported(product) || AuraProtocol.Addressable(product) => new(vendor, product),
+            (NzxtProtocol.Vendor, _) when NzxtProtocol.Channels(product) > 0 => new(vendor, product),
+            (CorsairProtocol.Vendor, _) when CorsairProtocol.Ports(product) > 0 => new(vendor, product),
+            (ChromaProtocol.Vendor, _) when ChromaProtocol.Find(product) != null => new(vendor, product),
+            (LogitechProtocol.Vendor, _) when LogitechProtocol.Supported(product) => new(vendor, product),
+            (UniHubProtocol.Vendor, _) when UniHubProtocol.Supported(product) => new(vendor, product),
+            (WootingProtocol.Vendor, _) when WootingProtocol.Supported(product) => new(vendor, product),
+            (KeychronProtocol.Vendor, _) when KeychronProtocol.Supported(product) => new(vendor, product),
             (0x0DB0, 0x0076) or (0x1462, >= 0x7000 and < 0x8000) or (0x048D, 0x5702 or 0x5711) or
             (0x26CE, 0x01A2 or 0x01A6) or (0x0416, 0x5302) or (0x1038, _) => new(vendor, product),
             _ => null
@@ -61,16 +68,25 @@ internal readonly record struct HidProfile(ushort Page, ushort Usage,
         AuraProtocol.Size, AuraProtocol.Size);
     internal static readonly HidProfile Fusion = new(FusionProtocol.UsagePage, FusionProtocol.Report,
         Feature: FusionProtocol.Bytes);
+    internal static readonly HidProfile Mystic = new(0xFF00, 1, 64, 64, MysticProtocol.FeatureBytes);
     internal static readonly HidProfile Aerox = new(0xFFC0, 1, SteelSeriesUsb.ReportSize,
         SteelSeriesUsb.ReportSize, Interface: 3);
     internal static readonly HidProfile Screen = new(0xFF06, 1, 37, TrccProtocol.Block + 1, 9, 0);
+    internal static readonly HidProfile Logitech = new(0xFF00, 2, LogitechProtocol.Bytes, LogitechProtocol.Bytes);
+    internal static readonly HidProfile UniHub = new(0xFF72, 0xA1, Output: UniHubProtocol.Size, Interface: 1);
+    internal static readonly HidProfile Wooting = new(0xFF55, 1, WootingProtocol.Size, WootingProtocol.Size, 8);
+    internal static readonly HidProfile Keychron = new(0xFF60, 0x61, KeychronProtocol.Bytes, KeychronProtocol.Bytes, 0);
 
     internal static HidProfile? For(UsbModel usb) => usb switch
     {
         { Vendor: AuraProtocol.Vendor, Product: var id } when AuraProtocol.Supported(id) || AuraProtocol.Addressable(id) => Aura,
         { Vendor: FusionProtocol.Vendor, Product: 0x5702 or 0x5711 } => Fusion,
-        { Vendor: 0x1038, Product: var id } when SteelSeriesUsb.Direct(id) => Aerox,
+        { Vendor: 0x1038, Product: var id } when SteelSeriesUsb.Native(id) => Aerox,
         { Vendor: 0x0416, Product: 0x5302 } => Screen,
+        { Vendor: LogitechProtocol.Vendor, Product: var id } when LogitechProtocol.Supported(id) => Logitech,
+        { Vendor: UniHubProtocol.Vendor, Product: var id } when UniHubProtocol.Supported(id) => UniHub,
+        { Vendor: WootingProtocol.Vendor, Product: var id } when WootingProtocol.Supported(id) => Wooting,
+        { Vendor: KeychronProtocol.Vendor, Product: var id } when KeychronProtocol.Supported(id) => Keychron,
         _ => null
     };
 
@@ -90,17 +106,25 @@ internal sealed record HidFields
     internal bool ZoneEffects { get; private init; }
     internal bool PixelFields { get; private init; }
     internal bool LegacySettings { get; private init; }
+    internal bool MysticLayout { get; private init; }
     private HidFields(string description) => Description = description;
 
     internal static HidFields? From(ushort maximum, IEnumerable<(byte Id, ushort Bits, ushort Count)> fields)
     {
         if (maximum <= 1) return null;
-        var values = fields.Take(128)
+        var raw = fields.Take(129).ToArray();
+        var values = raw.Take(128)
             .Where(f => f.Bits > 0 && f.Count > 0 && (uint)f.Bits * f.Count <= (maximum - 1) * 8u)
             .Distinct().Order().Take(16).ToArray();
         if (values.Length == 0) return null;
         return new(string.Join("  ·  ", values.Select(f => $"0x{f.Id:X2} = {f.Bits} × {f.Count}")))
         {
+            // Require each entire value exactly once. A truncated, aliased
+            // or legacy descriptor cannot be used as a write permission.
+            MysticLayout = maximum == MysticProtocol.FeatureBytes && raw.Length <= 128 &&
+                raw.Count(f => f.Id == 0x50) == 1 && raw.Any(f => f is (0x50, 8, 289)) &&
+                raw.Count(f => f.Id == 0x51) == 1 && raw.Any(f => f is (0x51, 8, 726)) &&
+                !raw.Any(f => f.Id == 0x52),
             // Labels for the MSI FF00:0001 diagnostic only. A field is not
             // a complete report and cannot authorize any hardware operation.
             ZoneEffects = values.Any(f => f is (0x50, 8, 289)),
@@ -137,11 +161,15 @@ internal readonly record struct UsbInterface(UsbModel Model, byte? Interface, Hi
         {
             token.ThrowIfCancellationRequested();
             if (UsbModel.Parse(path) is not { } usb) continue;
+            if (usb.Vendor == ChromaProtocol.Vendor && !ChromaOutput.Candidate(path)) continue;
+            if (usb.Vendor == UniHubProtocol.Vendor && InterfaceNumber(path) != HidProfile.UniHub.Interface) continue;
             if (++examined > 64) break;
             var shape = read(path);
+            if (usb.Vendor == WootingProtocol.Vendor && shape.Error == 0 && shape.Page != HidProfile.Wooting.Page) continue;
+            if (usb.Vendor == KeychronProtocol.Vendor && shape.Error == 0 && shape.Page != HidProfile.Keychron.Page) continue;
             // Skip keyboard, mouse and media key collections. Report only
             // candidate lighting interfaces and their public descriptor sizes.
-            if (usb.Vendor == 0x1038 && shape.Error == 0 && shape.Page < 0xFF00 && shape.Page != 0x59)
+            if (usb.Vendor is 0x1038 or LogitechProtocol.Vendor && shape.Error == 0 && shape.Page < 0xFF00 && shape.Page != 0x59)
                 continue;
             var item = new UsbInterface(usb, InterfaceNumber(path), shape);
             found[item] = found.GetValueOrDefault(item) + 1;

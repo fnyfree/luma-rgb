@@ -54,7 +54,8 @@ internal static class OutputClockChecks
             using (var timer = new OutputClock(router))
             {
                 int before = sink.Writes;
-                timer.Schedule(animated, motion, Stopwatch.GetTimestamp(), HeaderPhase.None,
+                long origin = Stopwatch.GetTimestamp();
+                timer.Schedule(animated, motion, origin, HeaderPhase.None,
                     TimeSpan.FromMilliseconds(15), Deadline(TimeSpan.FromMilliseconds(400)));
                 verify(AwaitWrites(before + 3, 3000) >= before + 3, "the timer animates inside its window");
                 Thread.Sleep(500);
@@ -64,6 +65,9 @@ internal static class OutputClockChecks
                 timer.Publish(animated, late, true, HeaderPhase.None);
                 verify(AwaitWrites(middle + 1, 2000) == middle + 1,
                     "an explicit user frame still passes an expired timer snapshot");
+                timer.Schedule(animated, motion, origin, HeaderPhase.None, TimeSpan.FromMilliseconds(15));
+                verify(AwaitWrites(middle + 3, 2000) >= middle + 3,
+                    "an expired alarm resumes with the same scene, origin and interval");
 
                 foreach (var effect in new[] { Effect.Spectrum, Effect.Breathe, Effect.Fade })
                 {

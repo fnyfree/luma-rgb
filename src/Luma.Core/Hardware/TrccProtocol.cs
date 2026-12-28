@@ -28,7 +28,9 @@ public static class TrccProtocol
         if (response.Length != 36 || !response[..4].SequenceEqual(Magic) || response[12] != 1 || response[16] != 16)
             throw new InvalidDataException("屏幕未返回有效的型号信息，未发送画面。");
         // Only panels with the matching 320×240, little-endian RGB565 format.
-        if (response[5] is not (51 or 53 or 58))
+        // PM52 SUB0 (BA120 Vision) shares the same portrait wire geometry.
+        // A product ID alone also matches square and wide JPEG panels.
+        if (response[5] is not (51 or 53 or 58) && !(response[5] == 52 && response[4] == 0))
             throw new InvalidDataException($"此屏幕的型号码为 {response[5]}，未验证像素格式，已暂停发送。");
         return (response[5], response[4]);
     }

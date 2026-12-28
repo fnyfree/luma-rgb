@@ -26,6 +26,25 @@ internal static class TrccChecks
             Throws<InvalidDataException>(() => TrccProtocol.Identify(info));
         });
 
+        check("BA120 Vision PM52 accepts only the known HID RGB565 variant and no adjacent format", () =>
+        {
+            var reply = new byte[36];
+            Convert.FromHexString("DADBDCDD00340000000000000100000010000000").CopyTo(reply, 0);
+            Equal(((byte)52, (byte)0), TrccProtocol.Identify(reply));
+            for (int variant = 1; variant <= 255; variant++)
+            {
+                reply[4] = (byte)variant;
+                Throws<InvalidDataException>(() => TrccProtocol.Identify(reply));
+            }
+            reply[4] = 0;
+            for (int pm = 0; pm <= 255; pm++)
+            {
+                reply[5] = (byte)pm;
+                if (pm is 51 or 52 or 53 or 58) Equal(((byte)pm, (byte)0), TrccProtocol.Identify(reply));
+                else Throws<InvalidDataException>(() => TrccProtocol.Identify(reply));
+            }
+        });
+
         check("TRCC RGB565 uses 301 zero-padded blocks with exact 240x320 wire geometry", () =>
         {
             var bgra = new byte[TrccProtocol.PixelBytes];
