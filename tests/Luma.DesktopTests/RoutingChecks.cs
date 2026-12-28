@@ -21,8 +21,10 @@ internal static class RoutingChecks
         private readonly Dictionary<OutputKind, int> _opens = [];
         internal int Plans, Forced, Activated;
         internal int ChromaWrites, Writes;
-        internal volatile bool ReserveChroma, SdkRunning;
+        internal volatile bool ReserveChroma, SdkRunning, AsusService, AsusIdle;
         internal volatile string[]? ChromaPaths;
+        internal volatile ChromaChecks.Port? Pad;
+        internal UsbOwner Filter { get { lock (_sync) return _filter; } }
         private readonly LightingPort.ChromaScan _scan = new();
         internal bool Overlap;
         private UsbOwner _filter;
@@ -34,7 +36,7 @@ internal static class RoutingChecks
             Interlocked.Increment(ref Plans);
             if (refresh) Interlocked.Increment(ref Forced);
             var ext = LightingPort.Requested(s, "MPG B850 EDGE TI WIFI (MS-7E62)");
-            var state = new OutputFactory.EnvironmentState(false, SdkRunning, false, false, false)
+            var state = new OutputFactory.EnvironmentState(false, SdkRunning, AsusService, false, AsusIdle)
             {
                 OtherUsb = ReserveChroma ? UsbOwner.Chroma : UsbOwner.None
             };
@@ -66,7 +68,8 @@ internal static class RoutingChecks
                 if (!_lights.TryAdd(kind, null)) Overlap = true;
                 _opens[kind] = _opens.GetValueOrDefault(kind) + 1;
             }
-            var chroma = kind == Chroma && ChromaPaths is { } paths ? ChromaChecks.Virtual(paths) : null;
+            var chroma = kind == Chroma && ChromaPaths is { } paths
+                ? ChromaChecks.Connect(paths, id => id == 0x0C04 ? Pad = new(id) : new(id), _scan.RetryOnScan) : null;
             return Task.FromResult<ILightOutput>(new Port(this, kind, chroma));
         }
 
@@ -81,7 +84,8 @@ internal static class RoutingChecks
 
         private sealed class Port(Rig rig, OutputKind kind, ILightOutput? output) : ILightOutput
         {
-            public IReadOnlyList<LightDevice> Devices { get; } = output?.Devices ?? [new(kind.ToString(), "Virtual", "", 1)];
+            private readonly LightDevice[] _devices = [new(kind.ToString(), "Virtual", "", 1)];
+            public IReadOnlyList<LightDevice> Devices => output?.Devices ?? _devices;
             public IReadOnlyList<SkippedLight> Skipped => output?.Skipped ?? [];
             public string Description => "Mock";
             public bool IsAvailable => true;
@@ -161,6 +165,62 @@ internal static class RoutingChecks
         check(!OutputFactory.Automatic(state with { Lighting = true }, false, false, true,
                 addressable: true, extensions: UsbOwner.Mystic).Kinds.Contains(AuraAddressable),
             "ASUS SDK still excludes a separate USB writer");
+    }
+
+    internal static async Task WindowsHandoff(Action<bool, string> check)
+    {
+        var clock = new Clock();
+        var rig = new Rig();
+        var prefs = new Preferences { Output = OutputKind.Windows };
+        await using var router = new OutputRouter(rig, _ => { }, clock);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        foreach (int step in new[] { 0, 1, 2, 3, 4 })
+        {
+            rig.AsusService = step is 1 or 2 or 3;
+            rig.AsusIdle = step == 2;
+            bool held = step is 1 or 3;
+            Volatile.Write(ref clock.Tick, step * 3);
+            var color = new Rgb(11, 22, (byte)step);
+            router.Send(prefs, color, animation: new AnimationSample(Effect.Breathe, color));
+            while (!rig.ColorIs(OutputKind.Windows, color)) await Task.Delay(5, limit.Token);
+            var filter = rig.Filter;
+            check(!rig.Overlap && rig.Opens(OutputKind.Windows) == step + 1 &&
+                LampOutput.Claimed("VID_0B05&PID_19AF", filter) == held &&
+                LampOutput.Claimed("VID_0B05&PID_1867", filter) == held &&
+                !LampOutput.Claimed("VID_1532&PID_0241&MI_02", filter),
+                $"Windows scan {step} yields both ASUS families only while LightingService has an active group");
+        }
+    }
+
+    internal static async Task ChromaReplug(Action<bool, string> check)
+    {
+        var clock = new Clock();
+        var rig = new Rig { ChromaPaths = [@"\\?\HID#VID_1532&PID_0241&MI_02#keyboard", @"\\?\HID#VID_1532&PID_0C04&MI_00#pad"] };
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+        var report = DeviceReport.Searching;
+        await using var router = new OutputRouter(rig, r => Volatile.Write(ref report, r), clock);
+        async Task Send(int tick, Rgb color)
+        {
+            Volatile.Write(ref clock.Tick, tick);
+            router.Send(prefs, color);
+            while (!rig.All(color, 5)) await Task.Delay(5, limit.Token);
+        }
+        await Send(0, new Rgb(50, 60, 70));
+        var first = rig.Pad ?? throw new Exception("missing virtual mouse mat");
+        first.Reject = true;
+        await Send(1, new Rgb(30, 40, 50));
+        while (Volatile.Read(ref report).Skipped.Count == 0) await Task.Delay(5, limit.Token);
+        check(first.Closed && rig.Opens(Chroma) == 1 && Volatile.Read(ref report).Devices.Count == 5,
+            "one failed Chroma endpoint leaves the keyboard online until the next inventory");
+        await Send(60, Rgb.Black);
+        check(rig.Opens(Chroma) == 2 && rig.Pad is { Closed: false } pad && pad != first &&
+            pad.Requests.Count == 2 && pad.Requests[1].AsSpan(15, 3).IndexOfAnyExcept((byte)0) < 0,
+            "a device reusing its old path between scans is handshaken and receives the latest blackout");
+        await Send(120, new Rgb(20, 40, 60));
+        check(rig.Opens(Chroma) == 2 && rig.Opens(OutputKind.Windows) == 1 && rig.Opens(Aura) == 1 &&
+            rig.Opens(Ene) == 1 && rig.Opens(Colorful) == 1 && !rig.Overlap,
+            "successful replug clears retry state without reconnecting other transports");
     }
 
     internal static async Task ChromaHotplug(Action<bool, string> check)

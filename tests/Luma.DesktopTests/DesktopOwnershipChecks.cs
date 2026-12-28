@@ -86,6 +86,27 @@ internal static class DesktopOwnershipChecks
         Console.WriteLine("PASS  real test processes block simultaneous ownership and recover after exit without Dispose");
     }
 
+    internal static async Task SameDesktop(Action<bool, string> check)
+    {
+        // Use this test process as the peer on the same desktop. The two
+        // accounts have different local activation names and no shared SID.
+        using var peer = Process.GetCurrentProcess();
+        int caller = peer.Id ^ 1;
+        string key = "Luma-Test-" + Guid.NewGuid().ToString("N");
+        string machine = @"Global\" + key;
+        bool verified = false;
+        bool Legacy() => DesktopOwnership.HasLegacyDesktop([peer], caller, pid => pid == peer.Id && verified);
+        using var entering = new DesktopOwnership(key + "-other-account", File, false, false, new(7, () => 7), machine, Legacy);
+        check(await entering.EnterAsync(LaunchIntent.Normal, true, () => false, Manual, 0) == Handoff.LegacyDesktop &&
+            !entering.CanStart && !entering.OwnsHardware, "same-desktop unmarked peer prevents a second account from taking hardware");
+        verified = true;
+        check(!Legacy() && !DesktopOwnership.HasLegacyDesktop([peer], peer.Id, _ => throw new Exception("self probed")),
+            "a marked same-desktop view is harmless and the current PID is never probed");
+        using var retry = new DesktopOwnership(key + "-retry", File, true, false, new(7, () => 7), machine, Legacy);
+        check(await retry.EnterAsync(LaunchIntent.Normal, true, () => false, Manual, 0) == null && retry.OwnsHardware,
+            "a blocked same-session launch releases its startup ticket and machine lease");
+    }
+
     internal static async Task Participant(Action<bool, string> check)
     {
         string key = "Luma-Test-" + Guid.NewGuid().ToString("N");

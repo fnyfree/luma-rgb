@@ -404,12 +404,17 @@ public sealed partial class App
         _tray?.Dispose();
         _tray = null;
         _window?.ClosePanel();
-        try
-        {
-            if (_panels != null) await _panels.StopAsync();
-            if (_session != null) await _session.DisposeAsync();
-        }
+        try { await StopSessionAsync(_session, _panels == null ? null : _panels.StopAsync); }
         finally { Shutdown(); }
+    }
+
+    internal static async Task StopSessionAsync(Session? session, Func<Task>? stopPanel)
+    {
+        // The panel can be finishing a login change. Retire the owner's
+        // transports now and keep the machine lease until both have stopped.
+        var stopping = session?.DisposeAsync() ?? ValueTask.CompletedTask;
+        try { if (stopPanel != null) await stopPanel(); }
+        finally { await stopping; }
     }
 
     private void Shutdown(int code = 0)

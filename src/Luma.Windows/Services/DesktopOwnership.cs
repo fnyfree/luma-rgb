@@ -65,7 +65,8 @@ internal sealed class DesktopOwnership(string owner, string file, bool elevated,
     private static string Participant(int pid) => $@"Global\LumaRGB-Participant-v1-{pid}";
 
     // Older releases know only their local activation object. Don't assume
-    // an empty machine lease is safe while one still runs on another desktop.
+    // an empty machine lease is safe while one still runs under a different
+    // account, even when both tokens belong to the same interactive session.
     // A presence marker also keeps an isolated preview or view in this build
     // from being mistaken for a legacy tray. It grants no right to start.
     internal static EventWaitHandle? MarkProcess() => MarkParticipant(Participant(Environment.ProcessId));
@@ -109,24 +110,25 @@ internal sealed class DesktopOwnership(string owner, string file, bool elevated,
 
     internal static bool HasLegacyDesktop()
     {
-        using var self = Process.GetCurrentProcess();
         var processes = Process.GetProcessesByName("Luma");
-        try
-        {
-            foreach (var other in processes)
-            {
-                try
-                {
-                    if (other.Id == self.Id || other.SessionId == self.SessionId) continue;
-                    if (!Participating(Participant(other.Id))) return true;
-                }
-                catch (InvalidOperationException) { /* process already gone */ }
-                catch (Exception e) when (e is UnauthorizedAccessException or IOException or
-                    System.ComponentModel.Win32Exception or WaitHandleCannotBeOpenedException) { return true; }
-            }
-            return false;
-        }
+        try { return HasLegacyDesktop(processes, Environment.ProcessId, static pid => Participating(Participant(pid))); }
         finally { foreach (var process in processes) process.Dispose(); }
+    }
+
+    internal static bool HasLegacyDesktop(IEnumerable<Process> processes, int current, Func<int, bool> marked)
+    {
+        foreach (var other in processes)
+        {
+            try
+            {
+                if (other.Id == current) continue;
+                if (!marked(other.Id)) return true;
+            }
+            catch (InvalidOperationException) { /* process already gone */ }
+            catch (Exception e) when (e is UnauthorizedAccessException or IOException or
+                System.ComponentModel.Win32Exception or WaitHandleCannotBeOpenedException) { return true; }
+        }
+        return false;
     }
 
     private EventWaitHandle? _opening, _local, _lease, _adminMarker;

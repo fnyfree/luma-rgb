@@ -11,11 +11,11 @@ internal static class ChromaChecks
     private static readonly HidShape Valid = new(1, 2, 9, 0, 91);
     private static readonly Rgb Blue = new(0x12, 0x34, 0x56);
 
-    private sealed class Port(ushort pid) : ChromaOutput.IPort
+    internal sealed class Port(ushort pid) : ChromaOutput.IPort
     {
         public HidShape Shape { get; set; } = Valid;
         public readonly List<byte[]> Requests = [];
-        public bool Closed, Reject, ForeverBusy, Busy, WrongCrc;
+        public bool Closed, Reject, ForeverBusy, Busy, WrongCrc, ChangedFirmware;
         public int Reads, OldReplies;
         public void Send(byte[] report)
         {
@@ -35,9 +35,9 @@ internal static class ChromaChecks
             Busy = false;
             if (reply[8] == 0x81)
             {
-                reply[9] = 3;
+                reply[9] = (byte)(ChangedFirmware ? 2 : 3);
                 reply[10] = 19;
-                reply[89] = 0x93;
+                reply[89] = (byte)(ChangedFirmware ? 0x92 : 0x93);
             }
             if (WrongCrc) reply[89] ^= 0x80;
         }
@@ -50,11 +50,40 @@ internal static class ChromaChecks
     }
 
     private static string PathFor(ushort pid, byte mi) => $@"\\?\HID#VID_1532&PID_{pid:x4}&MI_{mi:X2}#fixture-private";
-    private static ChromaOutput Connect(string[] paths, Func<ushort, Port> open) =>
-        ChromaOutput.HandshakeAsync(paths, _ => Valid, (model, _) => open(model.Product), default).GetAwaiter().GetResult();
-    internal static ChromaOutput Virtual(string[] paths) => Connect(paths, id => new Port(id));
+    internal static ChromaOutput Connect(string[] paths, Func<ushort, Port> open, Action? retryOnScan = null) =>
+        ChromaOutput.HandshakeAsync(paths, _ => Valid, (model, _) => open(model.Product), default, retryOnScan)
+            .GetAwaiter().GetResult();
     private static void Send(ILightOutput output, Rgb color, params string[] muted) =>
         output.ApplyAsync(color, muted, default).AsTask().GetAwaiter().GetResult();
+
+    internal static void FirmwareReply(Action<bool, string> check)
+    {
+        const ushort pid = 0x0241;
+        foreach (int repeats in new[] { 1, 4, 5 })
+        {
+            var port = new Port(pid);
+            using var output = Connect([PathFor(pid, 2)], _ => port);
+            port.OldReplies = repeats;
+            bool failed = false;
+            try { Send(output, Blue); }
+            catch (OutputIOException e) when (e.Problem == OutputProblem.Protocol) { failed = true; }
+            check(port.Requests.Count == 2 && port.Reads == 1 + Math.Min(5, repeats + 1) &&
+                (repeats < 5 ? !failed && output.Devices.Single().Command!.Read().Color == Blue : failed && port.Closed),
+                $"first Chroma color respects the five-read limit with {repeats} stale firmware replies");
+        }
+        foreach (bool corrupt in new[] { false, true })
+        {
+            var bad = new Port(pid);
+            using var rejected = Connect([PathFor(pid, 2)], _ => bad);
+            bad.OldReplies = 1;
+            bad.WrongCrc = corrupt;
+            bad.ChangedFirmware = !corrupt;
+            try { Send(rejected, Blue); }
+            catch (OutputIOException e) when (e.Problem == OutputProblem.Protocol) { }
+            check(bad.Closed && bad.Reads == 2, corrupt ? "a damaged firmware echo fails immediately" :
+                "an unknown firmware echo with a valid checksum fails immediately");
+        }
+    }
 
     internal static void StaleReply(Action<bool, string> check)
     {

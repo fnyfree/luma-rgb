@@ -11,7 +11,7 @@ namespace Luma.DesktopTests;
 internal static class LoginChecks
 {
     private const string File = @"C:\Program Files\Luma & 灯光\Luma.exe";
-    private sealed class Fake : ILoginStore, IDisposable
+    internal sealed class Fake : ILoginStore, IDisposable
     {
         public string Program { get; init; } = File;
         public string? Run

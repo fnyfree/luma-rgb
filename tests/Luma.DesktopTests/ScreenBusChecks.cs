@@ -9,8 +9,12 @@ namespace Luma.DesktopTests;
 
 internal static class ScreenBusChecks
 {
-    private sealed class SimulatedBus : IScreenBus
+    private sealed class SimulatedBus : IScreenBus, IOutputFactory, IOutputPlanner
     {
+        public OutputPlan Plan(Preferences settings, bool refresh) => OutputPlan.Preview;
+        public string? Conflict(OutputKind kind) => null;
+        public Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken token) =>
+            throw new Exception("The simulated display never opens a light transport");
         internal SimulatedBus(ScreenTransfer? transfer = null) => Transfer = transfer ?? new ScreenTransfer(51, 0, 32);
         internal readonly ScreenTransfer Transfer;
         internal volatile bool Attached = true, Competing;
@@ -20,7 +24,7 @@ internal static class ScreenBusChecks
         internal int FirstPixel;
         internal volatile bool ThermalActive;
         internal int ThermalRequests;
-        internal Action? DuringConnect;
+        internal Action? DuringConnect, OnDisplayOrClose;
 
         public MonitorSample ReadSensors(bool directCpu)
         {
@@ -63,9 +67,66 @@ internal static class ScreenBusChecks
                 LastTransfer = bus.Transfer;
                 Volatile.Write(ref bus.FirstPixel, BitConverter.ToUInt16(frame[TrccProtocol.Header..]));
                 Interlocked.Increment(ref bus.Writes);
+                bus.OnDisplayOrClose?.Invoke();
             }
-            public void Dispose() => Interlocked.Decrement(ref bus.Active);
+            public void Dispose()
+            {
+                Interlocked.Decrement(ref bus.Active);
+                bus.OnDisplayOrClose?.Invoke();
+            }
         }
+    }
+
+    internal static async Task SessionExit(Action<bool, string> check, bool panel)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var connect = new ManualResetEventSlim();
+        using var login = new ManualResetEventSlim();
+        var panelExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bus = new SimulatedBus
+        {
+            DuringConnect = () => { entered.TrySetResult(); connect.Wait(limit.Token); },
+            OnDisplayOrClose = () => observed.TrySetResult()
+        };
+        var folder = Directory.CreateTempSubdirectory("luma-virtual-exit-");
+        var prefs = new Preferences
+        {
+            Power = true, OffOnExit = false, Output = OutputKind.Auto,
+            Screen = new() { Enabled = true, Face = ScreenFace.Clock, Brightness = panel ? 82 : 0 }
+        };
+        var session = new Session(prefs, new SettingsStore(folder.FullName), bus, () => TimeSpan.Zero);
+        Task? stopped = null, saving = null;
+        bool idle;
+        try
+        {
+            session.Start();
+            await entered.Task.WaitAsync(limit.Token);
+            if (!panel)
+                saving = session.Login.ReadAsync(LoginMode.Normal, false, _ =>
+                {
+                    login.Wait(limit.Token);
+                    return new LoginChecks.Fake();
+                }, TimeSpan.FromSeconds(4));
+            stopped = Luma.Windows.App.StopSessionAsync(session, panel ? () => panelExit.Task : null);
+            connect.Set();
+            await observed.Task.WaitAsync(limit.Token);
+            idle = !stopped.IsCompleted && Volatile.Read(ref bus.Writes) == 0;
+        }
+        finally
+        {
+            connect.Set();
+            login.Set();
+            panelExit.TrySetResult();
+            if (stopped != null) await stopped.WaitAsync(limit.Token);
+            else await session.DisposeAsync();
+            if (saving != null) await saving.WaitAsync(limit.Token);
+            folder.Delete(true);
+        }
+        check(idle && bus.Opens == 1 && bus.Active == 0 && bus.Writes == 0 && session.ScreenFrames == 0,
+            panel ? "no delayed clock frame while waiting for the detached panel to exit"
+                  : "no delayed black frame while waiting for an inline login change");
     }
 
     internal static async Task LateConnect(Action<bool, string> check)

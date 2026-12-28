@@ -20,10 +20,16 @@ internal static class RaceChecks
         await Exercise("Manual SDK conflict", () => RoutingChecks.ManualHandoff(check));
         await Exercise("Mixed boards", () => { RoutingChecks.MixedBoards(check); return Task.CompletedTask; });
         await Exercise("Chroma hotplug", () => RoutingChecks.ChromaHotplug(check));
+        await Exercise("Chroma same-path replug", () => RoutingChecks.ChromaReplug(check));
+        await Exercise("First firmware reply", () => { ChromaChecks.FirmwareReply(check); return Task.CompletedTask; });
+        await Exercise("Windows ASUS handoff", () => RoutingChecks.WindowsHandoff(check));
         await Exercise("Participant marker", () => DesktopOwnershipChecks.Participant(check));
+        await Exercise("Legacy peer", () => DesktopOwnershipChecks.SameDesktop(check));
         await Exercise("Foreign startup", () => { LoginChecks.ForeignStartup(check); return Task.CompletedTask; });
         await Exercise("Chroma replies", () => { ChromaChecks.StaleReply(check); return Task.CompletedTask; });
         await Exercise("LCD detach", () => ScreenBusChecks.LateConnect(check));
+        await Exercise("LCD quit during login", () => ScreenBusChecks.SessionExit(check, false));
+        await Exercise("LCD quit during panel exit", () => ScreenBusChecks.SessionExit(check, true));
         await Exercise("Scheduler timeout", () => LoginChecks.StalledAccess(check));
         foreach (bool panel in new[] { false, true })
             foreach (bool rollback in new[] { false, true })

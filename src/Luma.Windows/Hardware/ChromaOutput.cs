@@ -8,7 +8,7 @@ namespace Luma.Windows.Hardware;
 
 // Single-color Chroma only. Staging the sends ahead of the reads lets all
 // accessories share one response delay. A failure retires just that model.
-internal sealed class ChromaOutput : ILightOutput
+internal sealed class ChromaOutput(Action? retryOnScan) : ILightOutput
 {
     bool ILightOutput.ReuseWriteDeadline => true;
     internal interface IPort : IDisposable
@@ -18,12 +18,13 @@ internal sealed class ChromaOutput : ILightOutput
         void Read(byte[] reply);
     }
 
-    private sealed class Endpoint(Model model, IPort port, LightDevice device)
+    private sealed class Endpoint(Model model, IPort port, LightDevice device, byte[] firmwareReply)
     {
         internal readonly Model Model = model;
         internal readonly IPort Port = port;
         internal readonly LightDevice Device = device;
         internal readonly byte[] Packet = new byte[ChromaProtocol.Bytes];
+        internal byte[]? FirmwareReply = firmwareReply;
         internal Rgb? Confirmed;
         internal Rgb? Pending;
         internal bool Failed;
@@ -47,16 +48,16 @@ internal sealed class ChromaOutput : ILightOutput
         shape is { Error: 0, Feature: ChromaProtocol.Bytes } &&
         (shape is { Page: 1, Usage: 2 } || (model.Product == 0x0F1F && shape.Page >= 0xFF00 && shape.Usage != 0));
 
-    internal static Task<ChromaOutput> ConnectAsync(CancellationToken token) =>
-        HandshakeAsync(AuraHid.PresentPaths(), AuraHid.Shape, (model, path) => new NativePort(model, path), token);
+    internal static Task<ChromaOutput> ConnectAsync(CancellationToken token, Action retryOnScan) =>
+        HandshakeAsync(AuraHid.PresentPaths(), AuraHid.Shape, (model, path) => new NativePort(model, path), token, retryOnScan);
 
     private static bool DeviceFailure(Exception e) => e is IOException or InvalidDataException or
         UnauthorizedAccessException or Win32Exception or System.Security.SecurityException;
 
     internal static async Task<ChromaOutput> HandshakeAsync(IEnumerable<string> paths, Func<string, HidShape> describe,
-        Func<Model, string, IPort> open, CancellationToken token)
+        Func<Model, string, IPort> open, CancellationToken token, Action? retryOnScan = null)
     {
-        var result = new ChromaOutput();
+        var result = new ChromaOutput(retryOnScan);
         try
         {
             var eligible = new Dictionary<Model, string?>();
@@ -102,7 +103,10 @@ internal sealed class ChromaOutput : ILightOutput
                         if (attempt >= 4) throw ChromaProtocol.Invalid();
                     }
                     string firmware = $"Chroma-{result._reply[9]:X2}.{result._reply[10]:X2}";
-                    result._active.Add(new(model, port, device with { ControllerFirmware = firmware }));
+                    // Reuse the finished request buffer to remember only this
+                    // endpoint's validated response until the first RGB echo.
+                    result._reply.CopyTo(request, 0);
+                    result._active.Add(new(model, port, device with { ControllerFirmware = firmware }, request));
                     port = null;
                 }
                 catch (Exception ex) when (DeviceFailure(ex))
@@ -165,12 +169,16 @@ internal sealed class ChromaOutput : ILightOutput
                 {
                     Array.Clear(_reply);
                     endpoint.Port.Read(_reply);
-                    if (!ChromaProtocol.Complete(_reply, endpoint.Packet))
+                    // Some firmware repeats the last query response. Poll
+                    // without resending only for an exact, previously verified echo.
+                    bool stale = endpoint.FirmwareReply is { } firmware && _reply.AsSpan().SequenceEqual(firmware);
+                    if (stale || !ChromaProtocol.Complete(_reply, endpoint.Packet))
                     {
                         if (pass >= 4) throw ChromaProtocol.Invalid();
                         pending = true;
                         continue;
                     }
+                    endpoint.FirmwareReply = null;
                     endpoint.Confirmed = value;
                     endpoint.Pending = null;
                     endpoint.Device.Command!.Completed(value);
@@ -178,7 +186,13 @@ internal sealed class ChromaOutput : ILightOutput
                 catch (Exception e) when (DeviceFailure(e)) { Fail(endpoint); }
             }
         }
-        if (_active.RemoveAll(static p => p.Failed) > 0) Rebuild();
+        if (_active.RemoveAll(static p => p.Failed) > 0)
+        {
+            Rebuild();
+            // When all endpoints fail the worker already reconnects. A
+            // partial loss leaves its siblings live until the next scan.
+            if (_active.Count != 0) retryOnScan?.Invoke();
+        }
         if (_active.Count == 0)
             throw new OutputIOException(OutputProblem.Protocol, "Chroma 灯控未确认颜色，请重新连接。")
                 { Skipped = Skipped };

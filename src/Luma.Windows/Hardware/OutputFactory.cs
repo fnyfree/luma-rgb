@@ -165,6 +165,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
     }
 
     internal static UsbOwner VendorReservations(EnvironmentState state, bool preserveMsi) =>
+        (state.Lighting && !state.IdleGroup ? UsbOwner.Aura | UsbOwner.Addressable : UsbOwner.None) |
         state.OtherUsb | (state.MysticLight || preserveMsi ? UsbOwner.Mystic : UsbOwner.None) |
         (state.Fusion ? UsbOwner.Fusion : UsbOwner.None) |
         (state.SteelSeries ? UsbOwner.Steel | UsbOwner.SteelExtra : UsbOwner.None);
@@ -537,7 +538,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         OutputKind.Corsair when (settings.DirectUsb & UsbLighting.Corsair) != 0 =>
             await CorsairOutput.ConnectAsync(settings.CorsairLeds, cancellation).ConfigureAwait(false),
         OutputKind.Chroma when (settings.DirectUsb & UsbLighting.Chroma) != 0 =>
-            await ChromaOutput.ConnectAsync(cancellation).ConfigureAwait(false),
+            await ChromaOutput.ConnectAsync(cancellation, _chroma.RetryOnScan).ConfigureAwait(false),
         OutputKind.Logitech when (settings.DirectUsb & UsbLighting.Logitech) != 0 =>
             await LogitechOutput.ConnectAsync(cancellation).ConfigureAwait(false),
         OutputKind.UniHub when (settings.DirectUsb & UsbLighting.UniHub) != 0 =>

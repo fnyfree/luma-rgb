@@ -54,12 +54,18 @@ internal static class LightingPort
     internal sealed class ChromaScan
     {
         private string[] _paths = [];
+        private int _lost;
         internal long Revision { get; private set; }
+        // A removed endpoint may return with the same HID path between scans.
+        // Coalesce losses on the worker and consume once at the normal inventory interval.
+        internal void RetryOnScan() => Interlocked.Exchange(ref _lost, 1);
+
         internal void Update(List<string>? matches)
         {
+            bool retry = Interlocked.Exchange(ref _lost, 0) != 0;
             if (matches == null && _paths.Length == 0) return;
             matches?.Sort(StringComparer.OrdinalIgnoreCase);
-            if (matches != null && _paths.SequenceEqual(matches, StringComparer.OrdinalIgnoreCase)) return;
+            if (!retry && matches != null && _paths.SequenceEqual(matches, StringComparer.OrdinalIgnoreCase)) return;
             _paths = matches?.ToArray() ?? [];
             Revision++;
         }

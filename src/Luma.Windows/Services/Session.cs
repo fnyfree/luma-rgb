@@ -495,6 +495,9 @@ internal sealed partial class Session : IAsyncDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        // Invalidate pending screen work synchronously, before waiting for a
+        // settings transaction, an import or a slow device to finish.
+        var screen = _screen?.CloseAsync(!DesktopPaused && Settings.OffOnExit).AsTask();
         var login = _login?.CloseAsync();
         _heartbeat.Stop();
         _animation.Stop();
@@ -519,7 +522,6 @@ internal sealed partial class Session : IAsyncDisposable
             }
         }
         if (_output == null) return;
-        var screen = _screen?.CloseAsync(!DesktopPaused && Settings.OffOnExit).AsTask();
         _headerChange?.Cancel();
         await _headerWork;
         if (_engine != null) await _engine.BeginShutdownAsync();
