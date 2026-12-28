@@ -38,12 +38,12 @@ internal sealed partial class Session
         }
     }
 
-    internal bool CanTestHeaders => !_disposed && !IsPreviewSession && !_locked && !ChangingHeaders &&
+    internal bool CanTestHeaders => !_disposed && !DesktopPaused && !IsPreviewSession && !_locked && !ChangingHeaders &&
         State.IsLit && State.Reason is not (Reason.Locked or Reason.Idle) && Engine?.Busy != true &&
         Report.State == ConnectionState.Ready &&
         EnabledHeaders(Report, Settings.Excluded).Any();
 
-    internal bool CanConfigureHeaders => !_disposed && !IsPreviewSession && !_locked && !ChangingHeaders &&
+    internal bool CanConfigureHeaders => !_disposed && !DesktopPaused && !IsPreviewSession && !_locked && !ChangingHeaders &&
         HeaderTest == HeaderPhase.None && Engine?.Busy != true &&
         (Report.State == ConnectionState.Ready || Report.State == ConnectionState.Unavailable &&
             Report.Skipped.Any(s => IsInactiveBoard(s.Device))) &&
@@ -59,7 +59,7 @@ internal sealed partial class Session
     internal void ConfigureHeaders(string deviceId, HeaderLength[] lengths)
     {
         var board = ConfigurableBoards(Report).FirstOrDefault(d => d.Id == deviceId);
-        if (!CanConfigureHeaders || board == null || Settings.PreserveMsiBoard == true && board.Detail == "MSI" ||
+        if (!CanConfigureHeaders || board == null || Settings.ReserveMsiForSdk == true && board.Detail == "MSI" ||
             !OpenRgbOutput.MatchesHeaders(board, lengths))
         {
             Inform("接口可能已改变或正忙，请稍后重新打开灯口设置。");
@@ -111,7 +111,7 @@ internal sealed partial class Session
 
     internal void TestHeaders(bool start)
     {
-        if (_disposed) return;
+        if (_disposed || start && DesktopPaused) return;
         if (_client != null)
         {
             _client.Send(new(PanelOp.HeaderTest, start ? 1 : 0));

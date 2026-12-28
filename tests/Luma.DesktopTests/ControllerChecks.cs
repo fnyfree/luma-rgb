@@ -142,6 +142,7 @@ internal static class ControllerChecks
             ("0CF2&PID_A105&MI_01", OutputKind.UniHub, UsbLighting.UniHub, "L-Connect 3.exe"),
             ("1B1C&PID_0C10", OutputKind.Corsair, UsbLighting.Corsair, "iCUE.exe")
         };
+        var unsafeScans = new List<string>();
         foreach (var (pair, kind, flag, app) in examples)
         {
             string path = $@"\\?\hid#vid_{pair}#not-for-logs";
@@ -151,7 +152,18 @@ internal static class ControllerChecks
             var mask = LightingPort.Requested(selected, Board);
             var apps = new ControllerSnapshot.Matches();
             apps.Add(app, 42);
-            var env = Clear with { MysticLight = apps.Apps.MysticLight, OtherUsb = apps.Apps.OtherUsb };
+            var env = Clear with { MysticLight = apps.Apps.MysticLight, OtherUsb = apps.Apps.OtherUsb,
+                OtherMemory = apps.Apps.OtherMemory };
+            // A temporary engine probes more than the native opt-in. A reserved
+            // MSI board is the exception, as its detectors can be disabled.
+            if (kind != OutputKind.Mystic)
+            {
+                foreach (bool? preserve in new bool?[] { null, false, true })
+                {
+                    try { HardwareEngine.ScanPolicy(env, preserve); unsafeScans.Add(kind.ToString()); }
+                    catch (DeviceBusyException) { }
+                }
+            }
             check(mask == kind.ClaimedBy() && mask != UsbOwner.None &&
                 LightingPort.Present([path], mask) == mask && LightingPort.Present([path], UsbOwner.None) == 0 &&
                 LampOutput.Claimed(path, mask) && !LampOutput.Claimed(path, ~mask) &&
@@ -162,6 +174,11 @@ internal static class ControllerChecks
                 !OutputFactory.Automatic(Clear with { Signal = true }, false, true, true, extensions: mask).Kinds.Any(),
                 $"{kind} checks model, opt-in, LampArray exclusion, vendor conflict and SDK handover");
         }
+        check(unsafeScans.Count == 0,
+            "optional engine refuses conflicting USB scans regardless of MSI policy" +
+            (unsafeScans.Count == 0 ? "" : " (allowed: " + string.Join(", ", unsafeScans.Distinct()) + ")"));
+        Reject<DeviceBusyException>(() => HardwareEngine.ScanPolicy(Clear with { OtherMemory = true }, null));
+        Reject<DeviceBusyException>(() => HardwareEngine.ScanPolicy(Clear with { OtherUsb = UsbOwner.Corsair }, true));
         check(LightingPort.Requested(msi, "unknown (MS-7E62)") == 0 &&
             LightingPort.Owner(new UsbModel(0x1E71, 0x2011)) == 0 &&
             LightingPort.Owner(new UsbModel(0x1B1C, 0x0C1E)) == 0 &&

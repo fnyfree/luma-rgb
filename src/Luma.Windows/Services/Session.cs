@@ -160,10 +160,14 @@ internal sealed partial class Session : IAsyncDisposable
             Tick(true);
             return;
         }
-        _headerChange?.Cancel();
         UpdateTimers();
         _output.Send(Settings with { Output = OutputKind.Preview }, Rgb.Black, true);
         SendScreen();
+        // Publish the non-writing route first. Cancelling an operation may
+        // release a router pause and immediately replay its latest intent.
+        _headerChange?.Cancel();
+        _engine?.Cancel();
+        UpdateHeaderTest(cancel: true);
     }
 
     public void SetPreviewVisible(bool visible)
@@ -349,7 +353,7 @@ internal sealed partial class Session : IAsyncDisposable
 
     internal void RefreshReceiver()
     {
-        if (_disposed || _locked || IsPreviewSession ||
+        if (_disposed || DesktopPaused || _locked || IsPreviewSession ||
             Settings.Output is not (OutputKind.Auto or OutputKind.OpenRgb or OutputKind.SteelSeries) ||
             !State.IsLit || ChangingHeaders || HeaderTest != HeaderPhase.None || Engine?.Busy == true ||
             !Report.Devices.Any(d => SteelSeriesUsb.CanResend(d) && !Settings.Excluded.Contains(d.Id))) return;

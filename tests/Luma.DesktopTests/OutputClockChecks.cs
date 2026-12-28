@@ -188,6 +188,21 @@ internal static class OutputClockChecks
             session.TestHeaders(false);
             verify(sink.AwaitSequence(HeaderPhase.Colors, HeaderPhase.None, 3000),
                 "stopping the fan test restores the normal phase");
+
+            // Do not pump the dispatcher. Its old Ready report can outlive the
+            // console session and a late panel command can arrive in this gap.
+            session.TestHeaders(true);
+            verify(session.HeaderTest == HeaderPhase.Colors, "the synthetic fan test is active before detach");
+            session.PauseDesktop(true);
+            session.TestHeaders(true);
+            verify(session.Report.State == ConnectionState.Ready && !session.CanTestHeaders &&
+                session.HeaderTest == HeaderPhase.None && session.CanRetire,
+                "desktop pause cancels a header test and refuses late commands before the Ready report drains");
+            session.Set(settings with { Output = OutputKind.Auto });
+            verify(!session.CanConfigureHeaders, "a paused desktop cannot edit SDK headers using a stale report");
+            session.PauseDesktop(false);
+            verify(!session.DesktopPaused && session.HeaderTest == HeaderPhase.None,
+                "returning to the console does not resume the interrupted header test");
         }
         finally
         {

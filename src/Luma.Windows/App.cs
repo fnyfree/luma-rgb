@@ -142,6 +142,9 @@ public sealed partial class App
 
     private async void RetireDetached()
     {
+        // Waiting for a panel veto can take several seconds. Stop producing
+        // frames as soon as console loss is confirmed, before that wait.
+        _session?.PauseDesktop(true);
         if (!await RetireAsync(CancellationToken.None, detached: true) && !_exiting && _ownership != null)
             _session?.PauseDesktop(_ownership.ShouldRetire);
     }
