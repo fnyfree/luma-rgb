@@ -24,7 +24,7 @@ internal static class LoginChecks
             }
         }
         public LoginTask Task { get { OnRead?.Invoke(); return field; } set; }
-        internal Action? OnRead, AfterCreate;
+        internal Action? OnRead, AfterCreate, BeforeRemove;
         internal Action? Closed;
         public void Dispose() => Closed?.Invoke();
         public bool BlockRun, BlockCreate, BlockRemove, BlockUpgrade;
@@ -43,6 +43,7 @@ internal static class LoginChecks
         }
         public void Remove()
         {
+            BeforeRemove?.Invoke();
             if (BlockRemove) throw new IOException("locked");
             if (Task is not (LoginTask.Active or LoginTask.Disabled)) throw new Exception("Unowned task");
             Task = LoginTask.Missing;
@@ -93,6 +94,84 @@ internal static class LoginChecks
         finally { release.Set(); }
         check(pending.GetAwaiter().GetResult() == (LoginMode.Normal, null) && !model.UpdatingLogin &&
             !model.KeepPanel && model.CanRetire, "finished login changes release the panel");
+    }
+
+    internal static async Task ExitDuringChange(Action<bool, string> check, bool panel, bool rollback)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(9));
+        var id = Guid.NewGuid();
+        using var server = panel ? PanelWire.Listen(id) : null;
+        var accepting = server == null ? null : PanelWire.Accept(server, Environment.ProcessId, guard.Token);
+        using var client = panel ? await PanelWire.Connect(id, Environment.ProcessId, guard.Token) : null;
+        using var host = accepting == null ? null : await accepting;
+        var prefs = new Luma.Core.Preferences();
+        var hello = new PanelPacket(PanelOp.Welcome)
+        {
+            Settings = prefs, Folder = Path.GetTempPath(),
+            State = Luma.Core.Automation.Evaluate(prefs, DateTime.Now, TimeSpan.Zero, false)
+        };
+        var session = client == null ? new Session(hello.Settings) : new Session(new PanelClient(client, hello), hello);
+        var access = session.Login;
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Fake { Task = LoginTask.Active, BlockRemove = rollback };
+        store.BeforeRemove = () =>
+        {
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(7))) throw new TimeoutException();
+        };
+        var pending = access.ReadAsync(LoginMode.Normal, true, _ => store, TimeSpan.FromSeconds(4));
+        await entered.Task.WaitAsync(guard.Token);
+        host?.Dispose(); // A tray quit cuts the pipe before the view disposes its session.
+        var exit = session.DisposeAsync().AsTask();
+        bool waited = !exit.IsCompleted && store.Task == LoginTask.Active && store.Run == Startup.Command(File);
+        release.Set();
+        await exit.WaitAsync(guard.Token);
+        var result = await pending.WaitAsync(guard.Token);
+        check(waited && !access.Updating && (rollback
+            ? result.Error != null && store.Task == LoginTask.Active && store.Run == null
+            : result.Error == null && store.Task == LoginTask.Missing && store.Run == Startup.Command(File)),
+            $"exit joins login {(rollback ? "rollback" : "commit")} before releasing {(panel ? "remote panel" : "inline session")}");
+        bool refused = false;
+        try { await access.ReadAsync(LoginMode.Off, true, _ => store, TimeSpan.FromSeconds(1)); }
+        catch (IOException) { refused = true; }
+        check(refused, "a closed login session cannot start another mutation");
+    }
+
+    internal static async Task ExitAtDeadline(Action<bool, string> check)
+    {
+        foreach (bool write in new[] { true, false })
+        {
+            var session = new Session(new Luma.Core.Preferences());
+            var access = session.Login;
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var release = new ManualResetEventSlim();
+            var store = new Fake { Closed = () => closed.TrySetResult() };
+            void Stall()
+            {
+                entered.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(6))) throw new TimeoutException();
+            }
+            if (write) store.AfterCreate = Stall;
+            else store.OnRead = Stall;
+            var pending = access.ReadAsync(write ? LoginMode.Automatic : null, true, _ => store, TimeSpan.FromMilliseconds(600));
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                var exit = session.DisposeAsync().AsTask();
+                bool joined = !exit.IsCompleted;
+                await exit.WaitAsync(TimeSpan.FromSeconds(2));
+                bool uncertain = false;
+                try { await pending; }
+                catch (IOException e) { uncertain = e.Message.Contains("尚未确认"); }
+                check(joined == write && uncertain == write && !closed.Task.IsCompleted,
+                    write ? "exit observes the original mutation deadline without waiting for stuck COM"
+                          : "a read-only scheduler wait does not hold up exit");
+            }
+            finally { release.Set(); }
+            await closed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        }
     }
 
     private enum Stall { Open, Query, Submitted, ReadOnly }

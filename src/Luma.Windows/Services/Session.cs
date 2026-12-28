@@ -47,7 +47,7 @@ internal sealed partial class Session : IAsyncDisposable
     internal OutputHistory History { get; } = new();
     private LoginAccess? _login;
     internal bool UpdatingLogin => _login?.Updating == true;
-    internal LoginAccess Login => _login ??= new();
+    internal LoginAccess Login => !_disposed ? _login ??= new() : throw new ObjectDisposedException(nameof(Session));
     public bool KeepPanel => _import != null || Downloading || UpdatingLogin;
     internal bool CanRetire => !_disposed && !KeepPanel && !ChangingHeaders && HeaderTest == HeaderPhase.None &&
         Engine?.Busy != true && !System.Windows.Interop.ComponentDispatcher.IsThreadModal;
@@ -495,6 +495,7 @@ internal sealed partial class Session : IAsyncDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        var login = _login?.CloseAsync();
         _heartbeat.Stop();
         _animation.Stop();
         _clock?.Dispose();
@@ -507,6 +508,16 @@ internal sealed partial class Session : IAsyncDisposable
             SystemEvents.TimeChanged -= TimeChanged;
         }
         _import?.Cancel();
+        if (login != null)
+        {
+            try { await login; }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            {
+                // The settings page observes the same exception. A late RPC
+                // must not abort output cleanup or extend the login deadline.
+                Record(LogEvent.Failure(LogArea.Settings, e));
+            }
+        }
         if (_output == null) return;
         var screen = _screen?.CloseAsync(!DesktopPaused && Settings.OffOnExit).AsTask();
         _headerChange?.Cancel();

@@ -227,8 +227,10 @@ internal sealed class PanelHost(Session model, Action notifyTray, Action exit, A
             {
                 try
                 {
-                    // Peer shutdown closes the pipe and normally exits on its own dispatcher.
-                    await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(4));
+                    // Closing the pipe sends the view through Session.DisposeAsync.
+                    // Allow its in-flight login change to finish or reach the original
+                    // deadline, then give the dispatcher time to tear down the window.
+                    await child.WaitForExitAsync().WaitAsync(LoginAccess.Budget + TimeSpan.FromSeconds(1));
                 }
                 catch (TimeoutException)
                 {

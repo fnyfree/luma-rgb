@@ -24,6 +24,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
     private bool _fusionBoard;
     private bool _addressable;
     private UsbOwner _extensions;
+    private readonly LightingPort.ChromaScan _chroma = new();
     private (bool Fusion, bool Addressable, bool Steel, UsbLighting Extra, bool ReserveMsi)? _lastScan;
 
     internal sealed record EnvironmentState(bool Signal, bool OpenRgb, bool Lighting, bool IGame, bool IdleGroup)
@@ -55,6 +56,9 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
     public static bool Compact => false;
 #endif
     private const string SignalConflict = "SignalRGB 正在运行。完全退出后会自动恢复当前灯效。";
+    private const string OpenRgbConflict = "OpenRGB 正在运行。请选择自动连接，或先退出它。";
+    private static readonly OutputPlan OpenRgbPaused = OutputPlan.Paused(OpenRgbConflict,
+        new(OutputStage.Conflict, OutputProblem.OpenRgb, RetrySeconds: 1));
     private static readonly OutputPlan SignalPaused = OutputPlan.Paused(SignalConflict,
         new(OutputStage.Routing, OutputProblem.SignalRgb, RetrySeconds: 1));
     private static bool SignalActive(RunningApps apps) =>
@@ -84,9 +88,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         if (state.Signal) return SignalPaused;
         if (settings.Output == OutputKind.Ene && !allowDirectMemory)
             return OutputPlan.None("当前版本不提供内存驱动直连。");
-        if (settings.Output == OutputKind.Windows)
-            return new([OutputKind.Windows]) { LampFilter = VendorReservations(state, settings.PreserveMsiBoard == true) };
-        if (settings.Output != OutputKind.Auto) return Available(state, [settings.Output]);
+        if (settings.Output != OutputKind.Auto) return Manual(state, settings.Output, settings.PreserveMsiBoard == true);
         _ramPlan = !refresh && settings.OpenRgbMemoryOnly && _sdk is { OnlyMemory: true, IsAvailable: true };
         var keepBoard = !refresh && CanRetainAura(state, _sdk);
         if (state.OpenRgb && !_ramPlan && !keepBoard) return new([OutputKind.OpenRgb]);
@@ -108,7 +110,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
                 {
                     var paths = AuraHid.PresentPaths();
                     _steelMouse = settings.DirectSteelSeries && paths.Any(SteelOutput.Candidate);
-                    if (requested != UsbOwner.None) _extensions = LightingPort.Present(paths, requested);
+                    if (requested != UsbOwner.None) _extensions = LightingPort.Present(paths, requested, _chroma);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
             }
@@ -129,7 +131,8 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
             vendorLeds, _ramPlan, keepBoard,
             DirectMemoryEligible(allowDirectMemory, PawnBus.Elevated, _inventory.Memory, settings.DirectMemory) &&
             (settings.DirectMemory == true || HasNativeDriver(refresh)), _fusionBoard, _steelMouse, _addressable,
-            _extensions, settings.PreserveMsiBoard == true, allowLan && settings.WledAddress != null);
+            _extensions, settings.PreserveMsiBoard == true, allowLan && settings.WledAddress != null)
+            with { ChromaRevision = _chroma.Revision };
     }
 
     private long _nextDriver;
@@ -166,6 +169,15 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         (state.Fusion ? UsbOwner.Fusion : UsbOwner.None) |
         (state.SteelSeries ? UsbOwner.Steel | UsbOwner.SteelExtra : UsbOwner.None);
 
+    internal static OutputPlan Manual(EnvironmentState state, OutputKind kind, bool preserveMsi)
+    {
+        // Auto is the only mode that can negotiate split ownership with a live SDK.
+        if (state.OpenRgb && kind != OutputKind.OpenRgb) return OpenRgbPaused;
+        if (kind == OutputKind.Windows)
+            return new([kind]) { LampFilter = VendorReservations(state, preserveMsi) };
+        return Available(state, [kind]);
+    }
+
     internal static OutputPlan Automatic(EnvironmentState state, bool board, bool gpu, bool lamps,
         bool nvidia = false, bool ramOnly = false, bool keepBoard = false, bool memory = false,
         bool fusion = false, bool steel = false, bool addressable = false, UsbOwner extensions = UsbOwner.None,
@@ -190,8 +202,12 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         if (state.Lighting && !state.IdleGroup) targets.Add(OutputKind.AuraSdk);
         else if (board) targets.Add(OutputKind.Aura);
         else if (fusion) targets.Add(OutputKind.Fusion);
-        else if (!preserveMsi && (extensions & UsbOwner.Mystic) != 0) targets.Add(OutputKind.Mystic);
-        else if (addressable) targets.Add(OutputKind.AuraAddressable);
+        else
+        {
+            // The standalone ASUS controller has its own USB collection, even on an MSI board.
+            if (!preserveMsi && (extensions & UsbOwner.Mystic) != 0) targets.Add(OutputKind.Mystic);
+            if (addressable) targets.Add(OutputKind.AuraAddressable);
+        }
         if (gpu) targets.Add(OutputKind.Colorful);
         if (nvidia && !targets.Contains(OutputKind.AuraSdk)) targets.Add(OutputKind.Nvidia);
         if (lamps && !targets.Contains(OutputKind.AuraSdk)) targets.Add(OutputKind.Windows);
@@ -259,7 +275,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
             !(_sharingAura && kind == OutputKind.Aura && CanRetainAura(state, _sdk)) &&
             !(_sharingMemory && kind is (OutputKind.Aura or OutputKind.Colorful or OutputKind.Nvidia) &&
                 _sdk is { OnlyMemory: true, IsAvailable: true }))
-            return new("OpenRGB 正在运行。请选择自动连接，或先退出它。", OutputProblem.OpenRgb);
+            return new(OpenRgbConflict, OutputProblem.OpenRgb);
         if (kind == OutputKind.Ene && AuraSdkOutput.InUse)
             return new("其他灯控正在使用内存，请先退出对应软件。", OutputProblem.MemoryConflict);
         if (kind is (OutputKind.Aura or OutputKind.AuraAddressable) && AuraSdkOutput.InUse)

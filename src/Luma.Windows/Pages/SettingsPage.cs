@@ -110,7 +110,7 @@ internal sealed class SettingsPage : UserControl, IPage
         try
         {
             var login = Model.Login.ReadAsync(change, PawnBus.Elevated,
-                static limit => new WindowsLogin(limit), TimeSpan.FromSeconds(4));
+                static limit => new WindowsLogin(limit), LoginAccess.Budget);
             Refresh();
             (_login, _loginError) = await login;
             _loaded = true;

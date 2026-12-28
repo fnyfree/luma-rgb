@@ -36,6 +36,7 @@ public sealed record OutputPlan(OutputKind[] Kinds, DeviceReport? Idle = null)
     // Includes devices deliberately left with vendor software. A change of
     // filter must release the old LampArray handles even if Kinds is identical.
     internal UsbOwner? LampFilter { get; init; }
+    internal long ChromaRevision { get; init; }
     // A conflicting transport has no writer, but its reason must remain visible
     // alongside the devices that are still running.
     internal SourceStatus[] Blocked { get; init; } = [];
@@ -94,6 +95,7 @@ public sealed class OutputRouter : IAsyncDisposable
     private volatile OutputWorker? _sdkWorker;
     private volatile OutputWorker? _windowsWorker;
     private UsbOwner _lampOwners;
+    private long _chromaRevision;
     public bool NeedsRepeat => _sdkWorker?.ModeDue == true || _windowsWorker?.ModeDue == true;
     private Pause? _pause;
     private bool _closed;
@@ -220,8 +222,10 @@ public sealed class OutputRouter : IAsyncDisposable
         const UsbOwner mice = UsbOwner.Steel | UsbOwner.SteelExtra;
         bool renewSteel = (steelChanged || ((_lampOwners ^ plan.LampOwners) & mice) != 0) &&
             _active.ContainsKey(OutputKind.SteelSeries) && plan.Kinds.Contains(OutputKind.SteelSeries);
-        if (renewWindows || renewSteel || !SameWriters(plan.Kinds))
-            return ChangeWriters(plan, renewWindows, renewSteel);
+        bool renewChroma = _chromaRevision != plan.ChromaRevision && _active.ContainsKey(OutputKind.Chroma) &&
+            plan.Kinds.Contains(OutputKind.Chroma);
+        if (renewWindows || renewSteel || renewChroma || !SameWriters(plan.Kinds))
+            return ChangeWriters(plan, renewWindows, renewSteel, renewChroma);
         if (!_blocked.AsSpan().SequenceEqual(plan.Blocked))
         {
             lock (_sync)
@@ -235,24 +239,19 @@ public sealed class OutputRouter : IAsyncDisposable
         return Task.FromResult(false);
     }
 
-    private async Task<bool> ChangeWriters(OutputPlan plan, bool renewWindows, bool renewSteel)
+    private async Task<bool> ChangeWriters(OutputPlan plan, bool renewWindows, bool renewSteel, bool renewChroma)
     {
-        var removed = _active.Keys.Except(plan.Kinds).ToArray();
-        var added = plan.Kinds.Except(_active.Keys).ToArray();
-        // A surviving LampArray writer may still hold a device now reserved for
-        // native USB. Return its leases before any new writer is connected.
-        if (renewWindows)
+        // A surviving transport may still own stale USB collections. Release
+        // every old lease before a replacement worker can acquire the device.
+        bool Renew(OutputKind kind) => kind switch
         {
-            removed = [.. removed, OutputKind.Windows];
-            added = [.. added, OutputKind.Windows];
-        }
-        // The two mouse families share one worker. Retire it before LampArray
-        // can reclaim a receiver dropped from the selection.
-        if (renewSteel)
-        {
-            removed = [.. removed, OutputKind.SteelSeries];
-            added = [.. added, OutputKind.SteelSeries];
-        }
+            OutputKind.Windows => renewWindows,
+            OutputKind.SteelSeries => renewSteel,
+            OutputKind.Chroma => renewChroma,
+            _ => false
+        };
+        var removed = _active.Keys.Where(k => Renew(k) || !plan.Kinds.Contains(k)).ToArray();
+        var added = plan.Kinds.Where(k => Renew(k) || !_active.ContainsKey(k)).Distinct().ToArray();
         lock (_sync)
         {
             _blocked = plan.Blocked;
@@ -282,12 +281,12 @@ public sealed class OutputRouter : IAsyncDisposable
                 finally { lock (_sync) _active.Remove(leaving.key); }
             })).ConfigureAwait(false);
         }
-        if (renewWindows || renewSteel)
+        if (renewWindows || renewSteel || renewChroma)
         {
             lock (_sync)
             {
-                if (renewWindows) _reports.Add(OutputKind.Windows, DeviceReport.Searching);
-                if (renewSteel) _reports.Add(OutputKind.SteelSeries, DeviceReport.Searching);
+                foreach (var kind in added)
+                    if (Renew(kind)) _reports.Add(kind, DeviceReport.Searching);
             }
         }
         if (_factory is IOutputPlanner planner) planner.Activate(plan);
@@ -297,6 +296,7 @@ public sealed class OutputRouter : IAsyncDisposable
         _sdkWorker = _active.GetValueOrDefault(OutputKind.OpenRgb);
         _windowsWorker = _active.GetValueOrDefault(OutputKind.Windows);
         _lampOwners = plan.LampOwners;
+        _chromaRevision = plan.ChromaRevision;
         return added.Length != 0 || removed.Length != 0;
     }
 

@@ -19,9 +19,11 @@ internal static class RoutingChecks
         private readonly object _sync = new();
         private readonly Dictionary<OutputKind, Rgb?> _lights = [];
         private readonly Dictionary<OutputKind, int> _opens = [];
-        internal int Plans, Forced;
-        internal int ChromaWrites;
-        internal volatile bool ReserveChroma;
+        internal int Plans, Forced, Activated;
+        internal int ChromaWrites, Writes;
+        internal volatile bool ReserveChroma, SdkRunning;
+        internal volatile string[]? ChromaPaths;
+        private readonly LightingPort.ChromaScan _scan = new();
         internal bool Overlap;
         private UsbOwner _filter;
 
@@ -32,12 +34,15 @@ internal static class RoutingChecks
             Interlocked.Increment(ref Plans);
             if (refresh) Interlocked.Increment(ref Forced);
             var ext = LightingPort.Requested(s, "MPG B850 EDGE TI WIFI (MS-7E62)");
-            var state = new OutputFactory.EnvironmentState(false, false, false, false, false)
+            var state = new OutputFactory.EnvironmentState(false, SdkRunning, false, false, false)
             {
                 OtherUsb = ReserveChroma ? UsbOwner.Chroma : UsbOwner.None
             };
+            if (s.Output != Auto) return OutputFactory.Manual(state, s.Output, s.PreserveMsiBoard == true);
+            if (ChromaPaths is { } paths) ext = LightingPort.Present(paths, ext, _scan);
             return OutputFactory.Automatic(state, !s.MysticEnabled, true, true, memory: s.DirectMemory != false,
-                steel: s.DirectSteelSeries, extensions: ext, wled: s.WledAddress != null);
+                steel: s.DirectSteelSeries, extensions: ext, wled: s.WledAddress != null)
+                with { ChromaRevision = _scan.Revision };
         }
 
         public void Activate(OutputPlan plan)
@@ -49,6 +54,7 @@ internal static class RoutingChecks
                     (changing & (UsbOwner.Steel | UsbOwner.SteelExtra)) != 0 && _lights.ContainsKey(SteelSeries))
                     Overlap = true;
                 _filter = plan.LampOwners;
+                Interlocked.Increment(ref Activated);
             }
         }
 
@@ -60,7 +66,8 @@ internal static class RoutingChecks
                 if (!_lights.TryAdd(kind, null)) Overlap = true;
                 _opens[kind] = _opens.GetValueOrDefault(kind) + 1;
             }
-            return Task.FromResult<ILightOutput>(new Port(this, kind));
+            var chroma = kind == Chroma && ChromaPaths is { } paths ? ChromaChecks.Virtual(paths) : null;
+            return Task.FromResult<ILightOutput>(new Port(this, kind, chroma));
         }
 
         internal int Opens(OutputKind kind) { lock (_sync) return _opens.GetValueOrDefault(kind); }
@@ -72,22 +79,123 @@ internal static class RoutingChecks
             lock (_sync) return count == _lights.Count && _lights.Values.All(c => c == color);
         }
 
-        private sealed class Port(Rig rig, OutputKind kind) : ILightOutput
+        private sealed class Port(Rig rig, OutputKind kind, ILightOutput? output) : ILightOutput
         {
-            public IReadOnlyList<LightDevice> Devices { get; } = [new(kind.ToString(), "Virtual", "", 1)];
+            public IReadOnlyList<LightDevice> Devices { get; } = output?.Devices ?? [new(kind.ToString(), "Virtual", "", 1)];
+            public IReadOnlyList<SkippedLight> Skipped => output?.Skipped ?? [];
             public string Description => "Mock";
             public bool IsAvailable => true;
-            public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
+            public async ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
             {
+                if (output != null) await output.ApplyAsync(color, excluded, cancellation);
                 lock (rig._sync)
                 {
+                    rig.Writes++;
                     if (kind == Chroma) rig.ChromaWrites++;
                     rig._lights[kind] = color;
                 }
-                return ValueTask.CompletedTask;
             }
-            public void Dispose() { lock (rig._sync) rig._lights.Remove(kind); }
+            public void Dispose()
+            {
+                output?.Dispose();
+                lock (rig._sync) rig._lights.Remove(kind);
+            }
         }
+    }
+
+    internal static async Task ManualHandoff(Action<bool, string> check)
+    {
+        var clock = new Clock();
+        var rig = new Rig();
+        var settings = new Preferences { Output = Fusion };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var report = DeviceReport.Searching;
+        await using var router = new OutputRouter(rig, r => Volatile.Write(ref report, r), clock);
+        var first = new Rgb(5, 15, 25);
+        var next = new Rgb(20, 30, 40);
+        router.Send(settings, first, animation: new AnimationSample(Effect.Breathe, first));
+        while (!rig.All(first, 1)) await Task.Delay(5, deadline.Token);
+        rig.SdkRunning = true;
+        Volatile.Write(ref clock.Tick, 3);
+        router.Send(settings, next, animation: new AnimationSample(Effect.Breathe, next));
+        while (rig.Has(Fusion) && !rig.ColorIs(Fusion, next)) await Task.Delay(5, deadline.Token);
+        check(!rig.Has(Fusion) && rig.Writes == 1 && Volatile.Read(ref report).Fault?.Problem == OutputProblem.OpenRgb,
+            "manual Fusion stops at the router check before the four-second worker cache expires");
+        for (int i = 0; i < 20; i++)
+            router.Send(settings, next, animation: new AnimationSample(Effect.Breathe, next));
+        Volatile.Write(ref clock.Tick, 4);
+        router.Send(settings, next);
+        while (Volatile.Read(ref rig.Activated) < 3) await Task.Delay(5, deadline.Token);
+        check(!rig.Has(Fusion) && rig.Writes == 1, "queued animation stays paused during an SDK retry");
+        rig.SdkRunning = false;
+        Volatile.Write(ref clock.Tick, 5);
+        router.Send(settings, Rgb.Black);
+        while (!rig.All(Rgb.Black, 1)) await Task.Delay(5, deadline.Token);
+        check(rig.Opens(Fusion) == 2 && rig.Writes == 2 && !rig.Overlap,
+            "manual mode recovers once with the newest target after the SDK leaves");
+        var sdk = new OutputFactory.EnvironmentState(false, true, false, false, false);
+        foreach (var kind in Enum.GetValues<OutputKind>().Where(k => k is not (Auto or Preview or OpenRgb)))
+        {
+            var plan = OutputFactory.Manual(sdk, kind, false);
+            check(plan.Kinds.Length == 0 && plan.Idle?.Fault is { Problem: OutputProblem.OpenRgb, RetrySeconds: 1 },
+                $"manual {kind} pauses when OpenRGB owns the device");
+        }
+        check(OutputFactory.Manual(sdk, OpenRgb, false).Kinds.SequenceEqual([OpenRgb]) &&
+            OutputFactory.Automatic(sdk, true, true, true, ramOnly: true).Kinds.SequenceEqual([OpenRgb, Aura, Colorful]),
+            "a selected SDK or explicitly shared memory stays usable");
+    }
+
+    internal static void MixedBoards(Action<bool, string> check)
+    {
+        var state = new OutputFactory.EnvironmentState(false, false, false, false, false);
+        OutputPlan Plan(bool busy, bool preserve) => OutputFactory.Automatic(state with { MysticLight = busy },
+            false, false, true, addressable: true, extensions: UsbOwner.Mystic, preserveMsi: preserve);
+        foreach (var (busy, preserve) in new[] { (false, false), (true, false), (false, true) })
+        {
+            var plan = Plan(busy, preserve);
+            check(plan.Kinds.Contains(AuraAddressable) && plan.Kinds.Contains(Mystic) == !(busy || preserve) &&
+                plan.LampOwners.HasFlag(UsbOwner.Mystic | UsbOwner.Addressable) &&
+                plan.Blocked.Any(s => s.Kind == Mystic) == busy,
+                $"independent ASUS ARGB survives MSI routing (busy={busy}, reserved={preserve})");
+        }
+        check(!OutputFactory.Automatic(state with { Lighting = true }, false, false, true,
+                addressable: true, extensions: UsbOwner.Mystic).Kinds.Contains(AuraAddressable),
+            "ASUS SDK still excludes a separate USB writer");
+    }
+
+    internal static async Task ChromaHotplug(Action<bool, string> check)
+    {
+        const string key = @"\\?\HID#VID_1532&PID_0241&MI_02#keyboard";
+        const string mat = @"\\?\HID#VID_1532&PID_0C04&MI_00#pad";
+        var clock = new Clock();
+        var rig = new Rig();
+        var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var report = DeviceReport.Searching;
+        await using var router = new OutputRouter(rig, r => Volatile.Write(ref report, r), clock);
+        int step = 0;
+        async Task Scan(string[] paths, int opens, int devices, int duplicates)
+        {
+            rig.ChromaPaths = paths;
+            Volatile.Write(ref clock.Tick, step * 60);
+            var color = new Rgb((byte)++step, 28, 49);
+            router.Send(prefs, color);
+            while (!rig.All(color, 5)) await Task.Delay(5, deadline.Token);
+            check(rig.Opens(Chroma) == opens, $"Chroma scan {step} renews only on collection changes");
+            while (!Volatile.Read(ref report).Sources.Any(s => s.Kind == Chroma && s.State == ConnectionState.Ready))
+                await Task.Delay(5, deadline.Token);
+            var current = Volatile.Read(ref report);
+            check(current.Devices.Count == 4 + devices && current.Skipped.Count(s => s.Cause == SkipCause.DuplicateModel) == duplicates &&
+                !rig.Overlap && rig.Opens(OutputKind.Windows) == 1 && rig.Opens(Ene) == 1 && rig.Opens(Colorful) == 1 &&
+                rig.Opens(Aura) == 1, $"Chroma scan {step} updates usable devices without resetting other writers");
+        }
+        await Scan([key], 1, 1, 0);
+        await Scan([key, mat], 2, 2, 0);
+        await Scan([mat.ToLowerInvariant(), key, key.Replace("MI_02", "MI_01")], 2, 2, 0);
+        await Scan([key, mat, key + "2"], 3, 1, 1);
+        await Scan([mat, key + "2"], 4, 2, 0);
+        await Scan([mat, key], 5, 2, 0);
+        await Scan([key], 6, 1, 0);
     }
 
     internal static async Task VendorHandoff(Action<bool, string> check)

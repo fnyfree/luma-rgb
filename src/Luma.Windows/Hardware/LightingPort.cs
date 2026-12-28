@@ -49,18 +49,40 @@ internal static class LightingPort
         return allowed;
     }
 
-    internal static UsbOwner Present(IEnumerable<string> paths, UsbOwner requested)
+    // Keep HID instance paths local to discovery. The router only needs to know
+    // whether the set of eligible collections changed since the last scan.
+    internal sealed class ChromaScan
+    {
+        private string[] _paths = [];
+        internal long Revision { get; private set; }
+        internal void Update(List<string>? matches)
+        {
+            if (matches == null && _paths.Length == 0) return;
+            matches?.Sort(StringComparer.OrdinalIgnoreCase);
+            if (matches != null && _paths.SequenceEqual(matches, StringComparer.OrdinalIgnoreCase)) return;
+            _paths = matches?.ToArray() ?? [];
+            Revision++;
+        }
+    }
+
+    internal static UsbOwner Present(IEnumerable<string> paths, UsbOwner requested, ChromaScan? chroma = null)
     {
         UsbOwner found = UsbOwner.None;
+        List<string>? matches = null;
         foreach (var path in paths)
         {
             var owner = Owner(UsbModel.Parse(path)) & requested;
             if (owner == UsbOwner.SteelExtra && !SteelOutput.Candidate(path, false, true)) continue;
-            if (owner == UsbOwner.Chroma && !ChromaOutput.Candidate(path)) continue;
+            if (owner == UsbOwner.Chroma)
+            {
+                if (!ChromaOutput.Candidate(path)) continue;
+                if (chroma != null) (matches ??= []).Add(path);
+            }
             if (owner == UsbOwner.UniHub && UsbInterface.InterfaceNumber(path) != HidProfile.UniHub.Interface) continue;
             found |= owner;
-            if (found == requested) break;
+            if (found == requested && (chroma == null || (requested & UsbOwner.Chroma) == 0)) break;
         }
+        chroma?.Update(matches);
         return found;
     }
 

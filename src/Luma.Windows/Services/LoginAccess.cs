@@ -22,6 +22,10 @@ internal sealed class LoginDeadline(TimeSpan timeout)
 // keep the tray alive or race a new settings operation in this process.
 internal sealed class LoginAccess
 {
+    internal static readonly TimeSpan Budget = TimeSpan.FromSeconds(4);
+    private readonly object _gate = new();
+    private Task? _write;
+    private bool _closed;
     private int _busy; // 0 idle, 1 applying settings, 2 reading or draining
     internal bool Updating => Volatile.Read(ref _busy) == 1;
 
@@ -39,11 +43,35 @@ internal sealed class LoginAccess
         public void Remove() { deadline.Check(writing: true); store.Remove(); }
     }
 
-    internal async Task<(LoginMode Mode, string? Error)> ReadAsync(LoginMode? change, bool elevated,
+    internal Task<(LoginMode Mode, string? Error)> ReadAsync(LoginMode? change, bool elevated,
         Func<LoginDeadline, ILoginStore> open, TimeSpan timeout)
     {
-        if (Interlocked.CompareExchange(ref _busy, change.HasValue ? 1 : 2, 0) != 0)
-            throw new IOException("Windows 仍在处理上次登录设置，请稍后重新打开设置。");
+        lock (_gate)
+        {
+            if (_closed) throw new IOException("正在退出，无法更改登录设置。");
+            if (Volatile.Read(ref _busy) != 0)
+                throw new IOException("Windows 仍在处理上次登录设置，请稍后重新打开设置。");
+            Volatile.Write(ref _busy, change.HasValue ? 1 : 2);
+            var operation = RunAsync(change, elevated, open, timeout);
+            _write = change.HasValue ? operation : null;
+            return operation;
+        }
+    }
+
+    // Seal against new writes before taking the snapshot. Join only the
+    // original, bounded change (including rollback), never the underlying RPC.
+    internal Task CloseAsync()
+    {
+        lock (_gate)
+        {
+            _closed = true;
+            return _write is { IsCompleted: false } pending ? pending : Task.CompletedTask;
+        }
+    }
+
+    private async Task<(LoginMode Mode, string? Error)> RunAsync(LoginMode? change, bool elevated,
+        Func<LoginDeadline, ILoginStore> open, TimeSpan timeout)
+    {
         var deadline = new LoginDeadline(timeout);
         var worker = Task.Run(() =>
         {

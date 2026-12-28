@@ -52,6 +52,7 @@ internal static class ChromaChecks
     private static string PathFor(ushort pid, byte mi) => $@"\\?\HID#VID_1532&PID_{pid:x4}&MI_{mi:X2}#fixture-private";
     private static ChromaOutput Connect(string[] paths, Func<ushort, Port> open) =>
         ChromaOutput.HandshakeAsync(paths, _ => Valid, (model, _) => open(model.Product), default).GetAwaiter().GetResult();
+    internal static ChromaOutput Virtual(string[] paths) => Connect(paths, id => new Port(id));
     private static void Send(ILightOutput output, Rgb color, params string[] muted) =>
         output.ApplyAsync(color, muted, default).AsTask().GetAwaiter().GetResult();
 
