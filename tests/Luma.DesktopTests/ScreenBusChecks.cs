@@ -17,17 +17,18 @@ internal static class ScreenBusChecks
             throw new Exception("The simulated display never opens a light transport");
         internal SimulatedBus(ScreenTransfer? transfer = null) => Transfer = transfer ?? new ScreenTransfer(51, 0, 32);
         internal readonly ScreenTransfer Transfer;
-        internal volatile bool Attached = true, Competing;
-        internal int Opens, Active, Writes, BlackWrites, MaxActive, OwnerThread;
+        internal volatile bool Attached = true, Competing, CachedIdle;
+        internal int Opens, Active, Writes, BlackWrites, MaxActive, OwnerThread, Refreshes;
         internal volatile bool WrongThread;
         internal volatile bool Black;
         internal int FirstPixel;
         internal volatile bool ThermalActive;
         internal int ThermalRequests;
-        internal Action? DuringConnect, OnDisplayOrClose;
+        internal Action? DuringConnect, OnDisplayOrClose, DuringSample;
 
         public MonitorSample ReadSensors(bool directCpu)
         {
+            DuringSample?.Invoke();
             if (directCpu)
             {
                 if (Active != 1 || Competing) throw new Exception("CPU sampled without an active screen");
@@ -40,7 +41,13 @@ internal static class ScreenBusChecks
         public void ReleaseSensors() => ThermalActive = false;
 
         public bool Present() => Attached;
-        public bool Busy() => Competing;
+        public bool Busy() => !CachedIdle && Competing;
+        public bool RefreshBusy()
+        {
+            Interlocked.Increment(ref Refreshes);
+            CachedIdle = false;
+            return Competing;
+        }
         public IScreenPanel Connect(CancellationToken token)
         {
             if (!Attached || Competing) throw new IOException();
@@ -78,7 +85,7 @@ internal static class ScreenBusChecks
         }
     }
 
-    internal static async Task DisableAndClose(Action<bool, string> check, bool blackout, bool busy)
+    internal static async Task DisableAndClose(Action<bool, string> check, bool blackout, bool busy, bool cached = false)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(7));
         using var release = new ManualResetEventSlim();
@@ -102,6 +109,7 @@ internal static class ScreenBusChecks
             await encoded.Task.WaitAsync(limit.Token);
             before = bus.Writes;
             if (before == 0 || bus.BlackWrites != 0) throw new Exception("Missing lit frame before disable");
+            bus.CachedIdle = cached;
             bus.Competing = busy;
             stop = worker.CloseAsync(blackout).AsTask();
         }
@@ -109,7 +117,54 @@ internal static class ScreenBusChecks
         await stop.WaitAsync(limit.Token);
         int expected = blackout && !busy ? 1 : 0;
         check(bus.Opens == 1 && bus.Active == 0 && bus.BlackWrites == expected && bus.Writes == before + expected,
-            $"disable during encoding hands the panel to exit (blackout={blackout}, busy={busy}, black frames={expected})");
+            $"disable during encoding hands the panel to exit (blackout={blackout}, busy={busy}, cached={cached}, black frames={expected})");
+    }
+
+    internal static async Task VendorTakeover(Action<bool, string> check, bool dark, bool duringSample)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bus = new SimulatedBus { OnDisplayOrClose = () => first.TrySetResult() };
+        void Takeover()
+        {
+            bus.CachedIdle = true;
+            bus.Competing = true;
+        }
+        if (duringSample) bus.DuringSample = Takeover;
+        else bus.DuringConnect = Takeover;
+        await using var worker = new ScreenRuntime(_ => { }, bus);
+        var options = new ScreenSettings { Enabled = true, Brightness = dark ? 0 : 85,
+            Face = duringSample ? ScreenFace.Monitor : ScreenFace.Clock };
+        var request = new ScreenRequest(options, "", true, true, false, false, 0, 0, 1);
+        worker.Update(request);
+        await first.Task.WaitAsync(limit.Token);
+        check(bus.Opens == 1 && bus.Active == 0 && !bus.CachedIdle && bus.Writes == 0 && worker.Frames == 0,
+            $"TRCC launch before first frame suppresses the write (dark={dark}, sensor wait={duringSample})");
+        bus.DuringConnect = bus.DuringSample = null;
+        bus.Competing = false;
+        worker.Update(request with { Generation = 2 });
+        while (Volatile.Read(ref bus.Writes) == 0) await Task.Delay(5, limit.Token);
+        check(bus.Opens == 2 && bus.MaxActive == 1 && bus.Black == dark,
+            "refresh after TRCC exit reconnects once and restores the current display target");
+    }
+
+    internal static async Task DisableTakeover(Action<bool, string> check)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var bus = new SimulatedBus();
+        await using var worker = new ScreenRuntime(_ => { }, bus, () =>
+        {
+            bus.CachedIdle = true;
+            bus.Competing = true;
+        });
+        var options = new ScreenSettings { Enabled = true, Brightness = 85, Face = ScreenFace.Clock };
+        var request = new ScreenRequest(options, "", true, true, false, false, 0, 0, 1);
+        worker.Update(request);
+        while (Volatile.Read(ref bus.Writes) == 0) await Task.Delay(5, limit.Token);
+        worker.Update(request with { Options = options with { Enabled = false } });
+        while (Volatile.Read(ref bus.Active) != 0) await Task.Delay(5, limit.Token);
+        check(bus.Competing && !bus.CachedIdle && bus.BlackWrites == 0 && bus.Opens == 1,
+            "TRCC launch while encoding disable invalidates the cached idle snapshot");
     }
 
     internal static async Task SessionExit(Action<bool, string> check, bool panel)
@@ -252,6 +307,7 @@ internal static class ScreenBusChecks
         int darkFrames = usb.Writes;
         int repeats = worker.RepeatedFrames;
         await Until("black keep-alive", () => usb.Writes >= darkFrames + 2 && worker.RepeatedFrames >= repeats + 2);
+        if (usb.Refreshes != 1) throw new Exception("Steady frames must not force extra process scans");
         if (worker.RepeatedFrames > worker.Frames - 2) throw new Exception("First clock or blackout counted as repeat");
         if (!usb.Black || worker.Renders != darkRenders) throw new Exception("Hidden black display rendered pixels");
         // Each Observe transition is confirmed by its published preview. The

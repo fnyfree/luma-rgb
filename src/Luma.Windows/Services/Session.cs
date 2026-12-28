@@ -502,6 +502,15 @@ internal sealed partial class Session : IAsyncDisposable
         _heartbeat.Stop();
         _animation.Stop();
         _clock?.Dispose();
+        // Supersede a pending first write before a settings flush, login
+        // transaction or device handoff can block. A paused router replays
+        // its newest intent when the active operation releases it.
+        if (_started && !DesktopPaused && _output != null)
+        {
+            if (Settings.OffOnExit) _output.Send(Settings, Rgb.Black);
+            else if (HeaderTest != HeaderPhase.None)
+                _output.Send(Settings, State.ColorAt(Stopwatch.GetElapsedTime(_phaseStart).TotalSeconds));
+        }
         Flush();
         if (_started)
         {
@@ -511,6 +520,7 @@ internal sealed partial class Session : IAsyncDisposable
             SystemEvents.TimeChanged -= TimeChanged;
         }
         _import?.Cancel();
+        var outputs = CloseOutputsAsync(screen);
         if (login != null)
         {
             try { await login; }
@@ -521,15 +531,15 @@ internal sealed partial class Session : IAsyncDisposable
                 Record(LogEvent.Failure(LogArea.Settings, e));
             }
         }
+        await outputs.ConfigureAwait(false);
+    }
+
+    private async Task CloseOutputsAsync(Task? screen)
+    {
         if (_output == null) return;
         _headerChange?.Cancel();
         await _headerWork;
         if (_engine != null) await _engine.BeginShutdownAsync();
-        // A late handshake may still be in flight before its Ready notification reaches the UI.
-        // Make black the last desired frame even then. Preview and conflict checks still apply.
-        if (_started && !DesktopPaused && Settings.OffOnExit) _output.Send(Settings, Rgb.Black);
-        else if (_started && !DesktopPaused && HeaderTest != HeaderPhase.None)
-            _output.Send(Settings, State.ColorAt(Stopwatch.GetElapsedTime(_phaseStart).TotalSeconds));
         try { await _output.DisposeAsync().ConfigureAwait(false); }
         finally
         {

@@ -15,7 +15,7 @@ internal static class ChromaChecks
     {
         public HidShape Shape { get; set; } = Valid;
         public readonly List<byte[]> Requests = [];
-        public bool Closed, Reject, ForeverBusy, Busy, WrongCrc, ChangedFirmware;
+        public bool Closed, Reject, ForeverBusy, Busy, WrongCrc, ChangedFirmware, ColorBusy, StaleQuery;
         public int Reads, OldReplies;
         public void Send(byte[] report)
         {
@@ -30,8 +30,9 @@ internal static class ChromaChecks
             Reads++;
             var index = Requests.Count - 1;
             if (OldReplies > 0) { index--; OldReplies--; }
+            if (StaleQuery) index = 0;
             Requests[index].CopyTo(reply, 0);
-            reply[1] = (byte)(ForeverBusy || Busy ? 1 : Reject ? 3 : 2);
+            reply[1] = (byte)(ForeverBusy || Busy || ColorBusy && index > 0 ? 1 : Reject ? 3 : 2);
             Busy = false;
             if (reply[8] == 0x81)
             {

@@ -276,7 +276,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             motion?.Dispose();
             if (_blackOnExit && _panel != null && _pending?.Value.AllowOutput == true)
             {
-                try { if (!_bus.Busy()) SendBlack(); }
+                try { SendBlack(); }
                 catch (Exception) { }
             }
             ReleasePanel();
@@ -458,7 +458,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             int hold = _refresh.HoldMilliseconds(now, model, true, _loop.LastSent != index);
             if (hold == 0)
             {
-                Transfer(_panel, packet, _loop.LastSent == index);
+                if (!TryTransfer(_panel, packet, _loop.LastSent == index, pending)) return 1;
                 _loop.LastSent = index;
             }
             Report(label, clip: _clip.Info);
@@ -520,7 +520,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             int hold = _refresh.HoldFrame(now, model, _panel.LastTransfer, playing, black, changed);
             if (hold == 0)
             {
-                Transfer(_panel, _frame.AsSpan(0, _frameLength), !changed);
+                if (!TryTransfer(_panel, _frame.AsSpan(0, _frameLength), !changed, pending)) return 1;
                 if (!playing) interval = ScreenRefresh.StaticInterval(_panel.LastTransfer);
             }
             else interval = hold;
@@ -581,17 +581,25 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _brightness = 0;
             if (pending != null) _blackEncoded?.Invoke();
         }
+        return _panel == null || TryTransfer(_panel, _frame.AsSpan(0, _frameLength), repeated, pending);
+    }
+
+    private bool TryTransfer(IScreenPanel panel, ReadOnlySpan<byte> packet, bool repeated, Published? pending)
+    {
+        // TRCC can start during a blocking handshake, sensor read or encode.
+        // Refresh after that work, only on first transfer, disable and exit.
+        // Normal playback and keep-alives retain their existing watchdog.
+        if ((panel.LastTransfer == null || pending == null || !pending.Value.Options.Enabled) && _bus.RefreshBusy())
+        {
+            _other = true;
+            ReleasePanel();
+            return false;
+        }
         if (pending != null && !Current(pending))
         {
             _brightness = -1;
             return false;
         }
-        if (_panel != null) Transfer(_panel, _frame.AsSpan(0, _frameLength), repeated);
-        return true;
-    }
-
-    private void Transfer(IScreenPanel panel, ReadOnlySpan<byte> packet, bool repeated)
-    {
         _stage = LogArea.ScreenWrite;
         var start = Stopwatch.GetTimestamp();
         panel.Display(packet, _stop.Token);
@@ -600,6 +608,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         TransferMilliseconds += (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         Frames++;
         if (repeated) RepeatedFrames++;
+        return true;
     }
 
     private void CloseClip()

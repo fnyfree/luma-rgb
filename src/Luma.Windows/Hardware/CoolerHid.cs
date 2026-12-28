@@ -35,6 +35,8 @@ internal interface IScreenBus
 {
     bool Present();
     bool Busy();
+    // First and final frames must not trust the watchdog's cached result.
+    bool RefreshBusy() => Busy();
     IScreenPanel Connect(CancellationToken token);
     // Test buses must never fall through to installed monitoring software or NVML.
     MonitorSample ReadSensors(bool directCpu) => default;
@@ -48,6 +50,7 @@ internal sealed class ScreenBus(bool allowDirectCpu = false) : IScreenBus
     public void ReleaseSensors() => _sensors.Dispose();
     public bool Present() => CoolerHid.Find() != null;
     public bool Busy() => CoolerHid.OtherApp();
+    public bool RefreshBusy() => OutputFactory.Controllers(force: true).Trcc;
     public IScreenPanel Connect(CancellationToken token) => CoolerHid.Open(token);
 }
 

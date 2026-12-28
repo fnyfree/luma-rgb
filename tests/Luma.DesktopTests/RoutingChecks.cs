@@ -14,7 +14,7 @@ internal static class RoutingChecks
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddSeconds(Volatile.Read(ref Tick));
     }
 
-    private enum PadFault { None, Missing, Busy, Corrupt, Unsupported }
+    internal enum PadFault { None, Missing, Busy, Corrupt, Unsupported, ColorBusy, OldQuery, Alternating }
 
     private sealed class Rig : IOutputFactory, IOutputPlanner
     {
@@ -86,8 +86,13 @@ internal static class RoutingChecks
         {
             if (id != 0x0C04) return new(id);
             var fault = ++PadAttempts <= FailAttempts ? InitialPadFailure : PadFault.None;
+            if (fault == PadFault.Alternating) fault = PadAttempts % 2 == 0 ? PadFault.ColorBusy : PadFault.Busy;
             if (fault == PadFault.Missing) throw new System.IO.IOException("Simulated device not started");
-            var pad = new ChromaChecks.Port(id) { ForeverBusy = fault == PadFault.Busy, WrongCrc = fault == PadFault.Corrupt };
+            var pad = new ChromaChecks.Port(id)
+            {
+                ForeverBusy = fault == PadFault.Busy, WrongCrc = fault == PadFault.Corrupt,
+                ColorBusy = fault == PadFault.ColorBusy, StaleQuery = fault == PadFault.OldQuery
+            };
             if (fault == PadFault.Unsupported) pad.Shape = pad.Shape with { Feature = 90 };
             return Pad = pad;
         }
@@ -279,28 +284,39 @@ internal static class RoutingChecks
         }
     }
 
-    internal static async Task HandshakeLimit(Action<bool, string> check)
+    internal static async Task HandshakeLimit(Action<bool, string> check, PadFault fault)
     {
         var rig = Pair();
-        rig.InitialPadFailure = PadFault.Busy;
+        rig.InitialPadFailure = fault;
         rig.FailAttempts = 5;
         var clock = new Clock();
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(9));
         var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
         await using var router = new OutputRouter(rig, _ => { }, clock);
-        // Four handshakes in the first six scans. Manual reconnect grants
-        // a new budget, then one successful scan clears the transient failure.
-        int[] expected = [1, 2, 3, 4, 4, 4, 5, 6, 6];
+        // Four attempts in the first six scans. Reconnect explicitly, then
+        // fail again after success to verify that a full budget is available.
+        int[] expected = [1, 2, 3, 4, 4, 4, 5, 6, 6, 6, 7, 8, 9, 9, 9, 10];
         for (int step = 0; step < expected.Length; step++)
         {
-            var color = new Rgb(12, 8, (byte)(step + 6));
+            if (step == 9)
+            {
+                rig.Pad!.Reject = true;
+                rig.FailAttempts = 9;
+            }
+            if (step == 15)
+                rig.ChromaPaths = [rig.ChromaPaths![0], rig.ChromaPaths[1] + "-replacement"];
+            var color = step is 3 or 7 or 12 or 15 ? Rgb.Black : new Rgb(12, 8, (byte)(step + 6));
             Volatile.Write(ref clock.Tick, step * 60);
             router.Send(prefs, color, refresh: step == 6);
             while (!rig.All(color, 5)) await Task.Delay(5, limit.Token);
+            bool healthy = step is 7 or 8 or 15;
+            bool firmware = fault == PadFault.Busy || fault == PadFault.Alternating && expected[step] % 2 == 1;
             check(rig.PadAttempts == expected[step] && rig.Opens(Chroma) == expected[step] &&
                 rig.Opens(Aura) == (step < 6 ? 1 : 2) && !rig.Overlap &&
-                (step >= 7 ? rig.Pad is { Closed: false } : rig.Pad is { Closed: true, Reads: 5 }),
-                $"busy handshake scan {step} respects the three-retry cap and explicit reconnect");
+                (healthy ? rig.Pad is { Closed: false } pad &&
+                    pad.Requests[^1].AsSpan(15, 3).SequenceEqual(new byte[] { color.R, color.G, color.B }) :
+                    rig.Pad is { Closed: true } failed && (step == 9 || failed.Reads == (firmware ? 5 : 6))),
+                $"{fault} scan {step} respects the shared three-retry cap, recovery and replacement");
         }
     }
 

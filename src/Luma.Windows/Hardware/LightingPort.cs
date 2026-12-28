@@ -56,17 +56,12 @@ internal static class LightingPort
         private string[] _paths = [];
         private int _lost, _retries;
         internal long Revision { get; private set; }
-        // A removed endpoint may return with the same HID path between scans.
-        // Coalesce losses on the worker and consume once at the normal inventory interval.
-        internal void RetryOnScan() => Interlocked.Exchange(ref _lost, 1);
-
-        // A partial startup failure should not put the healthy siblings
-        // through a handshake on every scan forever. Reset on success,
-        // manual reconnect or an actual topology change.
-        internal void Handshake(bool transient)
+        // A missing sibling can return at its old path. Share one bounded
+        // retry budget across opening, the firmware query and the first RGB
+        // acknowledgement, so a healthy sibling isn't reconnected forever.
+        internal void RetryOnScan()
         {
-            if (!transient) ResetRetries();
-            else if (Interlocked.Increment(ref _retries) <= 3) RetryOnScan();
+            if (Interlocked.Increment(ref _retries) <= 3) Interlocked.Exchange(ref _lost, 1);
         }
 
         internal void ResetRetries() => Interlocked.Exchange(ref _retries, 0);

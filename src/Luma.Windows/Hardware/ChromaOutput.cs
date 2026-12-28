@@ -34,6 +34,7 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
     private readonly List<SkippedLight> _ignored = [];
     private readonly byte[] _reply = new byte[ChromaProtocol.Bytes];
     private UsbPause? _delay;
+    private bool _starting = true, _retryStartup;
     // OutputWorker checks this on its existing conflict cadence before
     // deduplicating a static colour. Check the original handle, not a new
     // handle to a path that could now refer to a reinserted device.
@@ -147,7 +148,7 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
             }
             token.ThrowIfCancellationRequested();
             result.Rebuild();
-            if (result._active.Count != 0) scan?.Handshake(retry);
+            result._retryStartup = retry;
             if (result._active.Count == 0 && result._ignored.Count == 0)
                 throw new OutputIOException(OutputProblem.NoDevices, "未找到匹配的 Chroma 特征报告。");
             return result;
@@ -217,16 +218,21 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
                 catch (Exception e) when (DeviceFailure(e)) { Fail(endpoint); }
             }
         }
-        if (_active.RemoveAll(static p => p.Failed) > 0)
-        {
-            Rebuild();
-            // When all endpoints fail the worker already reconnects. A
-            // partial loss leaves its siblings live until the next scan.
-            if (_active.Count != 0) scan?.RetryOnScan();
-        }
+        bool lost = _active.RemoveAll(static p => p.Failed) > 0;
+        if (lost) Rebuild();
         if (_active.Count == 0)
             throw new OutputIOException(OutputProblem.Protocol, "Chroma 灯控未确认颜色，请重新连接。")
                 { Skipped = Skipped };
+        // A successful firmware query doesn't prove that the first colour
+        // was accepted. Count at most once per attempt, even if different
+        // devices failed in the two phases. Later writes to surviving
+        // endpoints must not replenish the budget for an absent sibling.
+        if (_starting || lost)
+        {
+            if (lost || _retryStartup) scan?.RetryOnScan();
+            else scan?.ResetRetries();
+            _starting = false;
+        }
     }
 
     public void Dispose()
