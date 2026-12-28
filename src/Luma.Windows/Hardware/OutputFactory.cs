@@ -73,6 +73,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
     public OutputPlan Plan(Preferences settings, bool refresh)
     {
         if (settings.Output == OutputKind.Preview) return OutputPlan.Preview;
+        if (refresh) _chroma.ResetRetries();
         var sdk = _sdk;
         if (ExclusiveSdk(settings.Output, refresh, sdk is { IsAvailable: true },
                 settings.OpenRgbMemoryOnly && sdk is { OnlyMemory: true }, _reservedEngine))
@@ -538,7 +539,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         OutputKind.Corsair when (settings.DirectUsb & UsbLighting.Corsair) != 0 =>
             await CorsairOutput.ConnectAsync(settings.CorsairLeds, cancellation).ConfigureAwait(false),
         OutputKind.Chroma when (settings.DirectUsb & UsbLighting.Chroma) != 0 =>
-            await ChromaOutput.ConnectAsync(cancellation, _chroma.RetryOnScan).ConfigureAwait(false),
+            await ChromaOutput.ConnectAsync(cancellation, _chroma).ConfigureAwait(false),
         OutputKind.Logitech when (settings.DirectUsb & UsbLighting.Logitech) != 0 =>
             await LogitechOutput.ConnectAsync(cancellation).ConfigureAwait(false),
         OutputKind.UniHub when (settings.DirectUsb & UsbLighting.UniHub) != 0 =>

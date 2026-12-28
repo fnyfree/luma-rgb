@@ -251,8 +251,8 @@ internal sealed class UpdateGate : IDisposable
         Handoff.LoginTimeout => "读取 Windows 登录任务超时，请稍后重试。",
         Handoff.Invalid => "请使用相同的 Windows 登录账户和会话。",
         Handoff.OtherDesktop => "请在这台电脑连接显示器的本地桌面打开 Luma RGB。其他会话可用 --preview 预览。",
-        Handoff.HardwareBusy => "另一桌面仍在使用设备。请等它保存并退出，或在原桌面处理未完成的操作后重试。",
-        Handoff.LegacyDesktop => "另一桌面仍有 Luma 进程，无法确认它是否已释放设备。请先从原桌面的托盘退出旧版，再重试。",
+        Handoff.HardwareBusy => "另一个 Luma 实例仍在使用设备。请等它保存并退出，或处理未完成的操作后重试。",
+        Handoff.LegacyDesktop => "无法确认另一个 Luma 进程是否已释放设备。请在对应账户的托盘中退出旧版，再重试。",
         _ => "切换失败，请检查旧版是否仍在运行。"
     };
 }

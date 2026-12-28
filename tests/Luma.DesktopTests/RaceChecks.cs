@@ -21,6 +21,10 @@ internal static class RaceChecks
         await Exercise("Mixed boards", () => { RoutingChecks.MixedBoards(check); return Task.CompletedTask; });
         await Exercise("Chroma hotplug", () => RoutingChecks.ChromaHotplug(check));
         await Exercise("Chroma same-path replug", () => RoutingChecks.ChromaReplug(check));
+        await Exercise("Static Chroma replug", () => RoutingChecks.StaticReplug(check, new(10, 13, 15)));
+        await Exercise("Black Chroma replug", () => RoutingChecks.StaticReplug(check, Luma.Core.Rgb.Black));
+        await Exercise("First Chroma handshake", () => RoutingChecks.PartialHandshake(check));
+        await Exercise("Chroma retry limit", () => RoutingChecks.HandshakeLimit(check));
         await Exercise("First firmware reply", () => { ChromaChecks.FirmwareReply(check); return Task.CompletedTask; });
         await Exercise("Windows ASUS handoff", () => RoutingChecks.WindowsHandoff(check));
         await Exercise("Participant marker", () => DesktopOwnershipChecks.Participant(check));
@@ -28,6 +32,8 @@ internal static class RaceChecks
         await Exercise("Foreign startup", () => { LoginChecks.ForeignStartup(check); return Task.CompletedTask; });
         await Exercise("Chroma replies", () => { ChromaChecks.StaleReply(check); return Task.CompletedTask; });
         await Exercise("LCD detach", () => ScreenBusChecks.LateConnect(check));
+        foreach (var (off, busy) in new[] { (true, false), (false, false), (true, true) })
+            await Exercise("Disable and quit", () => ScreenBusChecks.DisableAndClose(check, off, busy));
         await Exercise("LCD quit during login", () => ScreenBusChecks.SessionExit(check, false));
         await Exercise("LCD quit during panel exit", () => ScreenBusChecks.SessionExit(check, true));
         await Exercise("Scheduler timeout", () => LoginChecks.StalledAccess(check));

@@ -54,19 +54,37 @@ internal static class LightingPort
     internal sealed class ChromaScan
     {
         private string[] _paths = [];
-        private int _lost;
+        private int _lost, _retries;
         internal long Revision { get; private set; }
         // A removed endpoint may return with the same HID path between scans.
         // Coalesce losses on the worker and consume once at the normal inventory interval.
         internal void RetryOnScan() => Interlocked.Exchange(ref _lost, 1);
+
+        // A partial startup failure should not put the healthy siblings
+        // through a handshake on every scan forever. Reset on success,
+        // manual reconnect or an actual topology change.
+        internal void Handshake(bool transient)
+        {
+            if (!transient) ResetRetries();
+            else if (Interlocked.Increment(ref _retries) <= 3) RetryOnScan();
+        }
+
+        internal void ResetRetries() => Interlocked.Exchange(ref _retries, 0);
 
         internal void Update(List<string>? matches)
         {
             bool retry = Interlocked.Exchange(ref _lost, 0) != 0;
             if (matches == null && _paths.Length == 0) return;
             matches?.Sort(StringComparer.OrdinalIgnoreCase);
-            if (!retry && matches != null && _paths.SequenceEqual(matches, StringComparer.OrdinalIgnoreCase)) return;
-            _paths = matches?.ToArray() ?? [];
+            if (matches != null && _paths.SequenceEqual(matches, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!retry) return;
+            }
+            else
+            {
+                ResetRetries();
+                _paths = matches?.ToArray() ?? [];
+            }
             Revision++;
         }
     }

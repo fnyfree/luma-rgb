@@ -18,7 +18,7 @@ internal static class ScreenBusChecks
         internal SimulatedBus(ScreenTransfer? transfer = null) => Transfer = transfer ?? new ScreenTransfer(51, 0, 32);
         internal readonly ScreenTransfer Transfer;
         internal volatile bool Attached = true, Competing;
-        internal int Opens, Active, Writes, MaxActive, OwnerThread;
+        internal int Opens, Active, Writes, BlackWrites, MaxActive, OwnerThread;
         internal volatile bool WrongThread;
         internal volatile bool Black;
         internal int FirstPixel;
@@ -64,6 +64,7 @@ internal static class ScreenBusChecks
                 if (frame.Length != TrccProtocol.FrameBytes || frame[4] != 2)
                     throw new InvalidDataException("Unexpected packet");
                 bus.Black = frame[20..].IndexOfAnyExcept((byte)0) == -1;
+                if (bus.Black) Interlocked.Increment(ref bus.BlackWrites);
                 LastTransfer = bus.Transfer;
                 Volatile.Write(ref bus.FirstPixel, BitConverter.ToUInt16(frame[TrccProtocol.Header..]));
                 Interlocked.Increment(ref bus.Writes);
@@ -75,6 +76,40 @@ internal static class ScreenBusChecks
                 bus.OnDisplayOrClose?.Invoke();
             }
         }
+    }
+
+    internal static async Task DisableAndClose(Action<bool, string> check, bool blackout, bool busy)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        using var release = new ManualResetEventSlim();
+        var encoded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bus = new SimulatedBus { OnDisplayOrClose = () => lit.TrySetResult() };
+        await using var worker = new ScreenRuntime(_ => { }, bus, () =>
+        {
+            encoded.TrySetResult();
+            release.Wait(limit.Token);
+        });
+        var options = new ScreenSettings { Enabled = true, Brightness = 85, Face = ScreenFace.Clock };
+        var request = new ScreenRequest(options, "", true, true, false, false, 0, 0, 1);
+        Task stop;
+        int before;
+        try
+        {
+            worker.Update(request);
+            await lit.Task.WaitAsync(limit.Token);
+            worker.Update(request with { Options = options with { Enabled = false } });
+            await encoded.Task.WaitAsync(limit.Token);
+            before = bus.Writes;
+            if (before == 0 || bus.BlackWrites != 0) throw new Exception("Missing lit frame before disable");
+            bus.Competing = busy;
+            stop = worker.CloseAsync(blackout).AsTask();
+        }
+        finally { release.Set(); }
+        await stop.WaitAsync(limit.Token);
+        int expected = blackout && !busy ? 1 : 0;
+        check(bus.Opens == 1 && bus.Active == 0 && bus.BlackWrites == expected && bus.Writes == before + expected,
+            $"disable during encoding hands the panel to exit (blackout={blackout}, busy={busy}, black frames={expected})");
     }
 
     internal static async Task SessionExit(Action<bool, string> check, bool panel)

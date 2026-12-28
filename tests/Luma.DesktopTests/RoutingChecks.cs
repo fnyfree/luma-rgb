@@ -14,6 +14,8 @@ internal static class RoutingChecks
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddSeconds(Volatile.Read(ref Tick));
     }
 
+    private enum PadFault { None, Missing, Busy, Corrupt, Unsupported }
+
     private sealed class Rig : IOutputFactory, IOutputPlanner
     {
         private readonly object _sync = new();
@@ -24,6 +26,9 @@ internal static class RoutingChecks
         internal volatile bool ReserveChroma, SdkRunning, AsusService, AsusIdle;
         internal volatile string[]? ChromaPaths;
         internal volatile ChromaChecks.Port? Pad;
+        internal PadFault InitialPadFailure;
+        internal int PadAttempts, FailAttempts;
+        internal int Checked;
         internal UsbOwner Filter { get { lock (_sync) return _filter; } }
         private readonly LightingPort.ChromaScan _scan = new();
         internal bool Overlap;
@@ -34,7 +39,11 @@ internal static class RoutingChecks
         public OutputPlan Plan(Preferences s, bool refresh)
         {
             Interlocked.Increment(ref Plans);
-            if (refresh) Interlocked.Increment(ref Forced);
+            if (refresh)
+            {
+                Interlocked.Increment(ref Forced);
+                _scan.ResetRetries();
+            }
             var ext = LightingPort.Requested(s, "MPG B850 EDGE TI WIFI (MS-7E62)");
             var state = new OutputFactory.EnvironmentState(false, SdkRunning, AsusService, false, AsusIdle)
             {
@@ -69,8 +78,18 @@ internal static class RoutingChecks
                 _opens[kind] = _opens.GetValueOrDefault(kind) + 1;
             }
             var chroma = kind == Chroma && ChromaPaths is { } paths
-                ? ChromaChecks.Connect(paths, id => id == 0x0C04 ? Pad = new(id) : new(id), _scan.RetryOnScan) : null;
+                ? ChromaChecks.Connect(paths, Open, _scan) : null;
             return Task.FromResult<ILightOutput>(new Port(this, kind, chroma));
+        }
+
+        private ChromaChecks.Port Open(ushort id)
+        {
+            if (id != 0x0C04) return new(id);
+            var fault = ++PadAttempts <= FailAttempts ? InitialPadFailure : PadFault.None;
+            if (fault == PadFault.Missing) throw new System.IO.IOException("Simulated device not started");
+            var pad = new ChromaChecks.Port(id) { ForeverBusy = fault == PadFault.Busy, WrongCrc = fault == PadFault.Corrupt };
+            if (fault == PadFault.Unsupported) pad.Shape = pad.Shape with { Feature = 90 };
+            return Pad = pad;
         }
 
         internal int Opens(OutputKind kind) { lock (_sync) return _opens.GetValueOrDefault(kind); }
@@ -88,7 +107,15 @@ internal static class RoutingChecks
             public IReadOnlyList<LightDevice> Devices => output?.Devices ?? _devices;
             public IReadOnlyList<SkippedLight> Skipped => output?.Skipped ?? [];
             public string Description => "Mock";
-            public bool IsAvailable => true;
+            public bool IsAvailable
+            {
+                get
+                {
+                    bool valid = output?.IsAvailable ?? true;
+                    if (kind == Chroma) Volatile.Write(ref rig.Checked, valid ? 1 : -1);
+                    return valid;
+                }
+            }
             public async ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
             {
                 if (output != null) await output.ApplyAsync(color, excluded, cancellation);
@@ -192,10 +219,95 @@ internal static class RoutingChecks
         }
     }
 
+    private static Rig Pair() => new() { ChromaPaths =
+        [@"\\?\HID#VID_1532&PID_0241&MI_02#keyboard", @"\\?\HID#VID_1532&PID_0C04&MI_00#pad"] };
+
+    internal static async Task StaticReplug(Action<bool, string> check, Rgb target)
+    {
+        var rig = Pair();
+        var clock = new Clock();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+        await using var router = new OutputRouter(rig, _ => { }, clock);
+        router.Send(prefs, target);
+        while (!rig.All(target, 5)) await Task.Delay(5, limit.Token);
+        var old = rig.Pad ?? throw new Exception("No simulated mouse mat");
+        // A healthy idle heartbeat must not re-send a colour or reconnect.
+        Volatile.Write(ref clock.Tick, 5);
+        router.Send(prefs, target);
+        while (Volatile.Read(ref rig.Checked) == 0) await Task.Delay(5, limit.Token);
+        check(rig.Checked == 1 && old.Requests.Count == 2 && rig.ChromaWrites == 1 && rig.PadAttempts == 1,
+            "a healthy static Chroma target still suppresses identical writes");
+        old.Shape = old.Shape with { Error = 1167 };
+        Volatile.Write(ref rig.Checked, 0);
+        Volatile.Write(ref clock.Tick, 10);
+        router.Send(prefs, target);
+        while (Volatile.Read(ref rig.Checked) == 0) await Task.Delay(5, limit.Token);
+        check(rig.Checked == -1, "an unchanged target checks the original HID handle even when every path still exists");
+        while (Volatile.Read(ref rig.ChromaWrites) != 2) await Task.Delay(5, limit.Token);
+        var fresh = rig.Pad;
+        check(old.Closed && old.Requests.Count == 2 && fresh != null && fresh != old && fresh.Requests.Count == 2 &&
+            fresh.Requests[1].AsSpan(15, 3).SequenceEqual(new byte[] { target.R, target.G, target.B }) &&
+            rig.Opens(OutputKind.Windows) == 1 && rig.Opens(Aura) == 1 && rig.Opens(Chroma) == 2 && !rig.Overlap,
+            $"static replug restores the exact target ({target}) once after handshake");
+    }
+
+    internal static async Task PartialHandshake(Action<bool, string> check)
+    {
+        foreach (var fault in new[] { PadFault.Missing, PadFault.Busy, PadFault.Corrupt, PadFault.Unsupported })
+        {
+            var rig = Pair();
+            rig.InitialPadFailure = fault;
+            rig.FailAttempts = 1;
+            var clock = new Clock();
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+            await using var router = new OutputRouter(rig, _ => { }, clock);
+            for (int i = 0; i < 3; i++)
+            {
+                var color = i == 1 ? Rgb.Black : new Rgb(5, 8, (byte)(21 + i));
+                Volatile.Write(ref clock.Tick, i * 60);
+                router.Send(prefs, color);
+                while (!rig.All(color, 5)) await Task.Delay(5, limit.Token);
+                bool recovered = i != 0 && fault is (PadFault.Missing or PadFault.Busy);
+                check(rig.PadAttempts == (recovered ? 2 : 1) && rig.Opens(Chroma) == rig.PadAttempts &&
+                    (!recovered || rig.Pad is { Closed: false } pad &&
+                     pad.Requests[^1].AsSpan(15, 3).SequenceEqual(new byte[] { color.R, color.G, color.B })) &&
+                    rig.Opens(Ene) == 1 && rig.Opens(OutputKind.Windows) == 1 && !rig.Overlap,
+                    $"Chroma {fault} at first handshake, inventory {i} only retries transient errors");
+            }
+        }
+    }
+
+    internal static async Task HandshakeLimit(Action<bool, string> check)
+    {
+        var rig = Pair();
+        rig.InitialPadFailure = PadFault.Busy;
+        rig.FailAttempts = 5;
+        var clock = new Clock();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(9));
+        var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+        await using var router = new OutputRouter(rig, _ => { }, clock);
+        // Four handshakes in the first six scans. Manual reconnect grants
+        // a new budget, then one successful scan clears the transient failure.
+        int[] expected = [1, 2, 3, 4, 4, 4, 5, 6, 6];
+        for (int step = 0; step < expected.Length; step++)
+        {
+            var color = new Rgb(12, 8, (byte)(step + 6));
+            Volatile.Write(ref clock.Tick, step * 60);
+            router.Send(prefs, color, refresh: step == 6);
+            while (!rig.All(color, 5)) await Task.Delay(5, limit.Token);
+            check(rig.PadAttempts == expected[step] && rig.Opens(Chroma) == expected[step] &&
+                rig.Opens(Aura) == (step < 6 ? 1 : 2) && !rig.Overlap &&
+                (step >= 7 ? rig.Pad is { Closed: false } : rig.Pad is { Closed: true, Reads: 5 }),
+                $"busy handshake scan {step} respects the three-retry cap and explicit reconnect");
+        }
+    }
+
     internal static async Task ChromaReplug(Action<bool, string> check)
     {
         var clock = new Clock();
-        var rig = new Rig { ChromaPaths = [@"\\?\HID#VID_1532&PID_0241&MI_02#keyboard", @"\\?\HID#VID_1532&PID_0C04&MI_00#pad"] };
+        var rig = Pair();
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
         var report = DeviceReport.Searching;

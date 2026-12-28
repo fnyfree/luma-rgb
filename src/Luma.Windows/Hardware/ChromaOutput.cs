@@ -8,7 +8,7 @@ namespace Luma.Windows.Hardware;
 
 // Single-color Chroma only. Staging the sends ahead of the reads lets all
 // accessories share one response delay. A failure retires just that model.
-internal sealed class ChromaOutput(Action? retryOnScan) : ILightOutput
+internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
 {
     bool ILightOutput.ReuseWriteDeadline => true;
     internal interface IPort : IDisposable
@@ -34,7 +34,23 @@ internal sealed class ChromaOutput(Action? retryOnScan) : ILightOutput
     private readonly List<SkippedLight> _ignored = [];
     private readonly byte[] _reply = new byte[ChromaProtocol.Bytes];
     private UsbPause? _delay;
-    public bool IsAvailable => !_disposed && _active.Count > 0;
+    // OutputWorker checks this on its existing conflict cadence before
+    // deduplicating a static colour. Check the original handle, not a new
+    // handle to a path that could now refer to a reinserted device.
+    public bool IsAvailable
+    {
+        get
+        {
+            if (_disposed || _active.Count == 0) return false;
+            try
+            {
+                foreach (var endpoint in _active)
+                    if (!Suitable(endpoint.Model, endpoint.Port.Shape)) return false;
+                return true;
+            }
+            catch (Exception e) when (DeviceFailure(e)) { return false; }
+        }
+    }
     private bool _disposed;
     public string Description => $"Razer Chroma  ·  {_active.Count} 个设备";
     public IReadOnlyList<LightDevice> Devices { get; private set; } = [];
@@ -48,16 +64,17 @@ internal sealed class ChromaOutput(Action? retryOnScan) : ILightOutput
         shape is { Error: 0, Feature: ChromaProtocol.Bytes } &&
         (shape is { Page: 1, Usage: 2 } || (model.Product == 0x0F1F && shape.Page >= 0xFF00 && shape.Usage != 0));
 
-    internal static Task<ChromaOutput> ConnectAsync(CancellationToken token, Action retryOnScan) =>
-        HandshakeAsync(AuraHid.PresentPaths(), AuraHid.Shape, (model, path) => new NativePort(model, path), token, retryOnScan);
+    internal static Task<ChromaOutput> ConnectAsync(CancellationToken token, LightingPort.ChromaScan scan) =>
+        HandshakeAsync(AuraHid.PresentPaths(), AuraHid.Shape, (model, path) => new NativePort(model, path), token, scan);
 
     private static bool DeviceFailure(Exception e) => e is IOException or InvalidDataException or
         UnauthorizedAccessException or Win32Exception or System.Security.SecurityException;
 
     internal static async Task<ChromaOutput> HandshakeAsync(IEnumerable<string> paths, Func<string, HidShape> describe,
-        Func<Model, string, IPort> open, CancellationToken token, Action? retryOnScan = null)
+        Func<Model, string, IPort> open, CancellationToken token, LightingPort.ChromaScan? scan = null)
     {
-        var result = new ChromaOutput(retryOnScan);
+        var result = new ChromaOutput(scan);
+        bool retry = false;
         try
         {
             var eligible = new Dictionary<Model, string?>();
@@ -81,6 +98,7 @@ internal sealed class ChromaOutput(Action? retryOnScan) : ILightOutput
                         DirectUsb = new(ChromaProtocol.Vendor, model.Product, model.Led) };
                 if (path == null)
                 {
+                    retry |= blocked.Contains(model);
                     result._ignored.Add(SkippedLight.Known(device, blocked.Contains(model)
                         ? SkipCause.FeatureRejected : SkipCause.DuplicateModel));
                     continue;
@@ -89,7 +107,12 @@ internal sealed class ChromaOutput(Action? retryOnScan) : ILightOutput
                 try
                 {
                     port = open(model, path);
-                    if (!Suitable(model, port.Shape)) throw ChromaProtocol.Invalid();
+                    var live = port.Shape;
+                    if (!Suitable(model, live))
+                    {
+                        retry |= live.Error != 0;
+                        throw ChromaProtocol.Invalid();
+                    }
                     byte[] request = new byte[ChromaProtocol.Bytes];
                     ChromaProtocol.Firmware(request, model);
                     token.ThrowIfCancellationRequested();
@@ -100,7 +123,11 @@ internal sealed class ChromaOutput(Action? retryOnScan) : ILightOutput
                         Array.Clear(result._reply);
                         port.Read(result._reply);
                         if (ChromaProtocol.Complete(result._reply, request)) break;
-                        if (attempt >= 4) throw ChromaProtocol.Invalid();
+                        if (attempt >= 4)
+                        {
+                            retry = true; // still busy at the end of the firmware query
+                            throw ChromaProtocol.Invalid();
+                        }
                     }
                     string firmware = $"Chroma-{result._reply[9]:X2}.{result._reply[10]:X2}";
                     // Reuse the finished request buffer to remember only this
@@ -111,12 +138,16 @@ internal sealed class ChromaOutput(Action? retryOnScan) : ILightOutput
                 }
                 catch (Exception ex) when (DeviceFailure(ex))
                 {
+                    // Retry transport errors, not unsupported collections or
+                    // malformed responses from a device that answered.
+                    retry |= ex is Win32Exception or UnauthorizedAccessException or (IOException and not OutputIOException);
                     result._ignored.Add(SkippedLight.Known(device, SkipCause.FeatureRejected));
                 }
                 finally { port?.Dispose(); }
             }
             token.ThrowIfCancellationRequested();
             result.Rebuild();
+            if (result._active.Count != 0) scan?.Handshake(retry);
             if (result._active.Count == 0 && result._ignored.Count == 0)
                 throw new OutputIOException(OutputProblem.NoDevices, "未找到匹配的 Chroma 特征报告。");
             return result;
@@ -191,7 +222,7 @@ internal sealed class ChromaOutput(Action? retryOnScan) : ILightOutput
             Rebuild();
             // When all endpoints fail the worker already reconnects. A
             // partial loss leaves its siblings live until the next scan.
-            if (_active.Count != 0) retryOnScan?.Invoke();
+            if (_active.Count != 0) scan?.RetryOnScan();
         }
         if (_active.Count == 0)
             throw new OutputIOException(OutputProblem.Protocol, "Chroma 灯控未确认颜色，请重新连接。")

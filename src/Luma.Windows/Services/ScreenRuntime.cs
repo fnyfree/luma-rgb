@@ -143,6 +143,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     private readonly AutoResetEvent _wake = new(false);
     private readonly CancellationTokenSource _stop = new();
     private readonly Action<ScreenReport> _notify;
+    private readonly Action? _blackEncoded;
     private readonly Task _pump;
     private readonly Playback _playback = new();
     private readonly ScreenRenderer.Background _background = new();
@@ -179,9 +180,10 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     internal OutputActivity? Transfers => Volatile.Read(ref _transfers);
     private OutputActivity? _transfers;
 
-    internal ScreenRuntime(Action<ScreenReport> notify, IScreenBus? bus = null)
+    internal ScreenRuntime(Action<ScreenReport> notify, IScreenBus? bus = null, Action? blackEncoded = null)
     {
         _notify = notify;
+        _blackEncoded = blackEncoded;
         _bus = bus ?? new ScreenBus();
         // A frame performs hundreds of ordered USB transfers. Keep the
         // complete stream on one worker, independent of the pool used by RGB and IPC.
@@ -323,7 +325,9 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         if (!Current(pending)) return 1;
         if (_panel != null && (!wants || _other))
         {
-            if (!opt.Enabled && request.AllowOutput && !_other) SendBlack(pending);
+            // A newer request (including an exit blackout) still owns the
+            // panel if it superseded the disable while we were encoding.
+            if (!opt.Enabled && request.AllowOutput && !_other && !SendBlack(pending)) return 1;
             ReleasePanel();
         }
         if (wants && _found && !_other && _panel == null && now >= _nextTry)
@@ -575,6 +579,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _frame = _packets.Encode(_format, _frame, null, 0, 0);
             _frameLength = _frame.Length;
             _brightness = 0;
+            if (pending != null) _blackEncoded?.Invoke();
         }
         if (pending != null && !Current(pending))
         {
