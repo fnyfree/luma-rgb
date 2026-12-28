@@ -8,7 +8,7 @@
 
 [为什么做 Luma RGB](docs/为什么开发Luma.md) · [历史版本](https://github.com/fnyfree/luma-rgb/releases) · [实测与测量方法](docs/PERFORMANCE-1.3.1.md) · [源码构建](#从源码构建) · C# / WPF · MIT
 
-**当前源码的集成测试**　[直连清单与使用条件](docs/INTEGRATIONS.md) · [未发布的更新记录](docs/UNRELEASED.md)。下载链接和下方体积表指向公开版本。测试分支新增的接口默认关闭，发布前需要按型号做实机复核。
+**当前分支正在测试**　[直连清单与使用条件](docs/INTEGRATIONS.md) · [未发布的更新记录](docs/UNRELEASED.md)。下载链接和体积表对应公开版 1.3.1。下文介绍的管理员自启、跨桌面控制权和新增直连仍在测试，新增 USB 直连、WLED 和 CPU 温度直读默认关闭。新增硬件仍需逐型号实机核对。
 
 ## 选择下载包
 
