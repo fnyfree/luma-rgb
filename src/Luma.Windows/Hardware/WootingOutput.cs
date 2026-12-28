@@ -8,9 +8,10 @@ namespace Luma.Windows.Hardware;
 
 internal sealed class WootingOutput : ILightOutput
 {
-    internal interface IPort : IDisposable
+    internal interface IPort : IFeaturePort
     {
-        ValueTask<int> Request(Protocol.Command command, byte[] reply, CancellationToken token);
+        void SendFeature(byte[] data);
+        ValueTask<int> Read(byte[] reply, CancellationToken token);
         ValueTask Write(byte[] matrix, CancellationToken token);
     }
 
@@ -57,7 +58,8 @@ internal sealed class WootingOutput : ILightOutput
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(1000);
         Array.Clear(_packet);
-        int length = await _port.Request(command, _packet, deadline.Token).ConfigureAwait(false);
+        _port.Transfer(Protocol.Feature(command), deadline.Token, static (p, data) => p.SendFeature(data));
+        int length = await _port.Read(_packet, deadline.Token).ConfigureAwait(false);
         deadline.Token.ThrowIfCancellationRequested();
         if ((uint)length > _packet.Length || !Protocol.Matches(_packet.AsSpan(0, length), command))
             throw Protocol.Invalid();
@@ -91,18 +93,20 @@ internal sealed class WootingOutput : ILightOutput
 
     private sealed class Port(FileStream stream) : IPort
     {
+        private readonly SafeFileHandle _handle = stream.SafeFileHandle;
+
         [DllImport("hid.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.U1)]
         private static extern bool HidD_SetFeature(SafeFileHandle handle, [In] byte[] feature, int size);
 
-        public ValueTask<int> Request(Protocol.Command command, byte[] reply, CancellationToken token)
+        public void SendFeature(byte[] data)
         {
-            byte[] data = Protocol.Feature(command);
-            if (!HidD_SetFeature(stream.SafeFileHandle, data, data.Length))
+            if (!HidD_SetFeature(_handle, data, data.Length))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            return stream.ReadAsync(reply, token);
         }
 
+        public void CancelFeature() => HidFeature.Cancel(_handle);
+        public ValueTask<int> Read(byte[] reply, CancellationToken token) => stream.ReadAsync(reply, token);
         public ValueTask Write(byte[] matrix, CancellationToken token) => stream.WriteAsync(matrix, token);
         public void Dispose() => stream.Dispose();
     }

@@ -15,11 +15,17 @@ internal static class MatrixChecks
         internal readonly List<byte[]> Features = [], Colors = [];
         internal bool Disposed, BadInit, Busy;
 
-        public ValueTask<int> Request(Command command, byte[] reply, CancellationToken token)
+        public void CancelFeature() { }
+        public void SendFeature(byte[] data)
+        {
+            if (Disposed) throw new Exception();
+            Features.Add(data.ToArray());
+        }
+        public ValueTask<int> Read(byte[] reply, CancellationToken token)
         {
             if (Disposed) throw new Exception();
             token.ThrowIfCancellationRequested();
-            Features.Add(WootingProtocol.Feature(command));
+            var command = (Command)Features[^1][3];
             reply[0] = 1;
             reply[1] = 0xD1;
             reply[2] = 0xDA;

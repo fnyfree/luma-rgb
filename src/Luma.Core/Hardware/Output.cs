@@ -121,6 +121,9 @@ public interface IOutputFactory
 {
     Task<ILightOutput> ConnectAsync(Preferences settings, CancellationToken cancellation);
     string? Conflict(OutputKind kind);
+    // An inventory-managed backend can hold this failed generation until
+    // discovery or an explicit refresh replaces it. Do not also retry on a timer.
+    bool WaitForInventory(OutputKind kind, OutputStage stage, Exception error) => false;
     void CheckConflict(OutputKind kind)
     {
         if (Conflict(kind) is { } message) throw new DeviceBusyException(message);
@@ -161,6 +164,21 @@ public sealed class OutputWorker : IAsyncDisposable
     internal bool ModeDue => Volatile.Read(ref _pendingAt) is > 0 and var at && IAnimatedOutput.ClockMs >= at;
     private long _generation;
     private int _discard;
+    private volatile OutputKind _transport;
+    // Usually empty. A timed-out synchronous HID call still owns its collection
+    // until its pump has returned and disposed the handle. Scope the hold to
+    // this session's factory and let unrelated transports keep working.
+    private static readonly ConditionalWeakTable<IOutputFactory, HashSet<OutputWorker>> Draining = new();
+
+    internal static void CheckReleased(IOutputFactory factory, OutputKind target = OutputKind.Auto)
+    {
+        if (!Draining.TryGetValue(factory, out var workers)) return;
+        lock (workers)
+            foreach (var worker in workers)
+                if (target == worker._transport || target is OutputKind.Auto or OutputKind.Windows or
+                    OutputKind.OpenRgb or OutputKind.AuraSdk)
+                    throw new DeviceBusyException("上一次 USB 传输尚未结束，请稍后重试。");
+    }
 
     public OutputWorker(IOutputFactory factory, Action<DeviceReport> report, TimeProvider? timeProvider = null,
         Func<long, bool>? isCurrent = null)
@@ -297,7 +315,10 @@ public sealed class OutputWorker : IAsyncDisposable
                 }
                 if (output == null)
                 {
+                    stage = OutputStage.Conflict;
+                    CheckReleased(_factory, settings.Output);
                     stage = OutputStage.Connect;
+                    _transport = settings.Output;
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     // Some ASUS HALs take more than 50 s to enumerate even in a normal desktop
                     // session. Only this worker waits. Switching devices and shutdown still cancel it.
@@ -310,6 +331,7 @@ public sealed class OutputWorker : IAsyncDisposable
                     _activity.Connecting();
                     long connecting = System.Diagnostics.Stopwatch.GetTimestamp();
                     output = await _factory.ConnectAsync(settings, timeout.Token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
                     _activity.Connected(connecting);
                     _board = output.Devices.Count > 0 && output.Devices[0].Cadence?.Board == true;
                     if (output is OpenRgbOutput sdk && serialPort == settings.SdkPort) sdk.UseSerialWrites();
@@ -365,6 +387,7 @@ public sealed class OutputWorker : IAsyncDisposable
                     await headers.ApplyAsync(request.Color, settings.Excluded, request.Phase, write.Token).ConfigureAwait(false);
                 else
                     await output.ApplyAsync(request.Color, settings.Excluded, write.Token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
                 if (isolated == null)
                 {
                     write.CancelAfter(Timeout.Infinite);
@@ -392,6 +415,7 @@ public sealed class OutputWorker : IAsyncDisposable
                 var skipped = output?.Skipped ?? (error as OutputIOException)?.Skipped ?? [];
                 int sdkVersion = (output as OpenRgbOutput)?.Version ?? 0;
                 Reset();
+                if (token.IsCancellationRequested) return;
                 var reason = error switch
                 {
                     OperationCanceledException when settings.Output == OutputKind.AuraSdk => "华硕灯效服务响应超时，请重新连接。",
@@ -408,7 +432,8 @@ public sealed class OutputWorker : IAsyncDisposable
                 // An identified but unsupported firmware/layout cannot become
                 // compatible by continuously rescanning the SMBus in the tray.
                 // A reconnect, resume or changed route creates a fresh generation.
-                awaitReconnect = settings.Output == OutputKind.Ene && stage == OutputStage.Connect &&
+                awaitReconnect = _factory.WaitForInventory(settings.Output, stage, error) ||
+                    settings.Output == OutputKind.Ene && stage == OutputStage.Connect &&
                     error is OutputIOException { Problem: OutputProblem.MemoryUnsupported, Skipped.Count: > 0 };
                 int retry = awaitReconnect ? 0 : fallback ? 1 : error is DeviceBusyException ? 2 :
                     settings.Output is OutputKind.AuraSdk or OutputKind.Nvidia or OutputKind.Ene ? 90 : 8;
@@ -475,18 +500,46 @@ public sealed class OutputWorker : IAsyncDisposable
         finally { Reset(); }
     }
 
-    public ValueTask DisconnectAsync()
+    public ValueTask DisconnectAsync() => StopAsync(discard: true);
+    public ValueTask DisposeAsync() => StopAsync(discard: false);
+
+    private async ValueTask StopAsync(bool discard)
     {
-        Interlocked.Exchange(ref _discard, 1);
-        _stopping.Cancel();
-        return DisposeAsync();
+        if (discard) Interlocked.Exchange(ref _discard, 1);
+        var stop = discard ? Task.WhenAll(_pump, _stopping.CancelAsync()) : _pump;
+        _frames.Writer.TryComplete();
+        if (!discard) _stopping.CancelAfter(TimeSpan.FromMilliseconds(1600));
+        bool draining = false;
+        try
+        {
+            // Give the final blackout its normal deadline. A route change
+            // cancels immediately. Never abandon a non-feature transport.
+            await stop.WaitAsync(TimeSpan.FromMilliseconds(discard ? 400 : 2000)).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!stop.IsCompleted)
+        {
+            if (_transport is not (OutputKind.Chroma or OutputKind.Mystic or OutputKind.Fusion or OutputKind.Wooting))
+            {
+                await stop.ConfigureAwait(false);
+                return;
+            }
+            Interlocked.Exchange(ref _discard, 1);
+            var workers = Draining.GetOrCreateValue(_factory);
+            lock (workers) workers.Add(this);
+            draining = true;
+            _ = FinishAsync(stop, workers);
+        }
+        finally { if (!draining) _stopping.Dispose(); }
     }
 
-    public async ValueTask DisposeAsync()
+    private async Task FinishAsync(Task stop, HashSet<OutputWorker> workers)
     {
-        _frames.Writer.TryComplete();
-        _stopping.CancelAfter(TimeSpan.FromMilliseconds(1600));
-        try { await _pump.ConfigureAwait(false); }
-        finally { _stopping.Dispose(); }
+        try { await stop.ConfigureAwait(false); }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
+        finally
+        {
+            _stopping.Dispose();
+            lock (workers) workers.Remove(this);
+        }
     }
 }

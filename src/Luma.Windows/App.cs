@@ -24,7 +24,8 @@ public sealed partial class App
     private bool _showPending;
     private PanelClient? _view;
     private DesktopOwnership? _ownership;
-    private bool _exiting, _retiring;
+    private bool _exiting;
+    private DesktopRetirement? _retirement;
     private bool _preview;
     private string? _notice;
     private readonly DispatcherTimer _retire = new(DispatcherPriority.ApplicationIdle)
@@ -100,11 +101,13 @@ public sealed partial class App
             ExitApp();
             return;
         }
+        _retirement = new(_session, () => _ownership.ShouldRetire, () => _ownership.CanStart,
+            () => _panels?.CanRetireAsync() ?? Task.FromResult(true), ExitApp);
         _ownership.Publish(() => _dispatcher.BeginInvoke(() =>
         {
-            if (!_exiting && !_retiring && _ownership.CanStart && !_session.DesktopPaused) DisplayPanel();
+            if (!_exiting && !_retirement.Pending && _ownership.CanStart && !_session.DesktopPaused) DisplayPanel();
         }), RequestRetirementAsync);
-        if (!_preview) _session.CheckDesktop += CheckDesktop;
+        if (!_preview) _session.CheckDesktop += _retirement.CheckDesktop;
         _session.Start(foreground: !silent);
         if (!_preview)
         {
@@ -129,41 +132,64 @@ public sealed partial class App
     {
         // A delayed UI thread must not exit later on a stale update request.
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
-        return await _dispatcher.InvokeAsync(() => RetireAsync(deadline.Token),
+        return await _dispatcher.InvokeAsync(() => _retirement!.RetireAsync(deadline.Token),
             DispatcherPriority.Normal, deadline.Token).Task.Unwrap().ConfigureAwait(false);
     }
 
-    private void CheckDesktop()
+    internal sealed class DesktopRetirement(Session session, Func<bool> shouldRetire, Func<bool> attached,
+        Func<Task<bool>> confirm, Action exit)
     {
-        if (_exiting || _retiring || _ownership == null || _session == null) return;
-        if (_ownership.ShouldRetire) RetireDetached();
-        else if (_session.DesktopPaused) _session.PauseDesktop(false);
-    }
+        internal bool Pending { get; private set; }
+        private bool _closing;
 
-    private async void RetireDetached()
-    {
-        // Waiting for a panel veto can take several seconds. Stop producing
-        // frames as soon as console loss is confirmed, before that wait.
-        _session?.PauseDesktop(true);
-        if (!await RetireAsync(CancellationToken.None, detached: true) && !_exiting && _ownership != null)
-            _session?.PauseDesktop(_ownership.ShouldRetire);
-    }
-
-    private async Task<bool> RetireAsync(CancellationToken token, bool detached = false)
-    {
-        if (_exiting) return true;
-        if (_retiring || _session?.CanRetire != true) return false;
-        _retiring = true;
-        try
+        internal void BeginClose()
         {
-            if (_panels != null && !await _panels.CanRetireAsync()) return false;
-            if (_exiting) return true;
-            if (token.IsCancellationRequested || !_session.SaveForHandoff() || token.IsCancellationRequested ||
-                detached && _ownership?.ShouldRetire != true) return false;
-            ExitApp();
-            return true;
+            _closing = true;
+            // No more heartbeats after this point. Even a switch since the
+            // last tick (or a transient unknown console) vetoes exit writes.
+            if (!attached()) session.PauseDesktop(true);
         }
-        finally { _retiring = false; }
+
+        private bool SampleDesktop()
+        {
+            // Coalesce requests, not console samples. A slow panel may be
+            // deciding an ordinary upgrade while the active account changes.
+            bool away = shouldRetire();
+            if (away) session.PauseDesktop(true);
+            // The debounce window may have restarted after a brief return.
+            // Only a current positive console ID can resume a paused writer.
+            else if (!Pending && session.DesktopPaused && attached()) session.PauseDesktop(false);
+            return away;
+        }
+
+        internal async void CheckDesktop()
+        {
+            if (!_closing && SampleDesktop() && !Pending)
+                await RetireAsync(CancellationToken.None, detached: true);
+        }
+
+        internal async Task<bool> RetireAsync(CancellationToken token, bool detached = false)
+        {
+            if (_closing) return true;
+            if (Pending || !session.CanRetire) return false;
+            Pending = true;
+            try
+            {
+                if (!await confirm()) return false;
+                if (_closing) return true;
+                if (token.IsCancellationRequested || !session.SaveForHandoff() || token.IsCancellationRequested ||
+                    detached && !shouldRetire()) return false;
+                exit();
+                return true;
+            }
+            finally
+            {
+                Pending = false;
+                // A veto, cancellation or failed save can outlive the switch
+                // in either direction. Resume only after the console is back.
+                if (!_closing) SampleDesktop();
+            }
+        }
     }
 
     private async Task<bool> AcquireOwnerAsync(string owner, LaunchIntent intent, bool silent)
@@ -398,6 +424,7 @@ public sealed partial class App
             return;
         }
         _exiting = true;
+        _retirement?.BeginClose();
         _ownership?.BeginClose();
         _retire.Stop();
         if (_panels == null) ReleasePanelImage();

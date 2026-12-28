@@ -56,6 +56,7 @@ internal static class LightingPort
         private string[] _paths = [];
         private int _lost, _retries;
         internal long Revision { get; private set; }
+        internal int PathCount => _paths.Length;
         // A missing sibling can return at its old path. Share one bounded
         // retry budget across opening, the firmware query and the first RGB
         // acknowledgement, so a healthy sibling isn't reconnected forever.
@@ -65,6 +66,17 @@ internal static class LightingPort
         }
 
         internal void ResetRetries() => Interlocked.Exchange(ref _retries, 0);
+
+        internal bool WaitForInventory(OutputKind kind, OutputStage stage, Exception error)
+        {
+            if (kind != OutputKind.Chroma || stage == OutputStage.Conflict) return false;
+            // For an empty enumeration the handshake already distinguished
+            // transient failures from unsupported or duplicate devices. A
+            // transport exception or loss of the last writer needs one ticket.
+            if (stage != OutputStage.Enumerate && error is not OutputIOException { Problem: OutputProblem.NoDevices })
+                RetryOnScan();
+            return true;
+        }
 
         internal void Update(List<string>? matches)
         {

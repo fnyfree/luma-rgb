@@ -14,7 +14,7 @@ internal static class RoutingChecks
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddSeconds(Volatile.Read(ref Tick));
     }
 
-    internal enum PadFault { None, Missing, Busy, Corrupt, Unsupported, ColorBusy, OldQuery, Alternating }
+    internal enum PadFault { None, Missing, Busy, Corrupt, Unsupported, ColorBusy, OldQuery, Alternating, PathGap, ScanFailed }
 
     private sealed class Rig : IOutputFactory, IOutputPlanner
     {
@@ -27,6 +27,7 @@ internal static class RoutingChecks
         internal volatile string[]? ChromaPaths;
         internal volatile ChromaChecks.Port? Pad;
         internal PadFault InitialPadFailure;
+        internal bool FailEveryModel;
         internal int PadAttempts, FailAttempts;
         internal int Checked;
         internal UsbOwner Filter { get { lock (_sync) return _filter; } }
@@ -35,6 +36,8 @@ internal static class RoutingChecks
         private UsbOwner _filter;
 
         public string? Conflict(OutputKind kind) => null;
+        public bool WaitForInventory(OutputKind kind, OutputStage stage, Exception error) =>
+            _scan.WaitForInventory(kind, stage, error);
 
         public OutputPlan Plan(Preferences s, bool refresh)
         {
@@ -77,16 +80,29 @@ internal static class RoutingChecks
                 if (!_lights.TryAdd(kind, null)) Overlap = true;
                 _opens[kind] = _opens.GetValueOrDefault(kind) + 1;
             }
-            var chroma = kind == Chroma && ChromaPaths is { } paths
-                ? ChromaChecks.Connect(paths, Open, _scan) : null;
-            return Task.FromResult<ILightOutput>(new Port(this, kind, chroma));
+            try
+            {
+                ChromaOutput? chroma = null;
+                if (kind == Chroma && ChromaPaths is { } paths)
+                {
+                    if (Opens(Chroma) <= FailAttempts)
+                    {
+                        if (InitialPadFailure == PadFault.ScanFailed) throw new System.IO.IOException("Mock scan");
+                        if (InitialPadFailure == PadFault.PathGap) paths = [];
+                    }
+                    chroma = ChromaChecks.Connect(paths, Open, _scan);
+                }
+                return Task.FromResult<ILightOutput>(new Port(this, kind, chroma));
+            }
+            catch { lock (_sync) _lights.Remove(kind); throw; }
         }
 
         private ChromaChecks.Port Open(ushort id)
         {
-            if (id != 0x0C04) return new(id);
-            var fault = ++PadAttempts <= FailAttempts ? InitialPadFailure : PadFault.None;
-            if (fault == PadFault.Alternating) fault = PadAttempts % 2 == 0 ? PadFault.ColorBusy : PadFault.Busy;
+            if (id != 0x0C04 && !FailEveryModel) return new(id);
+            int attempt = id == 0x0C04 ? ++PadAttempts : Opens(Chroma);
+            var fault = attempt <= FailAttempts ? InitialPadFailure : PadFault.None;
+            if (fault == PadFault.Alternating) fault = attempt % 2 == 0 ? PadFault.ColorBusy : PadFault.Busy;
             if (fault == PadFault.Missing) throw new System.IO.IOException("Simulated device not started");
             var pad = new ChromaChecks.Port(id)
             {
@@ -349,6 +365,48 @@ internal static class RoutingChecks
         check(rig.Opens(Chroma) == 2 && rig.Opens(OutputKind.Windows) == 1 && rig.Opens(Aura) == 1 &&
             rig.Opens(Ene) == 1 && rig.Opens(Colorful) == 1 && !rig.Overlap,
             "successful replug clears retry state without reconnecting other transports");
+    }
+
+    internal static async Task NoChromaSurvivors(Action<bool, string> check, PadFault fault, bool pair)
+    {
+        var rig = Pair();
+        if (!pair) rig.ChromaPaths = [rig.ChromaPaths![1]];
+        rig.FailEveryModel = true;
+        rig.InitialPadFailure = fault;
+        rig.FailAttempts = int.MaxValue;
+        var clock = new Clock();
+        var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        var report = DeviceReport.Searching;
+        await using var router = new OutputRouter(rig, next => Volatile.Write(ref report, next), clock);
+        int allowed = fault is PadFault.Corrupt or PadFault.Unsupported ? 1 : 4;
+        async Task Frame(int step, int attempts)
+        {
+            var previous = Volatile.Read(ref report);
+            Volatile.Write(ref clock.Tick, step * 60);
+            var color = new Rgb(10, 14, (byte)(step + 2));
+            router.Send(prefs, color);
+            while (!rig.ColorIs(Colorful, color) || rig.Opens(Chroma) < attempts ||
+                step < allowed && (rig.Has(Chroma) || ReferenceEquals(previous, Volatile.Read(ref report))) ||
+                !Volatile.Read(ref report).Sources.Any(s => s.Kind == Chroma && s.State == ConnectionState.Unavailable))
+                await Task.Delay(4, limit.Token);
+        }
+        for (int step = 0; step < allowed; step++)
+            await Frame(step, step + 1);
+        // Advance far beyond the old 8 s generic retry timer. A subsequent
+        // successful forced connection fences any outstanding worker work.
+        for (int step = allowed; step < 9; step++) await Frame(step, allowed);
+        var last = Volatile.Read(ref report).Sources.Single(s => s.Kind == Chroma);
+        check(last.Fault is { RetrySeconds: 0 } && rig.Opens(Chroma) == allowed && rig.Opens(Aura) == 1 &&
+            !rig.Overlap, $"{fault}, all {(pair ? 2 : 1)} endpoints unavailable: cap includes the final failure");
+        rig.FailAttempts = allowed;
+        Volatile.Write(ref clock.Tick, 9 * 60);
+        if (pair) rig.ChromaPaths = [rig.ChromaPaths![0], rig.ChromaPaths[1] + "-new"];
+        router.Send(prefs, Rgb.Black, refresh: !pair);
+        while (!rig.All(Rgb.Black, 5)) await Task.Delay(4, limit.Token);
+        check(rig.Opens(Chroma) == allowed + 1 && !rig.Overlap && rig.Pad is { Closed: false } pad &&
+            pad.Requests[^1].AsSpan(15, 3).IndexOfAnyExcept((byte)0) == -1,
+            $"{fault} resets on {(pair ? "topology change" : "manual refresh")} and restores only the latest intent");
     }
 
     internal static async Task ChromaHotplug(Action<bool, string> check)

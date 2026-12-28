@@ -172,6 +172,7 @@ public sealed class OutputRouter : IAsyncDisposable
         try
         {
             await pause.Drained.Task.WaitAsync(cancellation).ConfigureAwait(false);
+            OutputWorker.CheckReleased(_factory);
             return pause;
         }
         catch { pause.Dispose(); throw; }

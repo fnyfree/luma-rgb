@@ -9,7 +9,7 @@ namespace Luma.Windows.Hardware;
 // one RGB value. Reading the existing configuration is the entire handshake.
 internal sealed class MysticOutput : ILightOutput
 {
-    internal interface IPort : IDisposable
+    internal interface IPort : IFeaturePort
     {
         HidShape Shape { get; }
         void ReadLayout(byte[] report);
@@ -73,8 +73,7 @@ internal sealed class MysticOutput : ILightOutput
             if (MysticProtocol.PortCount(board) == 0 || !Suitable(port.Shape)) throw Mismatch();
             var info = new byte[MysticProtocol.FeatureBytes];
             info[0] = MysticProtocol.ReadLayout;
-            port.ReadLayout(info);
-            token.ThrowIfCancellationRequested();
+            port.Transfer(info, token, static (p, data) => p.ReadLayout(data));
             return new(port, MysticProtocol.Read(board, info));
         }
         catch { port.Dispose(); throw; }
@@ -91,7 +90,7 @@ internal sealed class MysticOutput : ILightOutput
             if (_sent[i] == next) continue;
             MysticProtocol.Encode(_buffer, _ports[i], next);
             _sent[i] = null;
-            _hid.SendPixels(_buffer);
+            _hid.Transfer(_buffer, cancellation, static (p, data) => p.SendPixels(data));
             device.Command!.Completed(next);
             _sent[i] = next;
         }
@@ -123,6 +122,7 @@ internal sealed class MysticOutput : ILightOutput
                 report.AsSpan(MysticProtocol.ColorBytes).IndexOfAnyExcept((byte)0) >= 0) throw Mismatch();
             if (!HidD_SetFeature(_handle, report, report.Length)) throw new Win32Exception();
         }
+        public void CancelFeature() => HidFeature.Cancel(_handle);
         public void Dispose() => _handle.Dispose();
 
         [DllImport("hid.dll", SetLastError = true)]

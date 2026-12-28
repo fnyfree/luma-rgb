@@ -146,6 +146,93 @@ internal sealed class VirtualRig(Stream captures, OutputPlan? plan = null) : IOu
     }
 
     public bool Present() => true;
+
+    internal enum SwitchAt { WhileWaiting, Veto, BeforeExit, UnknownAtExit, Return, BriefReturn, StillHere }
+
+    // Drive the actual tray handoff with a stalled panel and a synthetic console clock.
+    // The display and all seven zones start lit so a late shutdown write is observable.
+    internal static async Task SwitchDesktop(Action<bool, string> check, SwitchAt when)
+    {
+        uint active = 1;
+        long now = 0;
+        var seat = new ConsoleSeat(1, () => active);
+        var rig = new VirtualRig(Stream.Null);
+        var panel = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var folder = Directory.CreateTempSubdirectory("Luma-Handoff-");
+        var settings = new Preferences { Power = true, OffOnExit = true, IdleEnabled = false,
+            Screen = new() { Enabled = true, Face = ScreenFace.Clock, Brightness = 85 } };
+        var session = new Session(settings, new SettingsStore(folder.FullName), rig, () => TimeSpan.Zero);
+        int prompts = 0, exits = 0;
+        Luma.Windows.App.DesktopRetirement? handoff = null;
+        handoff = new(session, () => seat.ShouldRetire(now), () => seat.Attached,
+            () => { prompts++; return panel.Task; }, () => { exits++; handoff!.BeginClose(); });
+        try
+        {
+            session.Start();
+            while (rig._panelBlack != 0 || rig._zones.Any(zone => zone.Black != 0)) await Task.Delay(5, deadline.Token);
+            var request = handoff.RetireAsync(deadline.Token);
+            check(handoff.Pending && prompts == 1 && !await handoff.RetireAsync(deadline.Token),
+                $"only one handoff can wait for the panel ({when})");
+            bool away = when is SwitchAt.WhileWaiting or SwitchAt.Veto or SwitchAt.Return or SwitchAt.BriefReturn;
+            if (away)
+            {
+                active = 2;
+                handoff.CheckDesktop();
+                now = 1499;
+                handoff.CheckDesktop();
+                check(!session.DesktopPaused, "unconfirmed console disconnect preserves the grace period");
+                now = 1500;
+                handoff.CheckDesktop();
+                check(session.DesktopPaused && prompts == 1 && !request.IsCompleted,
+                    $"confirmed console loss immediately pauses both outputs during an upgrade ({when})");
+                while (Volatile.Read(ref rig._active) != 0) await Task.Delay(5, deadline.Token);
+                active = when is SwitchAt.Return or SwitchAt.BriefReturn ? 1u : uint.MaxValue;
+                now = 2250;
+                handoff.CheckDesktop();
+                if (when == SwitchAt.BriefReturn) active = uint.MaxValue;
+            }
+            // A change after the last heartbeat still vetoes the exit blackout.
+            if (when == SwitchAt.BeforeExit) active = 2;
+            if (when == SwitchAt.UnknownAtExit) active = uint.MaxValue;
+            bool approve = when is not (SwitchAt.Veto or SwitchAt.Return or SwitchAt.BriefReturn);
+            panel.SetResult(approve);
+            bool done = await request.WaitAsync(deadline.Token);
+            check(done == approve && !handoff.Pending && exits == (approve ? 1 : 0) && prompts == 1,
+                $"handoff honors the panel decision without a second prompt ({when})");
+            if (!approve)
+            {
+                check(session.DesktopPaused == (when is SwitchAt.Veto or SwitchAt.BriefReturn),
+                    "veto resumes only an explicitly reattached console");
+                if (when == SwitchAt.BriefReturn)
+                {
+                    now += 100;
+                    handoff.CheckDesktop();
+                    check(session.DesktopPaused && rig._connections == 1,
+                        "a brief return while the panel was busy cannot resume on a now unknown console");
+                    active = 1;
+                    handoff.CheckDesktop();
+                }
+                if (when is SwitchAt.Return or SwitchAt.BriefReturn)
+                {
+                    while (Volatile.Read(ref rig._active) == 0) await Task.Delay(5, deadline.Token);
+                    check(rig._connections == 2, "return restores the display once");
+                }
+                return;
+            }
+            await session.DisposeAsync();
+            int expected = when == SwitchAt.StillHere ? 1 : 0;
+            check(rig._zones.All(zone => zone.Black == expected) && rig._panelBlack == expected && rig._active == 0,
+                $"only the attached console can send the final blackout to RGB and LCD ({when})");
+        }
+        finally
+        {
+            panel.TrySetResult(false);
+            await session.DisposeAsync();
+            folder.Delete(true);
+        }
+    }
+
     public bool Busy() => false;
     public IScreenPanel Connect(CancellationToken token)
     {

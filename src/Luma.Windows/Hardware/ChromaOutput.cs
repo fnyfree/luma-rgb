@@ -11,7 +11,7 @@ namespace Luma.Windows.Hardware;
 internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
 {
     bool ILightOutput.ReuseWriteDeadline => true;
-    internal interface IPort : IDisposable
+    internal interface IPort : IFeaturePort
     {
         HidShape Shape { get; }
         void Send(byte[] report);
@@ -80,16 +80,21 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
         {
             var eligible = new Dictionary<Model, string?>();
             var blocked = new HashSet<Model>();
+            int candidates = 0;
             foreach (string path in paths)
             {
                 token.ThrowIfCancellationRequested();
                 if (!Candidate(path) || UsbModel.Parse(path) is not { } usb ||
                     ChromaProtocol.Find(usb.Product) is not { } model) continue;
+                candidates++;
                 var shape = describe(path);
                 if (shape.Error == 0 && !Suitable(model, shape)) continue;
                 if (shape.Error != 0) blocked.Add(model);
                 if (shape.Error != 0 || !eligible.TryAdd(model, path)) eligible[model] = null;
             }
+            // A device may vanish between inventory and open, then reappear
+            // at the same path before the next inventory. Count this gap once.
+            retry |= scan != null && candidates < scan.PathCount;
             var cadence = new TransferCadence();
             foreach (var (model, path) in eligible)
             {
@@ -116,13 +121,12 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
                     }
                     byte[] request = new byte[ChromaProtocol.Bytes];
                     ChromaProtocol.Firmware(request, model);
-                    token.ThrowIfCancellationRequested();
-                    port.Send(request);
+                    port.Transfer(request, token, static (p, data) => p.Send(data));
                     for (int attempt = 0; ; attempt++)
                     {
                         await Task.Delay(5, token).ConfigureAwait(false);
                         Array.Clear(result._reply);
-                        port.Read(result._reply);
+                        port.Transfer(result._reply, token, static (p, data) => p.Read(data));
                         if (ChromaProtocol.Complete(result._reply, request)) break;
                         if (attempt >= 4)
                         {
@@ -149,6 +153,9 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
             token.ThrowIfCancellationRequested();
             result.Rebuild();
             result._retryStartup = retry;
+            // With no surviving device ApplyAsync will never run. Register
+            // transient failures now, without retrying unsupported descriptors.
+            if (result._active.Count == 0 && retry) scan?.RetryOnScan();
             if (result._active.Count == 0 && result._ignored.Count == 0)
                 throw new OutputIOException(OutputProblem.NoDevices, "未找到匹配的 Chroma 特征报告。");
             return result;
@@ -183,7 +190,7 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
             endpoint.Confirmed = null;
             try
             {
-                endpoint.Port.Send(endpoint.Packet);
+                endpoint.Port.Transfer(endpoint.Packet, cancellation, static (p, data) => p.Send(data));
                 endpoint.Pending = value;
                 pending = true;
             }
@@ -200,7 +207,7 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
                 try
                 {
                     Array.Clear(_reply);
-                    endpoint.Port.Read(_reply);
+                    endpoint.Port.Transfer(_reply, cancellation, static (p, data) => p.Read(data));
                     // Some firmware repeats the last query response. Poll
                     // without resending only for an exact, previously verified echo.
                     bool stale = endpoint.FirmwareReply is { } firmware && _reply.AsSpan().SequenceEqual(firmware);
@@ -258,6 +265,7 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
             if (reply.Length != ChromaProtocol.Bytes || reply[0] != 0) throw ChromaProtocol.Invalid();
             if (!HidD_GetFeature(_handle, reply, reply.Length)) throw new Win32Exception();
         }
+        public void CancelFeature() => HidFeature.Cancel(_handle);
         public void Dispose() => _handle.Dispose();
 
         [DllImport("hid.dll", SetLastError = true)]

@@ -16,7 +16,7 @@ internal static class ControllerChecks
         { Fields = HidFields.From(761, [(0x50, 8, 289), (0x51, 8, 726), (0xB0, 8, 760)]) };
     private static readonly OutputFactory.EnvironmentState Clear = new(false, false, false, false, false);
 
-    private sealed class MysticPort : MysticOutput.IPort
+    internal sealed class MysticPort : MysticOutput.IPort
     {
         public HidShape Shape { get; init; } = Valid;
         internal readonly List<byte[]> Writes = [];
@@ -24,6 +24,7 @@ internal static class ControllerChecks
         internal bool Closed;
         internal byte Mode = 9, Count = 120;
         internal bool Empty, BadId, Fail;
+        public void CancelFeature() { }
         public void ReadLayout(byte[] data)
         {
             if (data.Length != 761 || data[0] != 0x50 || data.AsSpan(1).IndexOfAnyExcept((byte)0) >= 0)

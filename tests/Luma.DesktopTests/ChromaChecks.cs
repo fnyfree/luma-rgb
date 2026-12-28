@@ -17,6 +17,7 @@ internal static class ChromaChecks
         public readonly List<byte[]> Requests = [];
         public bool Closed, Reject, ForeverBusy, Busy, WrongCrc, ChangedFirmware, ColorBusy, StaleQuery;
         public int Reads, OldReplies;
+        public void CancelFeature() { }
         public void Send(byte[] report)
         {
             if (Closed || !ChromaProtocol.Allowed(report, ChromaProtocol.Find(pid)!.Value))

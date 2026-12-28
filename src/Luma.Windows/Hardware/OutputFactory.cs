@@ -262,6 +262,9 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
     }
 
     public string? Conflict(OutputKind kind) => FindConflict(kind)?.Message;
+    public bool WaitForInventory(OutputKind kind, OutputStage stage, Exception error) =>
+        _chroma.WaitForInventory(kind, stage, error);
+
     public void CheckConflict(OutputKind kind)
     {
         if (FindConflict(kind) is { } conflict) throw conflict;

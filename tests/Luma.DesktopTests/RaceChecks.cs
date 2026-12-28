@@ -103,13 +103,24 @@ internal static class RaceChecks
         await Exercise("Static Chroma replug", () => RoutingChecks.StaticReplug(check, new(10, 13, 15)));
         await Exercise("Black Chroma replug", () => RoutingChecks.StaticReplug(check, Luma.Core.Rgb.Black));
         await Exercise("First Chroma handshake", () => RoutingChecks.PartialHandshake(check));
+        foreach (var fault in Enum.GetValues<RoutingChecks.PadFault>().Where(f => f != RoutingChecks.PadFault.None))
+            foreach (bool pair in new[] { false, true })
+                await Exercise($"Chroma all unavailable ({fault}, pair={pair})",
+                    () => RoutingChecks.NoChromaSurvivors(check, fault, pair));
         foreach (var fault in new[] { RoutingChecks.PadFault.Busy, RoutingChecks.PadFault.ColorBusy,
                      RoutingChecks.PadFault.OldQuery, RoutingChecks.PadFault.Alternating })
             await Exercise($"Chroma retry limit ({fault})", () => RoutingChecks.HandshakeLimit(check, fault));
         await Exercise("First firmware reply", () => { ChromaChecks.FirmwareReply(check); return Task.CompletedTask; });
+        foreach (var kind in new[] { OutputKind.Chroma, OutputKind.Mystic, OutputKind.Fusion, OutputKind.Wooting })
+            await Exercise($"Blocked {kind} feature", () => FeatureChecks.Switch(check, kind));
+        await Exercise("HID feature on exit", () => FeatureChecks.Exit(check));
+        foreach (var kind in new[] { OutputKind.Mystic, OutputKind.Wooting })
+            await Exercise($"{kind} transfer deadline", () => FeatureChecks.Deadline(check, kind));
         await Exercise("Windows ASUS handoff", () => RoutingChecks.WindowsHandoff(check));
         await Exercise("Participant marker", () => DesktopOwnershipChecks.Participant(check));
         await Exercise("Legacy peer", () => DesktopOwnershipChecks.SameDesktop(check));
+        foreach (var point in Enum.GetValues<VirtualRig.SwitchAt>())
+            await Exercise($"Handoff while switching ({point})", () => VirtualRig.SwitchDesktop(check, point));
         await Exercise("Foreign startup", () => { LoginChecks.ForeignStartup(check); return Task.CompletedTask; });
         await Exercise("Chroma replies", () => { ChromaChecks.StaleReply(check); return Task.CompletedTask; });
         await Exercise("LCD detach", () => ScreenBusChecks.LateConnect(check));
