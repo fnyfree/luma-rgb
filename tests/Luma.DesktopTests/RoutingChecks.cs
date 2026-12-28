@@ -20,6 +20,7 @@ internal static class RoutingChecks
         private readonly Dictionary<OutputKind, Rgb?> _lights = [];
         private readonly Dictionary<OutputKind, int> _opens = [];
         internal int Plans, Forced;
+        internal int ChromaWrites;
         internal volatile bool ReserveChroma;
         internal bool Overlap;
         private UsbOwner _filter;
@@ -63,6 +64,8 @@ internal static class RoutingChecks
         }
 
         internal int Opens(OutputKind kind) { lock (_sync) return _opens.GetValueOrDefault(kind); }
+        internal bool Has(OutputKind kind) { lock (_sync) return _lights.ContainsKey(kind); }
+        internal bool ColorIs(OutputKind kind, Rgb color) { lock (_sync) return _lights.GetValueOrDefault(kind) == color; }
 
         internal bool All(Rgb color, int count)
         {
@@ -76,11 +79,76 @@ internal static class RoutingChecks
             public bool IsAvailable => true;
             public ValueTask ApplyAsync(Rgb color, string[] excluded, CancellationToken cancellation)
             {
-                lock (rig._sync) rig._lights[kind] = color;
+                lock (rig._sync)
+                {
+                    if (kind == Chroma) rig.ChromaWrites++;
+                    rig._lights[kind] = color;
+                }
                 return ValueTask.CompletedTask;
             }
             public void Dispose() { lock (rig._sync) rig._lights.Remove(kind); }
         }
+    }
+
+    internal static async Task VendorHandoff(Action<bool, string> check)
+    {
+        var clock = new Clock();
+        var rig = new Rig();
+        var settings = new Preferences { DirectUsb = UsbLighting.Chroma };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var report = DeviceReport.Searching;
+        await using var router = new OutputRouter(rig, value => Volatile.Write(ref report, value), clock);
+        var first = new Rgb(10, 20, 30);
+        var next = new Rgb(11, 21, 31);
+        router.Send(settings, first, animation: new AnimationSample(Effect.Breathe, first));
+        while (!rig.All(first, 5)) await Task.Delay(5, deadline.Token);
+        rig.ReserveChroma = true;
+        // Plan recheck at 3 s, while the worker's 4 s conflict cache is still valid.
+        Volatile.Write(ref clock.Tick, 3);
+        router.Send(settings, next, animation: new AnimationSample(Effect.Breathe, next));
+        while (!rig.ColorIs(Colorful, next)) await Task.Delay(5, deadline.Token);
+        check(!rig.Has(Chroma) && rig.ChromaWrites == 1 && rig.Opens(OutputKind.Windows) == 1,
+            "a detected vendor takes over before the next RGB write without a LampArray reacquisition");
+        var paused = Volatile.Read(ref report);
+        check(paused.State == ConnectionState.Ready && paused.Sources.Count(s => s.Kind == Chroma &&
+            s.State == ConnectionState.Paused && s.Fault?.Stage == OutputStage.Conflict) == 1,
+            "mixed output keeps a single diagnostic for the paused device");
+        var breathing = new Rgb(13, 23, 33);
+        for (int i = 0; i < 20; i++)
+            router.Send(settings, breathing, animation: new AnimationSample(Effect.Breathe, breathing));
+        while (!rig.All(breathing, 4)) await Task.Delay(5, deadline.Token);
+        check(rig.ChromaWrites == 1 && rig.Opens(Colorful) == 1 && rig.Opens(Ene) == 1,
+            "the cached breathing route cannot revive the retired vendor writer");
+        rig.ReserveChroma = false;
+        Volatile.Write(ref clock.Tick, 6);
+        router.Send(settings, Rgb.Black);
+        while (!rig.All(Rgb.Black, 5)) await Task.Delay(5, deadline.Token);
+        check(rig.Opens(Chroma) == 2 && rig.ChromaWrites == 2 && rig.Opens(Ene) == 1 && !rig.Overlap,
+            "vendor exit reopens only the released writer with the latest black target");
+        while (!Volatile.Read(ref report).Sources.Any(s => s.Kind == Chroma && s.State == ConnectionState.Ready))
+            await Task.Delay(5, deadline.Token);
+        check(Volatile.Read(ref report).Sources.Count(s => s.Kind == Chroma) == 1,
+            "a resumed controller replaces its old paused status");
+        var clear = new OutputFactory.EnvironmentState(false, false, false, false, false);
+        foreach (var item in LightingPort.Independent)
+        {
+            var mask = item.Kind.ClaimedBy();
+            var blocked = clear with { OtherUsb = mask };
+            var mixed = OutputFactory.Automatic(blocked, false, true, true, extensions: mask);
+            var alone = OutputFactory.Automatic(blocked, false, false, false, extensions: mask);
+            check(!mixed.Kinds.Contains(item.Kind) && mixed.Kinds.Contains(Colorful) &&
+                mixed.Kinds.Contains(OutputKind.Windows) && mixed.LampOwners.HasFlag(mask) &&
+                alone.Kinds.Length == 0 && alone.Idle is { State: ConnectionState.Paused, Fault.RetrySeconds: 1 } &&
+                mixed.Blocked.Single().Fault?.RetrySeconds == 3,
+                $"{item.Kind} yields without dropping the Windows exclusion or masking the pause reason");
+        }
+        var vendors = clear with { MysticLight = true, SteelSeries = true, IGame = true, Fusion = true };
+        var held = OutputFactory.Automatic(vendors, false, true, true, memory: true,
+            extensions: UsbOwner.Mystic | UsbOwner.SteelExtra);
+        check(held.Kinds.SequenceEqual([OutputKind.Windows]) &&
+            held.LampOwners.HasFlag(UsbOwner.Mystic | UsbOwner.Steel | UsbOwner.SteelExtra) &&
+            !OutputFactory.Automatic(vendors, false, false, true, fusion: true, steel: true).Kinds.Contains(Fusion),
+            "simultaneous board, mouse, GPU and memory owners yield only their devices");
     }
 
     internal static async Task Run(Action<bool, string> check)

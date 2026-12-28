@@ -16,7 +16,7 @@ internal static class ChromaChecks
         public HidShape Shape { get; set; } = Valid;
         public readonly List<byte[]> Requests = [];
         public bool Closed, Reject, ForeverBusy, Busy, WrongCrc;
-        public int Reads;
+        public int Reads, OldReplies;
         public void Send(byte[] report)
         {
             if (Closed || !ChromaProtocol.Allowed(report, ChromaProtocol.Find(pid)!.Value))
@@ -28,7 +28,9 @@ internal static class ChromaChecks
         {
             if (Closed || reply.Length != 91 || reply.Any(b => b != 0)) throw new Exception("Uncleared read");
             Reads++;
-            Requests[^1].CopyTo(reply, 0);
+            var index = Requests.Count - 1;
+            if (OldReplies > 0) { index--; OldReplies--; }
+            Requests[index].CopyTo(reply, 0);
             reply[1] = (byte)(ForeverBusy || Busy ? 1 : Reject ? 3 : 2);
             Busy = false;
             if (reply[8] == 0x81)
@@ -52,6 +54,51 @@ internal static class ChromaChecks
         ChromaOutput.HandshakeAsync(paths, _ => Valid, (model, _) => open(model.Product), default).GetAwaiter().GetResult();
     private static void Send(ILightOutput output, Rgb color, params string[] muted) =>
         output.ApplyAsync(color, muted, default).AsTask().GetAwaiter().GetResult();
+
+    internal static void StaleReply(Action<bool, string> check)
+    {
+        const ushort keyboard = 0x0241;
+        var port = new Port(keyboard);
+        using var output = Connect([PathFor(keyboard, 2)], _ => port);
+        Send(output, Blue);
+        var accepted = output.Devices.Single().Command!;
+        int before = port.Reads;
+        port.OldReplies = 1;
+        Send(output, Rgb.Black);
+        check(port.Reads == before + 2 && port.Requests.Count == 3 && accepted.Read().Color == Rgb.Black,
+            "a stale blue response cannot confirm blackout, a fresh response succeeds without resending");
+        // Equal XOR checksums must not make two different RGB values interchangeable.
+        var collision = new Rgb(17, 17, 0);
+        Send(output, collision);
+        before = port.Reads;
+        port.OldReplies = 5;
+        bool failed = false;
+        try { Send(output, Rgb.Black); }
+        catch (OutputIOException e) when (e.Problem == OutputProblem.Protocol) { failed = true; }
+        check(failed && port.Reads == before + 5 && port.Requests.Count == 5 && port.Closed &&
+            port.Requests[^1][89] == port.Requests[^2][89] && accepted.Read().Color == collision,
+            "five stale replies with a matching checksum never mark the requested black as confirmed");
+        Span<byte> expected = stackalloc byte[ChromaProtocol.Bytes];
+        Span<byte> reply = stackalloc byte[ChromaProtocol.Bytes];
+        int verified = 0;
+        for (int id = 0; id <= ushort.MaxValue; id++)
+        {
+            if (ChromaProtocol.Find((ushort)id) is not { } model) continue;
+            ChromaProtocol.Static(expected, model, Rgb.Black);
+            expected.CopyTo(reply);
+            reply[1] = 2;
+            if (!ChromaProtocol.Complete(reply, expected)) throw new Exception("Fresh black echo rejected");
+            // Flip a pair of equal bits so the packet checksum still verifies.
+            reply[10] ^= 1;
+            reply[11] ^= 1;
+            if (ChromaProtocol.Complete(reply, expected)) throw new Exception("Wrong LED echo confirmed");
+            ChromaProtocol.Static(reply, model, Blue);
+            reply[1] = 2;
+            if (ChromaProtocol.Complete(reply, expected)) throw new Exception("Previous RGB confirmed");
+            verified++;
+        }
+        check(verified == 48, "all Chroma model fixtures validate both target LED and RGB, including black");
+    }
 
     internal static void Run(Action<bool, string> check)
     {

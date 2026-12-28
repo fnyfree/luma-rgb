@@ -20,6 +20,7 @@ internal static class ScreenBusChecks
         internal int FirstPixel;
         internal volatile bool ThermalActive;
         internal int ThermalRequests;
+        internal Action? DuringConnect;
 
         public MonitorSample ReadSensors(bool directCpu)
         {
@@ -40,6 +41,7 @@ internal static class ScreenBusChecks
         {
             if (!Attached || Competing) throw new IOException();
             Opens++;
+            DuringConnect?.Invoke();
             MaxActive = Math.Max(MaxActive, Interlocked.Increment(ref Active));
             return new Panel(this);
         }
@@ -63,6 +65,53 @@ internal static class ScreenBusChecks
                 Interlocked.Increment(ref bus.Writes);
             }
             public void Dispose() => Interlocked.Decrement(ref bus.Active);
+        }
+    }
+
+    internal static async Task LateConnect(Action<bool, string> check)
+    {
+        foreach (bool closing in new[] { false, true })
+        {
+            using var release = new ManualResetEventSlim();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var usb = new SimulatedBus
+            {
+                DuringConnect = () =>
+                {
+                    entered.TrySetResult();
+                    if (!release.Wait(TimeSpan.FromSeconds(6))) throw new TimeoutException();
+                }
+            };
+            var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var worker = new ScreenRuntime(r =>
+            {
+                if (!r.Connected && r.Diagnostic?.State == LogState.Preview) paused.TrySetResult();
+            }, usb);
+            var options = new ScreenSettings { Enabled = true, FollowPower = true,
+                Brightness = closing ? 0 : 80, Face = ScreenFace.Clock };
+            var request = new ScreenRequest(options, "", true, closing, false, false, 0, 0, 1);
+            worker.Update(request);
+            Task stopped;
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+                if (closing) stopped = worker.CloseAsync(false).AsTask();
+                else
+                {
+                    worker.Update(request with { AllowOutput = false });
+                    stopped = paused.Task;
+                }
+            }
+            finally { release.Set(); }
+            await stopped.WaitAsync(TimeSpan.FromSeconds(5));
+            check(usb.Opens == 1 && usb.Active == 0 && usb.Writes == 0 && worker.Frames == 0,
+                closing ? "close without blackout discards a delayed zero-brightness connection" :
+                    "desktop detach before connect returns suppresses the stale hidden blackout");
+            if (closing) continue;
+            worker.Update(request);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            while (Volatile.Read(ref usb.Writes) == 0) await Task.Delay(10, deadline.Token);
+            check(usb.Black && usb.Opens == 2 && usb.MaxActive == 1, "return to the console still sends the required black frame");
         }
     }
 

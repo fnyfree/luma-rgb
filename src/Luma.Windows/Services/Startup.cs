@@ -54,8 +54,8 @@ internal static class Startup
         if (!elevated && (mode == LoginMode.Automatic || task != LoginTask.Missing))
             throw new IOException("请先点「以管理员身份重启」，再更改自动授权的登录任务。");
         var previous = store.Run;
-        if (previous != null && !IsLumaCommand(previous))
-            throw new IOException("同名启动项与 Luma 不匹配，未修改。");
+        if (previous != null && !string.Equals(previous, Command(file), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("同名启动项属于其他程序或目录，未修改。");
 
         if (mode == LoginMode.Automatic)
         {
@@ -71,7 +71,7 @@ internal static class Startup
             try
             {
                 if (store.Task != LoginTask.Active) throw new IOException("无法确认管理员登录任务。");
-                if (previous != null) store.Run = null;
+                if (previous != null) ReplaceRun(store, previous, null);
             }
             catch
             {
@@ -81,14 +81,14 @@ internal static class Startup
         }
         else
         {
-            if (previous != next) store.Run = next;
+            if (previous != next) ReplaceRun(store, previous, next);
             try
             {
                 if (task != LoginTask.Missing) store.Remove();
             }
             catch
             {
-                if (store.Run == next && previous != next) store.Run = previous;
+                if (store.Run == next && previous != next) ReplaceRun(store, next, previous);
                 throw;
             }
         }
@@ -97,14 +97,11 @@ internal static class Startup
             throw new IOException("启动设置未生效，请重新检查。");
     }
 
-    private static bool IsLumaCommand(string value)
+    private static void ReplaceRun(ILoginStore store, string? expected, string? value)
     {
-        if (value.Length < 3 || value[0] != '"') return false;
-        int quote = value.IndexOf('"', 1);
-        if (quote < 2) return false;
-        string file = value[1..quote];
-        return Path.IsPathFullyQualified(file) && Path.GetFileName(file).Equals("Luma.exe", StringComparison.OrdinalIgnoreCase)
-            && value.Equals(Command(file), StringComparison.OrdinalIgnoreCase);
+        // Creating/verifying a scheduled task may have taken several seconds.
+        if (store.Run != expected) throw new IOException("登录启动项已变化，请重新检查。");
+        store.Run = value;
     }
 }
 
@@ -118,10 +115,12 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
     private string Name => "Luma RGB - " + _sid;
     private readonly object _service;
     private readonly object _root;
+    private readonly LoginDeadline? _deadline;
     public string Program { get; }
 
-    internal WindowsLogin()
+    internal WindowsLogin(LoginDeadline? deadline = null)
     {
+        _deadline = deadline;
         if (DesktopPackage.Installed) throw new IOException("请在 Windows 设置中管理商店版。");
         Program = Environment.ProcessPath ?? throw new IOException("找不到当前程序。");
         using var identity = WindowsIdentity.GetCurrent();
@@ -130,7 +129,9 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
         try
         {
             dynamic scheduler = _service;
+            _deadline?.Check();
             scheduler.Connect();
+            _deadline?.Check();
             _root = scheduler.GetFolder(@"\");
         }
         catch { Marshal.ReleaseComObject(_service); throw; }
@@ -148,7 +149,9 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
         }
         set
         {
+            _deadline?.Check();
             using var key = Registry.CurrentUser.CreateSubKey(Key, writable: true);
+            _deadline?.Check();
             if (value == null) key.DeleteValue(Value, throwOnMissingValue: false);
             else key.SetValue(Value, value, RegistryValueKind.String);
         }
@@ -196,8 +199,11 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
             using var identity = WindowsIdentity.GetCurrent();
             if (identity.User?.Value != _sid || !identity.Name.Contains('\\'))
                 throw new IOException("无法核对当前 Windows 账户，未修改登录任务。");
-            object result = ((dynamic)_root).RegisterTask(Name, Definition(_sid, Program, identity.Name),
-                (upgrade ? update : create) | noPrincipalAce, _sid, null, interactiveToken, Security(_sid));
+            var definition = Definition(_sid, Program, identity.Name);
+            var security = Security(_sid);
+            _deadline?.Check();
+            object result = ((dynamic)_root).RegisterTask(Name, definition,
+                (upgrade ? update : create) | noPrincipalAce, _sid, null, interactiveToken, security);
             Marshal.ReleaseComObject(result);
         }
     }
@@ -208,6 +214,7 @@ internal sealed class WindowsLogin : ILoginStore, IDisposable
     {
         if (!PawnBus.Elevated || Task is not (LoginTask.Active or LoginTask.LoginOnly or LoginTask.Disabled))
             throw new IOException("无法确认登录任务归属，未删除。");
+        _deadline?.Check();
         ((dynamic)_root).DeleteTask(Name, 0);
     }
 

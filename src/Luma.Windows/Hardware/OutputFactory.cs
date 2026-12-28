@@ -86,7 +86,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
             return OutputPlan.None("当前版本不提供内存驱动直连。");
         if (settings.Output == OutputKind.Windows)
             return new([OutputKind.Windows]) { LampFilter = VendorReservations(state, settings.PreserveMsiBoard == true) };
-        if (settings.Output != OutputKind.Auto) return new([settings.Output]);
+        if (settings.Output != OutputKind.Auto) return Available(state, [settings.Output]);
         _ramPlan = !refresh && settings.OpenRgbMemoryOnly && _sdk is { OnlyMemory: true, IsAvailable: true };
         var keepBoard = !refresh && CanRetainAura(state, _sdk);
         if (state.OpenRgb && !_ramPlan && !keepBoard) return new([OutputKind.OpenRgb]);
@@ -184,7 +184,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
                 if (gpu) sdk.Add(OutputKind.Colorful);
                 if (nvidia) sdk.Add(OutputKind.Nvidia);
             }
-            return new(sdk.ToArray());
+            return Available(state, sdk);
         }
         var targets = new List<OutputKind>();
         if (state.Lighting && !state.IdleGroup) targets.Add(OutputKind.AuraSdk);
@@ -214,7 +214,33 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
                 if (extra) reserved |= UsbOwner.SteelExtra;
             }
         }
-        return new(targets.ToArray()) { LampFilter = reserved };
+        // Compute LampArray exclusions before removing direct writers. A
+        // device ceded to another application cannot be reclaimed via Windows.
+        return Available(state, targets, reserved);
+    }
+
+    private static OutputPlan Available(EnvironmentState state, List<OutputKind> targets, UsbOwner? reserved = null)
+    {
+        List<(OutputKind Kind, DeviceBusyException Busy)>? conflicts = null;
+        for (int i = 0; i < targets.Count;)
+        {
+            var kind = targets[i];
+            if (VendorConflict(kind, state) is not { } busy) { i++; continue; }
+            targets.RemoveAt(i);
+            (conflicts ??= []).Add((kind, busy));
+        }
+        if (conflicts == null) return new(targets.ToArray()) { LampFilter = reserved };
+        int retry = targets.Count == 0 ? 1 : 3;
+        var blocked = conflicts.Select(c => new SourceStatus(c.Kind, ConnectionState.Paused, c.Busy.Message,
+            Fault: OutputFault.From(c.Busy, OutputStage.Conflict, retry))).ToArray();
+        if (targets.Count == 0)
+        {
+            var first = blocked[0];
+            var idle = new DeviceReport(ConnectionState.Paused, first.Message, [])
+                { Fault = first.Fault, Sources = blocked };
+            return new([], idle) { LampFilter = reserved };
+        }
+        return new(targets.ToArray()) { LampFilter = reserved, Blocked = blocked };
     }
 
     public string? Conflict(OutputKind kind) => FindConflict(kind)?.Message;
@@ -234,6 +260,17 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
             !(_sharingMemory && kind is (OutputKind.Aura or OutputKind.Colorful or OutputKind.Nvidia) &&
                 _sdk is { OnlyMemory: true, IsAvailable: true }))
             return new("OpenRGB 正在运行。请选择自动连接，或先退出它。", OutputProblem.OpenRgb);
+        if (kind == OutputKind.Ene && AuraSdkOutput.InUse)
+            return new("其他灯控正在使用内存，请先退出对应软件。", OutputProblem.MemoryConflict);
+        if (kind is (OutputKind.Aura or OutputKind.AuraAddressable) && AuraSdkOutput.InUse)
+            return new("正在等待 Aura SDK 释放主板灯光。", OutputProblem.Aura);
+        return VendorConflict(kind, state);
+    }
+
+    // The planner and worker must agree. Waiting for the worker's cached
+    // check alone would leave its animation queue live after a known conflict.
+    private static DeviceBusyException? VendorConflict(OutputKind kind, EnvironmentState state)
+    {
         if (kind == OutputKind.Colorful && state.IGame)
             return new("iGame Center 正在运行。退出后会自动恢复显卡灯光。", OutputProblem.IGame);
         if (kind == OutputKind.Fusion && state.Fusion)
@@ -241,10 +278,8 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         if (ExtensionConflict(kind, state) is { } conflict) return conflict;
         if (kind == OutputKind.SteelSeries && state.SteelSeries)
             return new("请先退出 SteelSeries GG 和 Engine。", OutputProblem.SteelSeries);
-        if (kind == OutputKind.Ene && MemoryConflict(state, AuraSdkOutput.InUse))
+        if (kind == OutputKind.Ene && MemoryConflict(state, false))
             return new("其他灯控正在使用内存，请先退出对应软件。", OutputProblem.MemoryConflict);
-        if (kind is (OutputKind.Aura or OutputKind.AuraAddressable) && AuraSdkOutput.InUse)
-            return new("正在等待 Aura SDK 释放主板灯光。", OutputProblem.Aura);
         if (kind is (OutputKind.Aura or OutputKind.AuraAddressable) && state.Lighting && !state.IdleGroup)
             return new("华硕灯效服务运行中。请选择自动连接或 ASUS Aura SDK。", OutputProblem.Aura);
         return null;

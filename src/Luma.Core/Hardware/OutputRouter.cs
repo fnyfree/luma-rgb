@@ -36,6 +36,9 @@ public sealed record OutputPlan(OutputKind[] Kinds, DeviceReport? Idle = null)
     // Includes devices deliberately left with vendor software. A change of
     // filter must release the old LampArray handles even if Kinds is identical.
     internal UsbOwner? LampFilter { get; init; }
+    // A conflicting transport has no writer, but its reason must remain visible
+    // alongside the devices that are still running.
+    internal SourceStatus[] Blocked { get; init; } = [];
     internal UsbOwner LampOwners
     {
         get
@@ -78,6 +81,7 @@ public sealed class OutputRouter : IAsyncDisposable
     private readonly Task _pump;
     private readonly Dictionary<OutputKind, OutputWorker> _active = [];
     private readonly Dictionary<OutputKind, DeviceReport> _reports = [];
+    private SourceStatus[] _blocked = [];
     private readonly object _sync = new();
     private readonly object _input = new();
     private Frame? _latest;
@@ -186,13 +190,14 @@ public sealed class OutputRouter : IAsyncDisposable
         var ready = _reports.Values.Where(x => x.State == ConnectionState.Ready).ToArray();
         var sources = _reports.Select(entry => new SourceStatus(entry.Key, entry.Value.State, entry.Value.Message,
             entry.Value.Devices.Count, entry.Value.Skipped.Count, entry.Value.SdkVersion, entry.Value.Fault)
-            { Activity = entry.Value.Activity }).ToArray();
+            { Activity = entry.Value.Activity }).Concat(_blocked).ToArray();
         var output = ready.Length > 0
             ? new DeviceReport(ConnectionState.Ready, string.Join("  ·  ", ready.Select(x => x.Message)),
                 ready.SelectMany(x => x.Devices).ToArray())
             : _reports.Values.FirstOrDefault(r => r.State == ConnectionState.Searching) ??
               _reports.Values.FirstOrDefault(r => r.State == ConnectionState.Paused) ??
-              _reports.Values.FirstOrDefault() ?? DeviceReport.Searching;
+              (_blocked.Length != 0 ? new DeviceReport(ConnectionState.Paused, _blocked[0].Message, []) :
+                  _reports.Values.FirstOrDefault() ?? DeviceReport.Searching);
         _publish(output with { Sources = sources, Skipped = _reports.Values.SelectMany(r => r.Skipped).ToArray(),
             Fault = null, SdkVersion = 0, Activity = null });
     }
@@ -217,6 +222,14 @@ public sealed class OutputRouter : IAsyncDisposable
             _active.ContainsKey(OutputKind.SteelSeries) && plan.Kinds.Contains(OutputKind.SteelSeries);
         if (renewWindows || renewSteel || !SameWriters(plan.Kinds))
             return ChangeWriters(plan, renewWindows, renewSteel);
+        if (!_blocked.AsSpan().SequenceEqual(plan.Blocked))
+        {
+            lock (_sync)
+            {
+                _blocked = plan.Blocked;
+                PublishCombined();
+            }
+        }
         if (_factory is IOutputPlanner planner) planner.Activate(plan);
         _lampOwners = plan.LampOwners;
         return Task.FromResult(false);
@@ -242,6 +255,7 @@ public sealed class OutputRouter : IAsyncDisposable
         }
         lock (_sync)
         {
+            _blocked = plan.Blocked;
             foreach (var key in removed) _reports.Remove(key);
             foreach (var key in added)
                 if (!removed.Contains(key)) _reports.Add(key, DeviceReport.Searching);

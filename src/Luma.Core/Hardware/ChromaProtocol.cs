@@ -88,8 +88,16 @@ internal static class ChromaProtocol
             !reply[7..9].SequenceEqual(command[7..9]) || reply[89] != Check(reply)) throw Invalid();
         if (reply[1] == 1) return false;
         if (reply[1] != 2 || reply[6] != command[6]) throw Invalid();
-        if (command[8] == 0x81 && (reply[9] is 0xFF || (reply[9] | reply[10]) == 0)) throw Invalid();
-        return true;
+        if (command[7] == 0 && command[8] == 0x81)
+        {
+            if (reply[9] is 0xFF || (reply[9] | reply[10]) == 0) throw Invalid();
+            return true;
+        }
+        if (command[7] != 0x0F || command[8] != 2 || command[6] != 9) throw Invalid();
+        // Static commands reuse the model's transaction byte. A prior reply
+        // can have both a valid checksum and the right header. Only accept
+        // the full effect, channel and RGB echo; otherwise poll without resending.
+        return reply[9..18].SequenceEqual(command[9..18]);
     }
 
     internal static OutputIOException Invalid() =>

@@ -228,7 +228,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                 try
                 {
                     _stage = LogArea.Display;
-                    int interval = Process(request, now, out bool playing);
+                    int interval = Process(pending, now, out bool playing);
                     var remaining = TimeSpan.FromMilliseconds(interval) - Stopwatch.GetElapsedTime(started);
                     delay = Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds));
                     if (playing && _panel != null && remaining > TimeSpan.Zero)
@@ -272,7 +272,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         finally
         {
             motion?.Dispose();
-            if (_blackOnExit && _panel != null)
+            if (_blackOnExit && _panel != null && _pending?.Value.AllowOutput == true)
             {
                 try { if (!_bus.Busy()) SendBlack(); }
                 catch (Exception) { }
@@ -285,9 +285,12 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         }
     }
 
-    private int Process(in ScreenRequest request, long now, out bool playing)
+    private bool Current(Published request) => !_closing && ReferenceEquals(request, _pending);
+
+    private int Process(Published pending, long now, out bool playing)
     {
         playing = false;
+        ref readonly var request = ref pending.Value;
         var opt = request.Options;
         if (_failedMedia is { } failed &&
             (failed.Face != opt.Face || failed.ClipHash != opt.ClipHash || failed.ImageHash != opt.ImageHash))
@@ -317,9 +320,10 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _other = _bus.Busy();
             _nextConflict = now + 1000;
         }
+        if (!Current(pending)) return 1;
         if (_panel != null && (!wants || _other))
         {
-            if (!opt.Enabled && request.AllowOutput && !_other) SendBlack();
+            if (!opt.Enabled && request.AllowOutput && !_other) SendBlack(pending);
             ReleasePanel();
         }
         if (wants && _found && !_other && _panel == null && now >= _nextTry)
@@ -330,6 +334,9 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             var size = TrccPanel.Canvas(_format, 0);
             _panelLabel = $"已连接  ·  {size.Width} × {size.Height}  ·  PM {_panel.Model}";
             _error = null;
+            // A blocking handshake may have outlived the desktop. Let the
+            // latest request decide whether to keep or release this panel.
+            if (!Current(pending)) return 1;
         }
 
         bool black = opt.Brightness == 0 || (opt.FollowPower && !request.LightsOn);
@@ -357,7 +364,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                 delay = _refresh.HoldBlackout(now, _panel.LastTransfer, _brightness != 0);
                 if (delay == 0)
                 {
-                    SendBlack();
+                    if (!SendBlack(pending)) return 1;
                     delay = ScreenRefresh.StaticInterval(_panel.LastTransfer);
                 }
             }
@@ -441,7 +448,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _preview = null;
             _failedMedia = null;
             _brightness = -1;
-            if (_closing || request != _pending!.Value) return 1;
+            if (!Current(pending)) return 1;
             playing = true;
             byte model = _panel.Model;
             int hold = _refresh.HoldMilliseconds(now, model, true, _loop.LastSent != index);
@@ -486,7 +493,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         }
 
         // Never show a stale image after the user switches off or changes the source during import.
-        if (_closing || request != _pending!.Value) return 1;
+        if (!Current(pending)) return 1;
         playing = opt.Face == ScreenFace.Motion && !ended && !request.Paused;
         int interval = playing ? ScreenRefresh.PlaybackPoll : 500;
         if (_panel != null)
@@ -499,7 +506,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
                     exact: brightness == 0 || packetOnly);
                 _brightness = brightness;
                 // JPEG encoding can outlive an incoming power or media edit.
-                if (_closing || request != _pending!.Value)
+                if (!Current(pending))
                 {
                     _brightness = -1;
                     return 1;
@@ -559,7 +566,8 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         _notify(_reported);
     }
 
-    private void SendBlack()
+    // Only the explicit shutdown blackout is independent of the render request.
+    private bool SendBlack(Published? pending = null)
     {
         bool repeated = _brightness == 0 && _frame != null;
         if (!repeated)
@@ -568,7 +576,13 @@ internal sealed class ScreenRuntime : IAsyncDisposable
             _frameLength = _frame.Length;
             _brightness = 0;
         }
+        if (pending != null && !Current(pending))
+        {
+            _brightness = -1;
+            return false;
+        }
         if (_panel != null) Transfer(_panel, _frame.AsSpan(0, _frameLength), repeated);
+        return true;
     }
 
     private void Transfer(IScreenPanel panel, ReadOnlySpan<byte> packet, bool repeated)

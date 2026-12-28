@@ -573,6 +573,7 @@ internal static class Checks
         Task.Run(() => HandoffChecks.Run(Require)).GetAwaiter().GetResult();
         Task.Run(() => DesktopOwnershipChecks.Run(Require)).GetAwaiter().GetResult();
         Task.Run(() => LoginChecks.Run(Require)).GetAwaiter().GetResult();
+        Task.Run(() => RaceChecks.Run(Require)).GetAwaiter().GetResult();
         AuraChecks.Run(Require).GetAwaiter().GetResult();
         Performance.ExitDuringConnection(Require);
         Performance.TrayAnimation(Require);
@@ -759,11 +760,7 @@ internal static class Checks
             Require(!Find<Button>(window.ActivePage, "以管理员身份重启").IsEnabled &&
                 !Find<ComboBox>(window.ActivePage, "登录启动权限").IsEnabled,
                 "preview cannot elevate or select a privileged login mode");
-            model.UpdatingLogin = true;
-            Require(model.KeepPanel && !model.CanRetire && !model.SaveForHandoff(),
-                "pending login changes keep the panel alive and prevent a competing handoff");
-            model.UpdatingLogin = false;
-            Require(!model.KeepPanel && model.CanRetire, "finished login changes release the panel");
+            LoginChecks.PendingSession(model, Require);
             using var tray = new Tray(model, () => { }, () => { }, visible: false);
             tray.BuildMenu();
             model.TogglePower();

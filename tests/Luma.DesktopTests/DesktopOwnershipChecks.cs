@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Luma.Core;
 using Luma.Core.Hardware;
 using Luma.Windows.Hardware;
@@ -82,6 +84,52 @@ internal static class DesktopOwnershipChecks
         if (child.ExitCode != 0 || await next.EnterAsync(LaunchIntent.Normal, true, () => false, Manual, 0) != null ||
             !next.CanStart) throw new Exception("Stale lease after process exit");
         Console.WriteLine("PASS  real test processes block simultaneous ownership and recover after exit without Dispose");
+    }
+
+    internal static async Task Participant(Action<bool, string> check)
+    {
+        string key = "Luma-Test-" + Guid.NewGuid().ToString("N");
+        string name = @"Global\" + key + "-marker";
+        string machine = @"Global\" + key + "-hardware";
+        var auth = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+        using (var marker = DesktopOwnership.MarkParticipant(name) ?? throw new IOException("No test marker"))
+        {
+            var rules = marker.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .Cast<EventWaitHandleAccessRule>().ToArray();
+            check(rules.Any(r => r.IdentityReference.Equals(auth) && r.AccessControlType == AccessControlType.Allow &&
+                r.EventWaitHandleRights == EventWaitHandleRights.Synchronize),
+                "a preview marker grants other authenticated accounts only synchronization rights");
+        }
+        check(!DesktopOwnership.Participating(name), "a missing participant stays unverified");
+        using (var collision = new Semaphore(0, 1, name))
+            check(!DesktopOwnership.Participating(name) && DesktopOwnership.MarkParticipant(name) == null,
+                "a wrong-type marker cannot verify a foreign process");
+        var noSync = new EventWaitHandleSecurity();
+        noSync.SetAccessRuleProtection(true, false);
+        noSync.AddAccessRule(new(auth, EventWaitHandleRights.ReadPermissions, AccessControlType.Allow));
+        using (var denied = EventWaitHandleAcl.Create(false, EventResetMode.ManualReset, name, out _, noSync))
+            check(!DesktopOwnership.Participating(name), "access denial remains an unverified participant");
+        // Reproduce the access a different signed-in account gets. This test
+        // event allows SYNCHRONIZE but not the default MODIFY_STATE access.
+        var restricted = new EventWaitHandleSecurity();
+        restricted.SetAccessRuleProtection(true, false);
+        restricted.AddAccessRule(new(auth, EventWaitHandleRights.Synchronize, AccessControlType.Allow));
+        using var preview = EventWaitHandleAcl.Create(false, EventResetMode.ManualReset, name, out bool fresh, restricted);
+        bool writable;
+        try
+        {
+            writable = EventWaitHandleAcl.TryOpenExisting(name, EventWaitHandleRights.Modify, out var edit);
+            edit?.Dispose();
+        }
+        catch (UnauthorizedAccessException) { writable = false; }
+        check(fresh && !writable && DesktopOwnership.Participating(name),
+            "a synchronize-only preview can be identified without opening it for modification");
+        using var console = new DesktopOwnership(key + "-console", File, false, false, new(3, () => 3),
+            machine, () => !DesktopOwnership.Participating(name));
+        using var rival = new DesktopOwnership(key + "-rival", File, true, false, new(5, () => 5), machine);
+        check(await console.EnterAsync(LaunchIntent.Normal, true, () => false, Manual, 0) == null &&
+            console.OwnsHardware && await rival.EnterAsync(LaunchIntent.Normal, true, () => false, Manual, 0)
+                == Handoff.HardwareBusy, "a cross-account preview never blocks the sole local hardware lease or grants a second one");
     }
 
     internal static async Task Run(Action<bool, string> check)

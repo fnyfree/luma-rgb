@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 namespace Luma.Windows.Services;
 
@@ -66,11 +68,43 @@ internal sealed class DesktopOwnership(string owner, string file, bool elevated,
     // an empty machine lease is safe while one still runs on another desktop.
     // A presence marker also keeps an isolated preview or view in this build
     // from being mistaken for a legacy tray. It grants no right to start.
-    internal static EventWaitHandle? MarkProcess()
+    internal static EventWaitHandle? MarkProcess() => MarkParticipant(Participant(Environment.ProcessId));
+
+    internal static EventWaitHandle? MarkParticipant(string name)
     {
-        try { return new(false, EventResetMode.ManualReset, Participant(Environment.ProcessId)); }
-        catch (Exception e) when (e is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException)
+        try
+        {
+            // Only the version marker crosses accounts. Neither the hardware
+            // lease nor any command, activation or handoff channel uses this ACL.
+            using var identity = WindowsIdentity.GetCurrent();
+            if (identity.User is not { } user) return null;
+            var security = new EventWaitHandleSecurity();
+            security.SetAccessRuleProtection(true, false);
+            security.AddAccessRule(new(user, EventWaitHandleRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                EventWaitHandleRights.Synchronize, AccessControlType.Allow));
+            var marker = EventWaitHandleAcl.Create(false, EventResetMode.ManualReset, name, out bool created, security);
+            if (created) return marker;
+            marker.Dispose();
+            return null;
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException
+            or System.Security.SecurityException or System.ComponentModel.Win32Exception)
         { return null; }
+    }
+
+    internal static bool Participating(string name)
+    {
+        try
+        {
+            if (!EventWaitHandleAcl.TryOpenExisting(name, EventWaitHandleRights.Synchronize, out var marker))
+                return false;
+            marker.Dispose();
+            return true;
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException
+            or System.Security.SecurityException or System.ComponentModel.Win32Exception)
+        { return false; }
     }
 
     internal static bool HasLegacyDesktop()
@@ -84,8 +118,7 @@ internal sealed class DesktopOwnership(string owner, string file, bool elevated,
                 try
                 {
                     if (other.Id == self.Id || other.SessionId == self.SessionId) continue;
-                    if (!EventWaitHandle.TryOpenExisting(Participant(other.Id), out var marker)) return true;
-                    marker.Dispose();
+                    if (!Participating(Participant(other.Id))) return true;
                 }
                 catch (InvalidOperationException) { /* process already gone */ }
                 catch (Exception e) when (e is UnauthorizedAccessException or IOException or

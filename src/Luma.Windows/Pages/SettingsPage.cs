@@ -105,26 +105,14 @@ internal sealed class SettingsPage : UserControl, IPage
         if (_saving || Model.IsPackaged || Model.IsPreviewSession ||
             !string.Equals(Path.GetFileName(Environment.ProcessPath), "Luma.exe", StringComparison.OrdinalIgnoreCase)) return;
         _saving = true;
-        Model.UpdatingLogin = change.HasValue;
         _loaded = false;
         _loginError = null;
         try
         {
+            var login = Model.Login.ReadAsync(change, PawnBus.Elevated,
+                static limit => new WindowsLogin(limit), TimeSpan.FromSeconds(4));
             Refresh();
-            (_login, _loginError) = await Task.Run(() =>
-            {
-                using var store = new WindowsLogin();
-                string? error = null;
-                try
-                {
-                    if (change is { } mode) Startup.Change(store, mode, PawnBus.Elevated);
-                }
-                catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
-                {
-                    error = e is IOException ? e.Message : "修改登录启动失败，请检查权限后重试。";
-                }
-                return (Startup.Read(store), error);
-            });
+            (_login, _loginError) = await login;
             _loaded = true;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -133,7 +121,6 @@ internal sealed class SettingsPage : UserControl, IPage
         }
         finally
         {
-            Model.UpdatingLogin = false;
             _saving = false;
             if (IsLoaded) Refresh();
         }

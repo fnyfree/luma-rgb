@@ -22,6 +22,16 @@ internal static class Program
     {
         try
         {
+            if (args.Any(a => a.StartsWith("--virtual-races", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (args is not ["--virtual-races"]) throw new ArgumentException("Run --virtual-races alone.");
+                RaceChecks.Run((ok, title) =>
+                {
+                    if (!ok) throw new Exception(title);
+                    Console.WriteLine("PASS  " + title);
+                }).GetAwaiter().GetResult();
+                return 0;
+            }
             if (args.Any(a => a.StartsWith("--virtual-handoffs", StringComparison.OrdinalIgnoreCase)))
             {
                 if (args is not ["--virtual-handoffs"]) throw new ArgumentException("Run --virtual-handoffs alone.");
