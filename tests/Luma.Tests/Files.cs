@@ -42,6 +42,41 @@ internal static class Files
             True(recovered.Notice?.Contains("WLED") == true && !recovered.Settings.Power &&
                 recovered.Settings.WledAddress == null);
         }));
+        test("Recovery preserves wiring without reinstating revoked direct USB or CPU access", () => WithTemp(folder =>
+        {
+            var store = new SettingsStore(folder);
+            var former = new Preferences
+            {
+                Power = false, DirectUsb = UsbLighting.Mystic | UsbLighting.UniHub | UsbLighting.Corsair,
+                UniFans = new(2, 0, 1, 0), CorsairLeds = 31, Screen = new() { Enabled = true, DirectCpu = true },
+                WledAddress = "192.168.2.17"
+            };
+            store.Save(former);
+            store.Save(former with { DirectUsb = UsbLighting.None, PreserveMsiBoard = true,
+                Screen = former.Screen with { DirectCpu = false }, WledAddress = null });
+            File.WriteAllText(store.FilePath, "{");
+            var loaded = new SettingsStore(folder).Load();
+            var safe = loaded.Settings.Validate();
+            True(safe.DirectUsb == UsbLighting.None && !safe.Screen.DirectCpu && safe.WledAddress == null);
+            True(safe.PreserveMsiBoard == true && !safe.Power && safe.Screen.Enabled);
+            True(safe.UniFans == former.UniFans && safe.CorsairLeds == former.CorsairLeds);
+            True(loaded.Notice?.Contains("USB") == true && loaded.Notice.Contains("CPU") &&
+                loaded.Notice.Contains("WLED"));
+        }));
+        test("A damaged primary tied for newest cannot reactivate the LAN sender from another directory", () => WithTemp(folder =>
+        {
+            WithTemp(fallback =>
+            {
+                var primary = new SettingsStore(folder);
+                var other = new SettingsStore(fallback);
+                other.Save(new Preferences { Power = false, WledAddress = "192.168.4.71" });
+                File.WriteAllText(primary.FilePath, "{");
+                File.SetLastWriteTimeUtc(primary.FilePath, File.GetLastWriteTimeUtc(other.FilePath));
+                var loaded = new SettingsStore(folder, fallback).Load();
+                True(loaded.Settings.WledAddress == null && !loaded.Settings.Power &&
+                    loaded.Notice?.Contains("WLED") == true);
+            });
+        }));
         test("All shipped examples parse and round-trip in the native format", () =>
         {
             var root = Path.Combine(AppContext.BaseDirectory, "examples");
