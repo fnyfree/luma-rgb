@@ -20,7 +20,8 @@ public sealed partial class App
     private Tray? _tray;
     private MainWindow? _window;
     private PanelHost? _panels;
-    private FileStream? _panelImage;
+    private PanelStartup? _panelStartup;
+    private bool _showPending;
     private PanelClient? _view;
     private DesktopOwnership? _ownership;
     private bool _exiting, _retiring;
@@ -93,10 +94,6 @@ public sealed partial class App
             _tray = new Tray(_session, ShowWindow, ExitApp);
             _tray.Unavailable += TrayUnavailable;
         }
-        if (!_preview && PanelHost.CanLaunch(Environment.ProcessPath, PawnBus.Elevated, out _panelImage))
-            _panels = new PanelHost(_session, _tray!.NotifyMinimized, ExitApp, LocalFallback,
-                // Judged again before every view, not only here: the tray may run for days.
-                token => PanelHost.RemainsLaunchable(Environment.ProcessPath, PawnBus.Elevated, token));
         _retire.Tick += (_, _) => ReleaseHiddenPanel();
         if (!_ownership!.CanStart)
         {
@@ -109,7 +106,23 @@ public sealed partial class App
         }), RequestRetirementAsync);
         if (!_preview) _session.CheckDesktop += CheckDesktop;
         _session.Start(foreground: !silent);
-        if (!silent || _preview || _notice != null) DisplayPanel();
+        if (!_preview)
+        {
+            // Only the choice of panel waits for the image. The tray, handoff and
+            // hardware are already running, including during a silent start.
+            _panelStartup = new PanelStartup(token =>
+            {
+                bool allowed = PanelHost.CanLaunch(Environment.ProcessPath, PawnBus.Elevated, out var pin, token);
+                return (allowed, pin);
+            }, PanelHost.VerdictMilliseconds);
+            bool allowed = await _panelStartup.WaitAsync();
+            if (_exiting) return;
+            if (allowed)
+                _panels = new PanelHost(_session, _tray!.NotifyMinimized, ExitApp, LocalFallback,
+                    token => PanelHost.RemainsLaunchable(Environment.ProcessPath, PawnBus.Elevated, token));
+            else ReleasePanelImage();
+        }
+        if (!silent || _preview || _notice != null || _showPending) DisplayPanel();
     }
 
     private async Task<bool> RequestRetirementAsync()
@@ -226,6 +239,8 @@ public sealed partial class App
     private void DisplayPanel()
     {
         if (_exiting || _session == null) return;
+        // Coalesce activations until startup has selected one kind of window.
+        if (_panelStartup != null && _panels == null) { _showPending = true; return; }
         if (_panels != null)
         {
             _panels.Show(_notice);
@@ -279,11 +294,16 @@ public sealed partial class App
         }
     }
 
+    private void ReleasePanelImage()
+    {
+        _panelStartup?.Dispose();
+        _panelStartup = null;
+    }
+
     private void LocalFallback()
     {
         _panels = null;
-        _panelImage?.Dispose();
-        _panelImage = null;
+        ReleasePanelImage();
         _notice = "独立窗口暂不可用，已切换到单进程显示。";
         DisplayPanel();
     }
@@ -377,6 +397,7 @@ public sealed partial class App
         _exiting = true;
         _ownership?.BeginClose();
         _retire.Stop();
+        if (_panels == null) ReleasePanelImage();
         _tray?.Dispose();
         _tray = null;
         _window?.ClosePanel();
@@ -397,7 +418,7 @@ public sealed partial class App
 
     private void Cleanup()
     {
-        _panelImage?.Dispose();
+        ReleasePanelImage();
         _tray?.Dispose();
         _session?.Flush();
         _ownership?.HoldThroughExit();

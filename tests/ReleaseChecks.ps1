@@ -114,6 +114,26 @@ try {
     Assert-Rejected { & $release -Mode Plan } 'Missing download link'
     [File]::WriteAllText($notesFile, "# Luma RGB 1.3.0 · 测试`n`n<!--`n$listed`n-->`n`n测试发布")
     Assert-Rejected { & $release -Mode Plan } 'Missing download link'
+    # Keep seven working links. Only a link in the body can supply the eighth.
+    $seven = (& $page ($assets -cne 'EXECUTABLES.sha256')) + "`n`n"
+    $exe = 'https://github.com/fnyfree/luma-rgb/releases/download/v1.3.0/EXECUTABLES.sha256'
+    $definition = "[exe]: $exe"
+    foreach ($hidden in $definition, "~~~`n$exe`n~~~", "    $exe", "``$exe``", "![image]($exe)",
+            "[$exe](https://example.com)", "[]($exe)", "[ ]($exe)", "[<!--hidden-->]($exe)") {
+        [File]::WriteAllText($notesFile, $seven + $hidden)
+        foreach ($mode in 'Plan', 'Check', 'Publish') {
+            Assert-Rejected { & $release -Mode $mode } 'Missing download link for EXECUTABLES.sha256'
+        }
+    }
+    foreach ($visible in "[清单]($exe)", "[**清单**]($exe)", "[清单][exe]`n`n$definition", "<$exe>") {
+        [File]::WriteAllText($notesFile, $seven + $visible)
+        Assert-Plan 'true'
+    }
+    $old = $definition.Replace('v1.3.0', 'v1.2.9')
+    [File]::WriteAllText($notesFile, (& $page) + "`n`n$old")
+    Assert-Plan 'true'
+    [File]::WriteAllText($notesFile, (& $page) + "`n`n[过期清单][exe]`n`n$old")
+    Assert-Rejected { & $release -Mode Plan } 'Outdated download'
     [File]::WriteAllText($notesFile, (& $page) +
         ' https://github.com/fnyfree/luma-rgb/releases/download/v1.2.9/SHA256SUMS.txt')
     Assert-Rejected { & $release -Mode Plan } 'Outdated download'
@@ -144,6 +164,9 @@ try {
     [File]::WriteAllLines($manifest, [string[]]($sums -replace '^[a-f0-9]{64}', ('0' * 64)))
     Assert-Rejected { & $release -Mode Publish } 'Archive checksum mismatch'
     [File]::WriteAllLines($manifest, [string[]]$sums)
+    [File]::WriteAllLines((Join-Path $dist 'EXECUTABLES.sha256'), [string[]]($programs -replace $hash, ('0' * 64)))
+    Assert-Rejected { & $release -Mode Check } 'Wrong executable'
+    [File]::WriteAllLines((Join-Path $dist 'EXECUTABLES.sha256'), [string[]]$programs)
     $mock.refs = @(@{ref = 'refs/tags/v1.3.0'; object = @{sha = 'b' * 40}})
     Assert-Rejected { & $release -Mode Publish } 'points elsewhere'
     $mock.refs = @()

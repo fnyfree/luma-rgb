@@ -459,6 +459,53 @@ internal static class PanelChecks
         finally { area.Delete(true); }
     }
 
+    // The tray's first check owns a real file handle, even if Open returns
+    // after exit or after the decision to stay in-process.
+    internal static async Task Startup()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            using var pin = File.OpenRead(path);
+            using (var startup = new PanelStartup(_ => (true, pin), 3000))
+            {
+                if (!await startup.WaitAsync() || !pin.CanRead)
+                    throw new Exception("Startup did not keep the verified image open.");
+            }
+            if (pin.CanRead) throw new Exception("The owner did not release its image.");
+
+            foreach (bool exiting in new[] { true, false })
+            {
+                using var gate = new ManualResetEventSlim();
+                var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var opened = new TaskCompletionSource<FileStream>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var startup = new PanelStartup(token =>
+                {
+                    entered.SetResult(token);
+                    if (!gate.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                    var late = File.OpenRead(path);
+                    opened.SetResult(late);
+                    return (true, late);
+                }, exiting ? 10000 : 1000);
+                try
+                {
+                    var wait = startup.WaitAsync();
+                    var token = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    if (exiting) startup.Dispose();
+                    if (await wait.WaitAsync(TimeSpan.FromSeconds(4)) || !token.IsCancellationRequested)
+                        throw new Exception("Startup accepted an abandoned image check.");
+                    startup.Dispose();
+                    gate.Set();
+                    using var late = await opened.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    if (!SpinWait.SpinUntil(() => !late.CanRead, TimeSpan.FromSeconds(3)))
+                        throw new Exception("A late startup check leaked its image handle.");
+                }
+                finally { gate.Set(); }
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
     // The location is judged again before every view. A folder or a library that is no
     // longer protected, and permissions that cannot be read at all, keep the view
     // in-process: every verdict after the first starts nothing.
