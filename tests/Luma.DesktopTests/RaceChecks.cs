@@ -99,6 +99,10 @@ internal static class RaceChecks
         await Exercise("Manual SDK conflict", () => RoutingChecks.ManualHandoff(check));
         await Exercise("Mixed boards", () => { RoutingChecks.MixedBoards(check); return Task.CompletedTask; });
         await Exercise("Chroma hotplug", () => RoutingChecks.ChromaHotplug(check));
+        foreach (bool withPad in new[] { false, true })
+            await Exercise($"Transient Chroma duplicate (pad={withPad})", () => RoutingChecks.TransientDuplicate(check, withPad));
+        foreach (bool sameModel in new[] { false, true })
+            await Exercise($"Equal-count Chroma swap (sameModel={sameModel})", () => RoutingChecks.ChromaPathSwap(check, sameModel));
         await Exercise("HID inventory", () => { RoutingChecks.HidInventory(check); return Task.CompletedTask; });
         foreach (bool survivor in new[] { false, true })
             await Exercise($"Chroma planner scan (survivor={survivor})", () => RoutingChecks.ChromaInventoryFailure(check, survivor));

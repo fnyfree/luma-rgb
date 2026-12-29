@@ -49,7 +49,8 @@ internal static class LightingPort
         return allowed;
     }
 
-    // The router owns this snapshot. Only Chroma's retry state is shared with its writer.
+    // The router owns inventory. The Chroma writer reads its published path
+    // snapshot and shares the retry budget with the router.
     internal sealed class HidInventory
     {
         internal ChromaScan Chroma { get; } = new();
@@ -92,7 +93,7 @@ internal static class LightingPort
     // whether the set of eligible collections changed since the last scan.
     internal sealed class ChromaScan
     {
-        private string[] _paths = [];
+        private volatile string[] _paths = [];
         private int _lost, _retries;
         internal long Revision { get; private set; }
         internal int PathCount => _paths.Length;
@@ -117,14 +118,26 @@ internal static class LightingPort
             return true;
         }
 
+        internal bool DiffersFromInventory(List<string>? candidates)
+        {
+            var snapshot = _paths;
+            return snapshot.Length != 0 && !SortAndMatch(candidates, snapshot);
+        }
+
+        // Sort only the caller's local list, never the shared snapshot.
+        private static bool SortAndMatch(List<string>? matches, string[] snapshot)
+        {
+            if (matches == null) return snapshot.Length == 0;
+            matches.Sort(StringComparer.OrdinalIgnoreCase);
+            return snapshot.SequenceEqual(matches, StringComparer.OrdinalIgnoreCase);
+        }
+
         internal void Update(List<string>? matches)
         {
             bool retry = Interlocked.Exchange(ref _lost, 0) != 0;
-            if (matches == null && _paths.Length == 0) return;
-            matches?.Sort(StringComparer.OrdinalIgnoreCase);
-            if (matches != null && _paths.SequenceEqual(matches, StringComparer.OrdinalIgnoreCase))
+            if (SortAndMatch(matches, _paths))
             {
-                if (!retry) return;
+                if (!retry || matches == null) return;
             }
             else
             {

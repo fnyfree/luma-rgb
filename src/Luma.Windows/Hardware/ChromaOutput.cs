@@ -75,26 +75,25 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
         Func<Model, string, IPort> open, CancellationToken token, LightingPort.ChromaScan? scan = null)
     {
         var result = new ChromaOutput(scan);
-        bool retry = false;
         try
         {
             var eligible = new Dictionary<Model, string?>();
             var blocked = new HashSet<Model>();
-            int candidates = 0;
+            List<string>? candidates = null;
             foreach (string path in paths)
             {
                 token.ThrowIfCancellationRequested();
                 if (!Candidate(path) || UsbModel.Parse(path) is not { } usb ||
                     ChromaProtocol.Find(usb.Product) is not { } model) continue;
-                candidates++;
+                if (scan != null) (candidates ??= []).Add(path);
                 var shape = describe(path);
                 if (shape.Error == 0 && !Suitable(model, shape)) continue;
                 if (shape.Error != 0) blocked.Add(model);
                 if (shape.Error != 0 || !eligible.TryAdd(model, path)) eligible[model] = null;
             }
-            // A device may vanish between inventory and open, then reappear
-            // at the same path before the next inventory. Count this gap once.
-            retry |= scan != null && candidates < scan.PathCount;
+            // A duplicate may exist only during the handshake, even replacing
+            // another path. Include candidates skipped by shape or model above.
+            bool retry = scan?.DiffersFromInventory(candidates) == true;
             var cadence = new TransferCadence();
             foreach (var (model, path) in eligible)
             {

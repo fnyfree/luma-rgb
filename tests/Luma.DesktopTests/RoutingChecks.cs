@@ -24,8 +24,8 @@ internal static class RoutingChecks
         internal int Plans, Forced, Activated;
         internal int ChromaWrites, Writes;
         internal volatile bool ReserveChroma, SdkRunning, AsusService, AsusIdle;
-        internal volatile string[]? ChromaPaths;
-        internal volatile ChromaChecks.Port? Pad;
+        internal volatile string[]? ChromaPaths, HandshakePaths;
+        internal volatile ChromaChecks.Port? Pad, Keyboard;
         internal PadFault InitialPadFailure;
         internal bool FailEveryModel;
         internal int PadAttempts, FailAttempts;
@@ -85,7 +85,7 @@ internal static class RoutingChecks
             try
             {
                 ChromaOutput? chroma = null;
-                if (kind == Chroma && ChromaPaths is { } paths)
+                if (kind == Chroma && (HandshakePaths ?? ChromaPaths) is { } paths)
                 {
                     if (Opens(Chroma) <= FailAttempts)
                     {
@@ -101,6 +101,7 @@ internal static class RoutingChecks
 
         private ChromaChecks.Port Open(ushort id)
         {
+            if (id == 0x0241 && !FailEveryModel) return Keyboard = new(id);
             if (id != 0x0C04 && !FailEveryModel) return new(id);
             int attempt = id == 0x0C04 ? ++PadAttempts : Opens(Chroma);
             var fault = attempt <= FailAttempts ? InitialPadFailure : PadFault.None;
@@ -527,6 +528,76 @@ internal static class RoutingChecks
             "failed HID inventory still yields to vendor control without letting Windows take over");
     }
 
+    internal static async Task TransientDuplicate(Action<bool, string> check, bool withPad)
+    {
+        var rig = Pair();
+        var key = rig.ChromaPaths![0];
+        if (!withPad) rig.ChromaPaths = [key];
+        // B is absent from both inventories. Only the opening handshake sees A and B.
+        rig.HandshakePaths = [.. rig.ChromaPaths, key + "-second"];
+        var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+        var clock = new Clock();
+        var report = DeviceReport.Searching;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await using var router = new OutputRouter(rig, r => Volatile.Write(ref report, r), clock);
+        var first = new Rgb(11, 13, 27);
+        router.Send(prefs, first);
+        while (!rig.ColorIs(Colorful, first) ||
+            !Volatile.Read(ref report).Skipped.Any(s => s.Cause == SkipCause.DuplicateModel))
+            await Task.Delay(5, limit.Token);
+        check(rig.Keyboard == null && rig.Opens(Chroma) == 1 && rig.Has(Chroma) == withPad &&
+            (!withPad || rig.ColorIs(Chroma, first)), $"transient duplicate skips both keyboards (pad={withPad})");
+
+        rig.HandshakePaths = null;
+        var latest = withPad ? Rgb.Black : new Rgb(91, 37, 12);
+        Volatile.Write(ref clock.Tick, 60);
+        router.Send(prefs, latest);
+        // An independent writer reaching this frame fences the router's inventory decision.
+        while (!rig.ColorIs(Colorful, latest)) await Task.Delay(5, limit.Token);
+        check(!Volatile.Read(ref report).Skipped.Any(s => s.Cause == SkipCause.DuplicateModel),
+            $"transient duplicate retires the stale skip on the next inventory (pad={withPad})");
+        while (!rig.All(latest, 5)) await Task.Delay(5, limit.Token);
+        check(rig.Keyboard is { Closed: false } keyboard && keyboard.Requests.Count == 2 &&
+            keyboard.Requests[1].AsSpan(15, 3).SequenceEqual(new byte[] { latest.R, latest.G, latest.B }) &&
+            rig.Opens(Chroma) == 2 && !rig.Overlap,
+            $"transient duplicate restores only the latest target (pad={withPad})");
+
+        Volatile.Write(ref clock.Tick, 120);
+        var next = new Rgb(75, 44, 53);
+        router.Send(prefs, next);
+        while (!rig.All(next, 5)) await Task.Delay(5, limit.Token);
+        check(rig.Opens(Chroma) == 2 && rig.Opens(OutputKind.Windows) == 1 && rig.Opens(Aura) == 1 &&
+            rig.Opens(Colorful) == 1 && rig.Opens(Ene) == 1 && !rig.Overlap,
+            $"transient duplicate recovery settles without restarting other writers (pad={withPad})");
+    }
+
+    internal static async Task ChromaPathSwap(Action<bool, string> check, bool sameModel)
+    {
+        var rig = Pair();
+        var key = rig.ChromaPaths![0];
+        // B replaces either the mat or another keyboard of the same model.
+        // In the latter case only the instance paths distinguish the two lists.
+        if (sameModel) rig.ChromaPaths = [key, key + "-other"];
+        rig.HandshakePaths = [key, key + "-second"];
+        var clock = new Clock();
+        var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var report = DeviceReport.Searching;
+        await using var router = new OutputRouter(rig, r => Volatile.Write(ref report, r), clock);
+        for (int step = 0; step < 6; step++)
+        {
+            Volatile.Write(ref clock.Tick, step * 60);
+            var color = new Rgb(3, 9, (byte)(step + 1));
+            router.Send(prefs, color);
+            while (!rig.ColorIs(Colorful, color) ||
+                !Volatile.Read(ref report).Skipped.Any(s => s.Cause == SkipCause.DuplicateModel))
+                await Task.Delay(5, limit.Token);
+            check(rig.Opens(Chroma) == Math.Min(step + 1, 4) && rig.Keyboard == null && rig.Pad == null &&
+                rig.Opens(OutputKind.Windows) == 1 && !rig.Overlap,
+                $"equal-count Chroma swap shares three retries (sameModel={sameModel}, scan={step}, opens={rig.Opens(Chroma)})");
+        }
+    }
+
     internal static async Task ChromaHotplug(Action<bool, string> check)
     {
         const string key = @"\\?\HID#VID_1532&PID_0241&MI_02#keyboard";
@@ -556,7 +627,11 @@ internal static class RoutingChecks
         await Scan([key], 1, 1, 0);
         await Scan([key, mat], 2, 2, 0);
         await Scan([mat.ToLowerInvariant(), key, key.Replace("MI_02", "MI_01")], 2, 2, 0);
+        rig.HandshakePaths = [key + "2", mat.ToLowerInvariant(), key, key.Replace("MI_02", "MI_01")];
         await Scan([key, mat, key + "2"], 3, 1, 1);
+        rig.HandshakePaths = null;
+        await Scan([key, mat, key + "2"], 3, 1, 1);
+        check(rig.Opens(Chroma) == 3, "stable Chroma duplicates ignore path order, casing and unrelated interfaces");
         await Scan([mat, key + "2"], 4, 2, 0);
         await Scan([mat, key], 5, 2, 0);
         await Scan([key], 6, 1, 0);
