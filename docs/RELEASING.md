@@ -14,6 +14,8 @@ Get-AuthenticodeSignature .\dist\compact\Luma.exe
 
 默认生成精简版 `compact`、便携版 `portable` 和源码归档。便携版自带 .NET 运行时。两个基础版本均不附带安装程序。四种桌面构建都内嵌两份 PawnIO 总线模块和两份 CPU 测温模块，随包附上对应许可。打包时依据 `Native.json` 分别校验四个原始文件的长度和 SHA-256。
 
+自 1.3.2 起，四种 Windows 包都会带上 [CHANGELOG.md](CHANGELOG.md)。发布前将 `UNRELEASED.md` 中对应条目归入更新日志，保留相对链接指向包内同级文件。仅存在于仓库的资料请链接到对应标签。
+
 归档按固定顺序和时间戳写入，逐个条目读回并核对哈希。运行目录中可能保存用户自己的 `Data`，**只分发脚本生成的归档**。不要直接压缩运行目录。
 
 打包脚本统一使用 `en-US` 排序。复现历史标签 `v1.2.6` 时请在使用 `en-US` 排序的构建环境中运行原始脚本。该标签会使用本机区域设置，中文文件在 ZIP 中的顺序可能不同。若归档摘要有差异，先逐项比对内容及主程序的 SHA-256。
@@ -40,6 +42,8 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Offline
 
 默认缓存目录是 `.tools/official`。改用已有目录时，分别传入 `-Cache` 和 `-ComponentCache`。脚本校验两份离线包的必需文件，打包后再用 [桌面测试](TESTING.md) 检查 `dist/full/Components` 中的实际文件。仅在整个构建成功后使用本次产物。此时 `SHA256SUMS.txt` 列出五份 ZIP，`EXECUTABLES.sha256` 列出四个目录的主程序。
 
+复现 GitHub 正式发布时还需生成第六份 ZIP，即第三方源码。完整命令见下方的[本地预检](#本地预检)。
+
 ## GitHub 自动发布
 
 合入 `main` 前完成两项准备。
@@ -61,7 +65,9 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Offline
 
 ### 本地复核
 
-可在本地运行以下步骤预检发布文件，默认不会上传或发布。
+### 本地预检
+
+以下步骤仅在本地核对发布说明、下载文件名和摘要，默认不会上传或发布。
 
 ```powershell
 pwsh -NoProfile -File .\scripts\components.ps1 -Fetch

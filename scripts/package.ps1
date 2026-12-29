@@ -131,6 +131,7 @@ foreach ($flavor in 'compact', 'portable') {
         'LICENSE' = Join-Path $root 'LICENSE'
         'NOTICE.md' = Join-Path $root 'NOTICE.md'
         '快速开始.md' = Join-Path $root 'docs/快速开始.md'
+        'CHANGELOG.md' = Join-Path $root 'docs/CHANGELOG.md'
         'HARDWARE.md' = Join-Path $root 'docs/HARDWARE.md'
         'BOARDS.md' = Join-Path $root 'docs/BOARDS.md'
         'SCREEN.md' = Join-Path $root 'docs/SCREEN.md'
