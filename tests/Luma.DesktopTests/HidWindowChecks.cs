@@ -23,7 +23,13 @@ internal static class HidWindowChecks
     {
         CheckAura(verify);
         CheckReplay(verify).GetAwaiter().GetResult();
-        CheckBlackout(verify).GetAwaiter().GetResult();
+        // The sender can synchronously wait for the pipe while our simulated
+        // receiver and cancellation timer need a worker. On a single CPU the
+        // pool can take longer to add one than the entire 600 ms assertion.
+        ThreadPool.GetMinThreads(out int workers, out int io);
+        bool raised = workers < 2 && ThreadPool.SetMinThreads(2, io);
+        try { CheckBlackout(verify).GetAwaiter().GetResult(); }
+        finally { if (raised) ThreadPool.SetMinThreads(workers, io); }
         CheckUndrained(verify).GetAwaiter().GetResult();
         verify(CoolerHid.SupportsWindow(51, 0) && !CoolerHid.SupportsWindow(51, 1) &&
                !CoolerHid.SupportsWindow(52, 0) && !CoolerHid.SupportsWindow(53, 0) && !CoolerHid.SupportsWindow(58, 0),
@@ -361,14 +367,16 @@ internal static class HidWindowChecks
         await answer;
         // The mode packet and three staged reports of the cancelled frame, then the mode
         // packet, five staged reports and the applying report of the blackout.
-        bool ok = canceled && watch.ElapsedMilliseconds < 600;
-        ok &= bytes.AsSpan(0, AuraProtocol.Size).SequenceEqual(AuraProtocol.DirectMode(Strip));
-        ok &= bytes.AsSpan(AuraProtocol.Size, 3 * AuraProtocol.Size).SequenceEqual(Reports(new(13, 96, 32), 3));
-        ok &= bytes.AsSpan(4 * AuraProtocol.Size, AuraProtocol.Size).SequenceEqual(AuraProtocol.DirectMode(Strip));
-        ok &= bytes.AsSpan(5 * AuraProtocol.Size).SequenceEqual(Reports(Rgb.Black, 6));
+        long elapsed = watch.ElapsedMilliseconds;
+        bool exact = bytes.AsSpan(0, AuraProtocol.Size).SequenceEqual(AuraProtocol.DirectMode(Strip));
+        exact &= bytes.AsSpan(AuraProtocol.Size, 3 * AuraProtocol.Size).SequenceEqual(Reports(new(13, 96, 32), 3));
+        exact &= bytes.AsSpan(4 * AuraProtocol.Size, AuraProtocol.Size).SequenceEqual(AuraProtocol.DirectMode(Strip));
+        exact &= bytes.AsSpan(5 * AuraProtocol.Size).SequenceEqual(Reports(Rgb.Black, 6));
         // A cancellation is not a verdict on grouping: the blackout is one more group.
-        verify(ok && HidWriteWindow.Groups == groups + 2,
-            "a blackout queued behind a cancelled Aura group goes out at once on the same connection");
+        int sent = HidWriteWindow.Groups - groups;
+        bool ok = canceled && elapsed < 600 && exact && sent == 2;
+        const string title = "a blackout queued behind a cancelled Aura group goes out at once on the same connection";
+        verify(ok, ok ? title : $"{title} (canceled={canceled}, elapsed={elapsed} ms, exact={exact}, groups={sent})");
     }
 
     // What one report of a scripted controller does.
