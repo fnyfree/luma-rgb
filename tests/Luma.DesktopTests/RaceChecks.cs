@@ -103,6 +103,13 @@ internal static class RaceChecks
             await Exercise($"Transient Chroma duplicate (pad={withPad})", () => RoutingChecks.TransientDuplicate(check, withPad));
         foreach (bool sameModel in new[] { false, true })
             await Exercise($"Equal-count Chroma swap (sameModel={sameModel})", () => RoutingChecks.ChromaPathSwap(check, sameModel));
+        foreach (bool withPad in new[] { false, true })
+            await Exercise($"Missing Chroma duplicate (pad={withPad})", () => RoutingChecks.MissingDuplicate(check, withPad));
+        await Exercise("Chroma assignments", () => { ChromaChecks.DuplicateInventory(check); return Task.CompletedTask; });
+        await Exercise("SteelSeries assignments", () => { SteelChecks.Assignments(check); return Task.CompletedTask; });
+        foreach (bool originalFirst in new[] { true, false })
+            await Exercise($"SteelSeries handoff (originalFirst={originalFirst})", () => RoutingChecks.MouseHandoff(check, originalFirst));
+        await Exercise("Mixed USB handoff", () => RoutingChecks.MouseHandoff(check, originalFirst: true, withChroma: true));
         await Exercise("HID inventory", () => { RoutingChecks.HidInventory(check); return Task.CompletedTask; });
         foreach (bool survivor in new[] { false, true })
             await Exercise($"Chroma planner scan (survivor={survivor})", () => RoutingChecks.ChromaInventoryFailure(check, survivor));

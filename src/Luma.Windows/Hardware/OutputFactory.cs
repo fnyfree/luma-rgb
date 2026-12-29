@@ -168,6 +168,10 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         if (state.OpenRgb && kind != OutputKind.OpenRgb) return OpenRgbPaused;
         if (kind == OutputKind.Windows)
             return new([kind]) { LampFilter = VendorReservations(state, preserveMsi) };
+        // Manual SteelSeries is exclusive. The receiver selector still enforces
+        // the user's original/extra opt-ins, including legacy manual profiles.
+        if (kind == OutputKind.SteelSeries)
+            return Available(state, [kind], UsbOwner.Steel | UsbOwner.SteelExtra);
         return Available(state, [kind]);
     }
 
@@ -542,7 +546,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
             await WootingOutput.ConnectAsync(cancellation).ConfigureAwait(false),
         OutputKind.Keychron when (settings.DirectUsb & UsbLighting.Keychron) != 0 =>
             await KeychronOutput.ConnectAsync(cancellation).ConfigureAwait(false),
-        OutputKind.SteelSeries => _receiver = SteelOutput.Connect(settings, cancellation),
+        OutputKind.SteelSeries => _receiver = SteelOutput.Connect(settings, _usbOwners, cancellation),
         OutputKind.Windows => LampOutput.Connect(cancellation, _usbOwners),
         _ => throw new ArgumentOutOfRangeException(nameof(settings))
     };

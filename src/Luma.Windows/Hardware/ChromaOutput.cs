@@ -93,7 +93,8 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
             }
             // A duplicate may exist only during the handshake, even replacing
             // another path. Include candidates skipped by shape or model above.
-            bool retry = scan?.DiffersFromInventory(candidates) == true;
+            HashSet<ushort>? missingModels = null;
+            bool retry = scan?.DiffersFromInventory(candidates, out missingModels) == true;
             var cadence = new TransferCadence();
             foreach (var (model, path) in eligible)
             {
@@ -101,10 +102,11 @@ internal sealed class ChromaOutput(LightingPort.ChromaScan? scan) : ILightOutput
                 var device = new LightDevice($"chroma-{model.Product:x4}", $"Razer Chroma · {model.Product:X4}",
                     "Chroma USB", 1, model.Category) { Command = new(), Cadence = cadence, UniformColor = true,
                         DirectUsb = new(ChromaProtocol.Vendor, model.Product, model.Led) };
-                if (path == null)
+                if (path == null || missingModels?.Contains(model.Product) == true)
                 {
-                    retry |= blocked.Contains(model);
-                    result._ignored.Add(SkippedLight.Known(device, blocked.Contains(model)
+                    bool rejected = blocked.Contains(model);
+                    retry |= rejected;
+                    result._ignored.Add(SkippedLight.Known(device, rejected
                         ? SkipCause.FeatureRejected : SkipCause.DuplicateModel));
                     continue;
                 }

@@ -24,15 +24,17 @@ internal static class RoutingChecks
         internal int Plans, Forced, Activated;
         internal int ChromaWrites, Writes;
         internal volatile bool ReserveChroma, SdkRunning, AsusService, AsusIdle;
-        internal volatile string[]? ChromaPaths, HandshakePaths;
+        internal volatile string[]? InventoryPaths, HandshakePaths;
         internal volatile ChromaChecks.Port? Pad, Keyboard;
+        internal volatile SteelChecks.Port? Mouse;
+        internal int MouseDescriptors;
         internal PadFault InitialPadFailure;
         internal bool FailEveryModel;
         internal int PadAttempts, FailAttempts;
         internal int Checked;
         internal UsbOwner Filter { get { lock (_sync) return _filter; } }
         private readonly LightingPort.HidInventory _hid = new();
-        internal volatile bool FailInventory;
+        internal volatile bool FailInventory, FullInventory = true;
         internal bool Overlap;
         private UsbOwner _filter;
 
@@ -51,9 +53,9 @@ internal static class RoutingChecks
                 OtherUsb = ReserveChroma ? UsbOwner.Chroma : UsbOwner.None
             };
             if (s.Output != Auto) return OutputFactory.Manual(state, s.Output, s.PreserveMsiBoard == true);
-            var paths = ChromaPaths;
+            var paths = InventoryPaths;
             if (paths != null)
-                _hid.Refresh(s, board, true, () => FailInventory
+                _hid.Refresh(s, board, FullInventory, () => FailInventory
                     ? throw new System.IO.IOException("HID list changed during enumeration") : paths);
             return OutputFactory.Automatic(state, !s.MysticEnabled, true, true, memory: s.DirectMemory != false,
                 steel: paths != null ? _hid.Steel : s.DirectSteelSeries,
@@ -84,17 +86,26 @@ internal static class RoutingChecks
             }
             try
             {
-                ChromaOutput? chroma = null;
-                if (kind == Chroma && (HandshakePaths ?? ChromaPaths) is { } paths)
+                ILightOutput? output = null;
+                var paths = HandshakePaths ?? InventoryPaths;
+                if (kind == Chroma && paths != null)
                 {
                     if (Opens(Chroma) <= FailAttempts)
                     {
                         if (InitialPadFailure == PadFault.ScanFailed) throw new System.IO.IOException("Mock scan");
                         if (InitialPadFailure == PadFault.PathGap) paths = [];
                     }
-                    chroma = ChromaChecks.Connect(paths, Open, _hid.Chroma);
+                    output = ChromaChecks.Connect(paths, Open, _hid.Chroma);
                 }
-                return Task.FromResult<ILightOutput>(new Port(this, kind, chroma));
+                else if (kind == SteelSeries && paths != null)
+                {
+                    var shape = new HidShape(0xFFC0, 1, 65, 65);
+                    var (path, id) = SteelOutput.SelectInterface(settings, Filter, paths,
+                        _ => { MouseDescriptors++; return shape; }, cancellation);
+                    if (!LampOutput.Claimed(path, Filter)) Overlap = true;
+                    output = new SteelOutput(id, shape, Mouse = new());
+                }
+                return Task.FromResult<ILightOutput>(new Port(this, kind, output));
             }
             catch { lock (_sync) _lights.Remove(kind); throw; }
         }
@@ -243,7 +254,7 @@ internal static class RoutingChecks
         }
     }
 
-    private static Rig Pair() => new() { ChromaPaths =
+    private static Rig Pair() => new() { InventoryPaths =
         [@"\\?\HID#VID_1532&PID_0241&MI_02#keyboard", @"\\?\HID#VID_1532&PID_0C04&MI_00#pad"] };
 
     internal static async Task StaticReplug(Action<bool, string> check, Rgb target)
@@ -327,7 +338,7 @@ internal static class RoutingChecks
                 rig.FailAttempts = 9;
             }
             if (step == 15)
-                rig.ChromaPaths = [rig.ChromaPaths![0], rig.ChromaPaths[1] + "-replacement"];
+                rig.InventoryPaths = [rig.InventoryPaths![0], rig.InventoryPaths[1] + "-replacement"];
             var color = step is 3 or 7 or 12 or 15 ? Rgb.Black : new Rgb(12, 8, (byte)(step + 6));
             Volatile.Write(ref clock.Tick, step * 60);
             router.Send(prefs, color, refresh: step == 6);
@@ -378,7 +389,7 @@ internal static class RoutingChecks
     internal static async Task NoChromaSurvivors(Action<bool, string> check, PadFault fault, bool pair, bool editSdk = false)
     {
         var rig = Pair();
-        if (!pair) rig.ChromaPaths = [rig.ChromaPaths![1]];
+        if (!pair) rig.InventoryPaths = [rig.InventoryPaths![1]];
         rig.FailEveryModel = true;
         rig.InitialPadFailure = fault;
         rig.FailAttempts = int.MaxValue;
@@ -410,7 +421,7 @@ internal static class RoutingChecks
             !rig.Overlap, $"{fault}, all {(pair ? 2 : 1)} endpoints unavailable: cap includes the final failure (SDK edit={editSdk}, opens={rig.Opens(Chroma)})");
         rig.FailAttempts = allowed;
         Volatile.Write(ref clock.Tick, 9 * 60);
-        if (pair) rig.ChromaPaths = [rig.ChromaPaths![0], rig.ChromaPaths[1] + "-new"];
+        if (pair) rig.InventoryPaths = [rig.InventoryPaths![0], rig.InventoryPaths[1] + "-new"];
         router.Send(prefs, Rgb.Black, refresh: !pair);
         while (!rig.All(Rgb.Black, 5)) await Task.Delay(4, limit.Token);
         check(rig.Opens(Chroma) == allowed + 1 && !rig.Overlap && rig.Pad is { Closed: false } pad &&
@@ -508,7 +519,7 @@ internal static class RoutingChecks
                     $"HID recovery {step} preserves the retry limit and Windows exclusion (survivor={survivor}, opens={rig.Opens(Chroma)})");
         }
         rig.FailAttempts = 4;
-        if (survivor) rig.ChromaPaths = [rig.ChromaPaths![0], rig.ChromaPaths[1] + "-new"];
+        if (survivor) rig.InventoryPaths = [rig.InventoryPaths![0], rig.InventoryPaths[1] + "-new"];
         Volatile.Write(ref clock.Tick, 480);
         router.Send(prefs, Rgb.Black, refresh: !survivor);
         while (!rig.All(Rgb.Black, 5)) await Task.Delay(5, limit.Token);
@@ -528,13 +539,131 @@ internal static class RoutingChecks
             "failed HID inventory still yields to vendor control without letting Windows take over");
     }
 
+    internal static async Task MouseHandoff(Action<bool, string> check, bool originalFirst, bool withChroma = false)
+    {
+        const string original = @"\\?\HID#VID_1038&PID_1838&MI_03#original";
+        const string extra = @"\\?\HID#VID_1038&PID_1830&MI_03#extra";
+        var (from, to) = originalFirst ? (original, extra) : (extra, original);
+        var rig = Pair();
+        // In the mixed case only the first handshake misses the second keyboard.
+        // Its pending retry must survive the same failed scan as the mouse handoff.
+        var pair = rig.InventoryPaths!;
+        string[] peers = withChroma ? [.. pair, pair[0] + "-second"] : [];
+        rig.InventoryPaths = [from, to, .. peers];
+        if (withChroma) rig.HandshakePaths = [from, to, .. pair];
+        int writers = withChroma ? 6 : 5;
+        var other = withChroma ? UsbLighting.Chroma : UsbLighting.None;
+        var prefs = new Preferences { DirectSteelSeries = originalFirst,
+            DirectUsb = originalFirst ? other : other | UsbLighting.SteelExtra };
+        var clock = new Clock();
+        var report = DeviceReport.Searching;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await using var router = new OutputRouter(rig, r => Volatile.Write(ref report, r), clock);
+        var first = new Rgb(11, 23, 35);
+        router.Send(prefs, first);
+        while (!rig.All(first, writers)) await Task.Delay(5, limit.Token);
+        var old = rig.Mouse ?? throw new Exception("Missing initial receiver");
+        int packets = SteelSeriesUsb.Zones(SteelSeriesUsb.Product(from)!.Value);
+        check(old.Sent.Count == packets && rig.MouseDescriptors == 1 && LampOutput.Claimed(from, rig.Filter) &&
+            !LampOutput.Claimed(to, rig.Filter), $"Steel lease starts with only the selected receiver (originalFirst={originalFirst})");
+
+        // The old receiver disappears as both families are enabled. Only the
+        // open sees the replacement. Windows still owns its LampArray.
+        rig.InventoryPaths = [to, .. peers];
+        rig.HandshakePaths = null;
+        rig.FailInventory = true;
+        prefs = prefs with { DirectSteelSeries = true, DirectUsb = other | UsbLighting.SteelExtra };
+        var pending = new Rgb(39, 17, 86);
+        Volatile.Write(ref clock.Tick, 1);
+        router.Send(prefs, pending);
+        while (!rig.ColorIs(OutputKind.Windows, pending) || withChroma && !rig.ColorIs(Chroma, pending) ||
+            rig.Opens(SteelSeries) < 2 ||
+            !Volatile.Read(ref report).Sources.Any(s => s.Kind == SteelSeries && s.State != ConnectionState.Searching))
+            await Task.Delay(5, limit.Token);
+        check(!old.CanWrite && old.Sent.Count == packets && rig.Mouse == old && rig.MouseDescriptors == 1 &&
+            !rig.Has(SteelSeries) && !rig.Overlap && !LampOutput.Claimed(to, rig.Filter) && rig.Opens(OutputKind.Windows) == 1,
+            $"Steel lease refuses an unassigned receiver before probing (originalFirst={originalFirst}, probes={rig.MouseDescriptors}, overlap={rig.Overlap})");
+
+        // Only the pending HID retry can transfer the lease on this short check.
+        rig.FullInventory = false;
+        rig.FailInventory = false;
+        Volatile.Write(ref clock.Tick, 4);
+        var latest = originalFirst ? Rgb.Black : new Rgb(22, 66, 17);
+        router.Send(prefs, latest);
+        while (!rig.All(latest, writers)) await Task.Delay(5, limit.Token);
+        ushort product = SteelSeriesUsb.Product(to)!.Value;
+        var mouse = rig.Mouse ?? throw new Exception("Missing replacement receiver");
+        bool exact = mouse.Sent.Count == SteelSeriesUsb.Zones(product);
+        var expected = new byte[SteelSeriesUsb.ReportSize];
+        for (int i = 0; exact && i < mouse.Sent.Count; i++)
+        {
+            SteelSeriesUsb.ZoneColor(expected, product, i, latest);
+            exact &= mouse.Sent[i].SequenceEqual(expected);
+        }
+        check(exact && mouse != old && !rig.Overlap && rig.MouseDescriptors == 2 && rig.Opens(SteelSeries) == 3 &&
+            rig.Opens(OutputKind.Windows) == 2 && rig.Opens(Colorful) == 1 && LampOutput.Claimed(to, rig.Filter) &&
+            !LampOutput.Claimed(from, rig.Filter), $"Steel lease transfers before sending only the latest command (originalFirst={originalFirst})");
+        if (withChroma)
+            check(rig.Keyboard == null && rig.Opens(Chroma) == 2 && rig.ChromaWrites == 3 &&
+                rig.Pad is { Closed: false } pad && pad.Requests[^1].AsSpan(15, 3)
+                    .SequenceEqual(new byte[] { latest.R, latest.G, latest.B }),
+                "Steel lease and Chroma guard share a recovered inventory without touching the duplicate keyboards");
+    }
+
+    internal static async Task MissingDuplicate(Action<bool, string> check, bool withPad)
+    {
+        var rig = Pair();
+        var key = rig.InventoryPaths![0];
+        var pad = rig.InventoryPaths[1];
+        var duplicate = key + "-second";
+        rig.InventoryPaths = withPad ? [key, duplicate, pad] : [key, duplicate];
+        rig.InitialPadFailure = PadFault.Busy;
+        rig.FailAttempts = 3;
+        var clock = new Clock();
+        var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+        var report = DeviceReport.Searching;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await using var router = new OutputRouter(rig, r => Volatile.Write(ref report, r), clock);
+        // Both keyboards appear in every inventory. With a mat, the fourth
+        // handshake loses B just as the mat recovers. Without it, every open
+        // sees only A. The duplicate must remain skipped after retries run out.
+        for (int i = 0; i < 6; i++)
+        {
+            rig.HandshakePaths = withPad ? (i == 3 ? [key, pad] : null) : [key];
+            Volatile.Write(ref clock.Tick, i * 60);
+            var color = i == 4 ? Rgb.Black : new Rgb(9, 19, (byte)(i + 2));
+            router.Send(prefs, color);
+            while (!rig.ColorIs(Colorful, color) || rig.Opens(Chroma) < Math.Min(i + 1, 4) ||
+                !Volatile.Read(ref report).Sources.Any(s => s.Kind == Chroma && s.State != ConnectionState.Searching) ||
+                rig.Has(Chroma) && !rig.ColorIs(Chroma, color))
+                await Task.Delay(5, limit.Token);
+            if (withPad && i >= 3)
+                check(rig.Pad is { Closed: false } mat && mat.Requests[^1].AsSpan(15, 3)
+                    .SequenceEqual(new byte[] { color.R, color.G, color.B }),
+                    $"Chroma missing duplicate leaves the recovered mat live (scan={i})");
+        }
+        check(rig.Keyboard == null && rig.Opens(Chroma) == 4 && rig.Has(Chroma) == withPad &&
+            Volatile.Read(ref report).Skipped.Count(s => s.Cause == SkipCause.DuplicateModel) == 1 &&
+            !rig.Overlap, $"Chroma missing duplicate never opens a keyboard after the cap (pad={withPad}, opens={rig.Opens(Chroma)}, keyboard packets={rig.Keyboard?.Requests.Count ?? 0})");
+
+        rig.HandshakePaths = null;
+        rig.InventoryPaths = withPad ? [key, pad] : [key];
+        Volatile.Write(ref clock.Tick, 360);
+        router.Send(prefs, Rgb.Black);
+        while (!rig.All(Rgb.Black, 5)) await Task.Delay(5, limit.Token);
+        check(rig.Keyboard is { Closed: false } keyboard && keyboard.Requests.Count == 2 &&
+            keyboard.Requests[1].AsSpan(15, 3).IndexOfAnyExcept((byte)0) < 0 && rig.Opens(Chroma) == 5 &&
+            rig.Opens(OutputKind.Windows) == 1 && rig.Opens(Colorful) == 1 && !rig.Overlap,
+            $"Chroma missing duplicate recovers once inventory confirms removal (pad={withPad})");
+    }
+
     internal static async Task TransientDuplicate(Action<bool, string> check, bool withPad)
     {
         var rig = Pair();
-        var key = rig.ChromaPaths![0];
-        if (!withPad) rig.ChromaPaths = [key];
+        var key = rig.InventoryPaths![0];
+        if (!withPad) rig.InventoryPaths = [key];
         // B is absent from both inventories. Only the opening handshake sees A and B.
-        rig.HandshakePaths = [.. rig.ChromaPaths, key + "-second"];
+        rig.HandshakePaths = [.. rig.InventoryPaths, key + "-second"];
         var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
         var clock = new Clock();
         var report = DeviceReport.Searching;
@@ -574,10 +703,10 @@ internal static class RoutingChecks
     internal static async Task ChromaPathSwap(Action<bool, string> check, bool sameModel)
     {
         var rig = Pair();
-        var key = rig.ChromaPaths![0];
+        var key = rig.InventoryPaths![0];
         // B replaces either the mat or another keyboard of the same model.
         // In the latter case only the instance paths distinguish the two lists.
-        if (sameModel) rig.ChromaPaths = [key, key + "-other"];
+        if (sameModel) rig.InventoryPaths = [key, key + "-other"];
         rig.HandshakePaths = [key, key + "-second"];
         var clock = new Clock();
         var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
@@ -611,7 +740,7 @@ internal static class RoutingChecks
         int step = 0;
         async Task Scan(string[] paths, int opens, int devices, int duplicates)
         {
-            rig.ChromaPaths = paths;
+            rig.InventoryPaths = paths;
             Volatile.Write(ref clock.Tick, step * 60);
             var color = new Rgb((byte)++step, 28, 49);
             router.Send(prefs, color);

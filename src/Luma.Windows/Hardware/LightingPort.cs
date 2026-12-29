@@ -118,10 +118,22 @@ internal static class LightingPort
             return true;
         }
 
-        internal bool DiffersFromInventory(List<string>? candidates)
+        internal bool DiffersFromInventory(List<string>? candidates, out HashSet<ushort>? missingModels)
         {
+            missingModels = null;
             var snapshot = _paths;
-            return snapshot.Length != 0 && !SortAndMatch(candidates, snapshot);
+            if (snapshot.Length == 0 || SortAndMatch(candidates, snapshot)) return false;
+            if (candidates == null) return true;
+
+            // A missing collection makes another interface of the same model
+            // ambiguous, even if the retry budget is already exhausted.
+            foreach (var path in snapshot)
+            {
+                if (candidates.BinarySearch(path, StringComparer.OrdinalIgnoreCase) < 0 &&
+                    UsbModel.Parse(path) is { } usb)
+                    (missingModels ??= []).Add(usb.Product);
+            }
+            return true;
         }
 
         // Sort only the caller's local list, never the shared snapshot.

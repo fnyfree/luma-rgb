@@ -55,8 +55,8 @@ internal sealed class SteelOutput : ILightOutput
         (original && SteelSeriesUsb.Direct(product) || extra && SteelSeriesUsb.Extra(product)) &&
         UsbInterface.InterfaceNumber(path) == HidProfile.Aerox.Interface;
 
-    internal static (string Path, ushort Product) SelectInterface(Preferences settings, IEnumerable<string> paths,
-        Func<string, HidShape> describe, CancellationToken token)
+    internal static (string Path, ushort Product) SelectInterface(Preferences settings, UsbOwner owners,
+        IEnumerable<string> paths, Func<string, HidShape> describe, CancellationToken token)
     {
         bool extra = (settings.DirectUsb & UsbLighting.SteelExtra) != 0;
         // Selecting the original manual output is itself explicit permission
@@ -67,6 +67,10 @@ internal sealed class SteelOutput : ILightOutput
         {
             token.ThrowIfCancellationRequested();
             if (!Candidate(path, original, extra)) continue;
+            // Discovery and open can see different receivers. An opt-in cannot
+            // take a family still assigned to LampArray. Wait for a new plan.
+            if (!LampOutput.Claimed(path, owners))
+                throw new OutputIOException(OutputProblem.NoDevices, "赛睿设备已变化，等待重新检测。");
             var metadata = describe(path);
             if (metadata.Error != 0) throw new DeviceBusyException("赛睿灯控接口正忙，请先退出 GG。");
             if (!Suitable(metadata)) continue;
@@ -79,9 +83,9 @@ internal sealed class SteelOutput : ILightOutput
         return (selected, model);
     }
 
-    internal static SteelOutput Connect(Preferences settings, CancellationToken token)
+    internal static SteelOutput Connect(Preferences settings, UsbOwner owners, CancellationToken token)
     {
-        var (selected, model) = SelectInterface(settings, AuraHid.PresentPaths(), AuraHid.Shape, token);
+        var (selected, model) = SelectInterface(settings, owners, AuraHid.PresentPaths(), AuraHid.Shape, token);
         var handle = File.OpenHandle(selected, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite,
             FileOptions.Asynchronous);
         try

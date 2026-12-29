@@ -7,7 +7,7 @@ namespace Luma.DesktopTests;
 
 internal static class SteelChecks
 {
-    private sealed class Port : MemoryStream
+    internal sealed class Port : MemoryStream
     {
         internal readonly List<byte[]> Sent = [];
         internal int Reads;
@@ -43,7 +43,9 @@ internal static class SteelChecks
             [@"\\?\HID#VID_1038&PID_1838&MI_03#original", @"\\?\HID#VID_1038&PID_1830&MI_03#extra"];
         internal readonly Port Original = new(), Extra = new();
         internal int Opens;
+        private UsbOwner _owners;
         public string? Conflict(OutputKind kind) => null;
+        public void Activate(OutputPlan plan) => _owners = plan.LampOwners;
         public OutputPlan Plan(Preferences settings, bool refresh) =>
             OutputFactory.Manual(new(false, false, false, false, false), settings.Output, false);
 
@@ -52,9 +54,64 @@ internal static class SteelChecks
             Opens++;
             if (settings.Output != OutputKind.SteelSeries) throw new Exception("Unexpected route");
             var shape = new HidShape(0xFFC0, 1, 65, 65);
-            var (_, product) = SteelOutput.SelectInterface(settings, Paths, _ => shape, token);
+            var (_, product) = SteelOutput.SelectInterface(settings, _owners, Paths, _ => shape, token);
             return Task.FromResult<ILightOutput>(new SteelOutput(product, shape, product == 0x1838 ? Original : Extra));
         }
+    }
+
+    internal static void Assignments(Action<bool, string> verify)
+    {
+        const UsbOwner both = UsbOwner.Steel | UsbOwner.SteelExtra;
+        UsbOwner[] choices = [UsbOwner.Steel, UsbOwner.SteelExtra, both];
+        UsbOwner[] allocations = [UsbOwner.None, .. choices];
+        var shape = new HidShape(0xFFC0, 1, 65, 65);
+        int cases = 0, accepted = 0;
+        for (int i = 0; i <= ushort.MaxValue; i++)
+        {
+            ushort id = (ushort)i;
+            if (!SteelSeriesUsb.Native(id)) continue;
+            var family = SteelSeriesUsb.Direct(id) ? UsbOwner.Steel : UsbOwner.SteelExtra;
+            string path = $@"\\?\HID#VID_1038&PID_{id:X4}&MI_03#mouse";
+            foreach (var choice in choices)
+            foreach (var assigned in allocations)
+            {
+                var prefs = new Preferences { Output = OutputKind.SteelSeries, DirectSteelSeries = choice.HasFlag(UsbOwner.Steel),
+                    DirectUsb = choice.HasFlag(UsbOwner.SteelExtra) ? UsbLighting.SteelExtra : UsbLighting.None };
+                bool allowed = (family & choice & assigned) != 0;
+                int probes = 0;
+                ushort? selected = null;
+                try
+                {
+                    selected = SteelOutput.SelectInterface(prefs, assigned, [path], _ => { probes++; return shape; }, default).Product;
+                }
+                catch (OutputIOException e) when (e.Problem == OutputProblem.NoDevices) { }
+                if (probes != (allowed ? 1 : 0) || selected != (allowed ? id : (ushort?)null))
+                    throw new Exception($"Steel assignment mismatch for {id:X4}, choice={choice}, plan={assigned}");
+                cases++;
+                if (selected != null) accepted++;
+            }
+        }
+        verify(cases == 192 && accepted == 64, "Steel lease requires opt-in and assignment across 16 models and 192 combinations");
+
+        const string a = @"\\?\HID#VID_1038&PID_1838&MI_03#original";
+        const string b = @"\\?\HID#VID_1038&PID_1830&MI_03#extra";
+        var enabled = new Preferences { Output = OutputKind.SteelSeries, DirectSteelSeries = true, DirectUsb = UsbLighting.SteelExtra };
+        int rejected = 0;
+        foreach (var assigned in choices)
+        foreach (var paths in new[] { new[] { a, b }, new[] { b, a } })
+        {
+            try
+            {
+                SteelOutput.SelectInterface(enabled, assigned, paths, p => LampOutput.Claimed(p, assigned)
+                    ? shape : throw new Exception("Unassigned mouse probed"), default);
+                throw new Exception("Ambiguous receiver selected");
+            }
+            catch (OutputIOException e) when (e.Problem == (assigned == both ? OutputProblem.Protocol : OutputProblem.NoDevices))
+            {
+                rejected++;
+            }
+        }
+        verify(rejected == 6, "Steel lease rejects two enabled receivers in either order before opening one");
     }
 
     internal static async Task Recovery(Action<bool, string> verify)

@@ -58,6 +58,34 @@ internal static class ChromaChecks
     private static void Send(ILightOutput output, Rgb color, params string[] muted) =>
         output.ApplyAsync(color, muted, default).AsTask().GetAwaiter().GetResult();
 
+    internal static void DuplicateInventory(Action<bool, string> check)
+    {
+        List<string> paths = [];
+        for (int i = 0; i <= ushort.MaxValue; i++)
+            if (ChromaProtocol.Find((ushort)i) is { } model) paths.Add(PathFor(model.Product, model.Interface));
+        var scan = new LightingPort.ChromaScan();
+        LightingPort.Present(paths.Concat(paths.Select(p => p + "-second")), UsbOwner.Chroma, scan);
+        using var duplicates = Connect([.. paths], _ => throw new Exception("Ambiguous Chroma model opened"), scan);
+        check(duplicates.Devices.Count == 0 && duplicates.Skipped.Count == 48 &&
+            duplicates.Skipped.All(s => s.Cause == SkipCause.DuplicateModel),
+            "Chroma guard rejects a missing duplicate across all 48 supported models");
+
+        // Equal total path count. An unrelated collection must not make a
+        // stable keyboard ambiguous, even when its other HID interface is unsuitable.
+        string key = PathFor(0x0241, 2), input = key + "-input", pad = PathFor(0x0C04, 0);
+        LightingPort.Present([key, input, pad, pad + "-second"], UsbOwner.Chroma, scan);
+        var keyboard = new Port(0x0241);
+        var strip = PathFor(0x0F09, 2);
+        using var mixed = ChromaOutput.HandshakeAsync([pad, input, key.ToLowerInvariant(), strip],
+            p => p == input || p == strip ? Valid with { Feature = 90 } : Valid,
+            (model, _) => model.Product == 0x0241 ? keyboard : throw new Exception("Ambiguous mat opened"), default, scan)
+            .GetAwaiter().GetResult();
+        Send(mixed, Blue);
+        check(mixed.Devices.Count == 1 && mixed.Skipped.Single().Cause == SkipCause.DuplicateModel &&
+            keyboard.Requests.Count == 2 && keyboard.Requests[1].AsSpan(15, 3).SequenceEqual(new byte[] { Blue.R, Blue.G, Blue.B }),
+            "Chroma guard isolates only the ambiguous model on equal-count collection changes");
+    }
+
     internal static void FirmwareReply(Action<bool, string> check)
     {
         const ushort pid = 0x0241;
