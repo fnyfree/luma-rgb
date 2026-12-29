@@ -229,7 +229,7 @@ OpenRGB SDK v6  已写入  灯区 5  跳过 1
 | 写入与关灯 | 先准备目标颜色，再进入临时直控模式。先把颜色发给全部需要更新的内存，首次输出与切换为黑色时再逐字节回读。相同颜色不重复发送。共享地址只提供一个灯区 |
 | 边界 | 不修改 SPD 或设备地址，不切换 SMBus 端口，不保存到灯控固件。总线繁忙、固件或布局不匹配、回读不一致时停止该次输出 |
 
-参考 [ENE 检测](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/ENESMBusController/ENESMBusControllerDetect.cpp)、[ENE 控制协议](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/ENESMBusController/ENESMBusController.cpp)、[PawnIO.Modules 0.2.11](https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.11) 和 [技嘉 USB 控制协议](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/GigabyteRGBFusion2USBController/GigabyteRGBFusion2USBController.cpp)。版本与许可见 [NOTICE](../NOTICE.md)。
+参考 [ENE 检测](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/ENESMBusController/ENESMBusControllerDetect.cpp)、[ENE 控制协议](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/ENESMBusController/ENESMBusController.cpp)、[PawnIO.Modules 0.2.11](https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.11) 和 [技嘉 USB 控制协议](https://github.com/CalcProgrammer1/OpenRGB/blob/release_1.1/Controllers/GigabyteRGBFusion2USBController/GigabyteRGBFusion2USBController.cpp)。版本与许可见解压目录中的 `NOTICE.md` 或[在线说明](https://github.com/fnyfree/luma-rgb/blob/v1.3.2/NOTICE.md)。
 
 **其他连接方式**
 

@@ -63,11 +63,9 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Offline
 - 同一提交的自动草稿可补传缺少的文件。若草稿来自人工、提交已变、已有附件校验失败或标签指向其他提交，任务会停止。先核实草稿与标签归属，再决定如何处理。已公开的版本不会被覆盖。
 - 上游安装程序、签名或源码摘要变化时，先核对[第三方说明](../NOTICE.md)和[来源清单](../scripts/third-party-sources.json)，保留校验。需要复现旧版时，可从对应 Release 的 `third-party-sources` 归档恢复原始源码文件。
 
-### 本地复核
-
 ### 本地预检
 
-以下步骤仅在本地核对发布说明、下载文件名和摘要，默认不会上传或发布。
+以下步骤构建四种 Windows 包，运行测试并核对发布说明、下载文件名和摘要。默认不会上传或发布。
 
 ```powershell
 pwsh -NoProfile -File .\scripts\components.ps1 -Fetch
