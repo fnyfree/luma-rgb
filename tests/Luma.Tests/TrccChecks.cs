@@ -20,8 +20,11 @@ internal static class TrccChecks
                 var invalid = info.ToArray();
                 invalid[position] = 0;
                 Throws<InvalidDataException>(() => TrccProtocol.Identify(invalid));
+                Throws<InvalidDataException>(() => TrccPanel.Identify(invalid));
             }
             Throws<InvalidDataException>(() => TrccProtocol.Identify(info[..35]));
+            Throws<InvalidDataException>(() => TrccPanel.Identify(info[..35]));
+            Throws<InvalidDataException>(() => TrccPanel.Identify([.. info, 0]));
             info[5] = 54; // a different 360×360/JPEG panel sharing the same USB ID
             Throws<InvalidDataException>(() => TrccProtocol.Identify(info));
         });
@@ -35,6 +38,7 @@ internal static class TrccChecks
             {
                 reply[4] = (byte)variant;
                 Throws<InvalidDataException>(() => TrccProtocol.Identify(reply));
+                Throws<InvalidDataException>(() => TrccPanel.Identify(reply));
             }
             reply[4] = 0;
             for (int pm = 0; pm <= 255; pm++)
@@ -42,6 +46,43 @@ internal static class TrccChecks
                 reply[5] = (byte)pm;
                 if (pm is 51 or 52 or 53 or 58) Equal(((byte)pm, (byte)0), TrccProtocol.Identify(reply));
                 else Throws<InvalidDataException>(() => TrccProtocol.Identify(reply));
+            }
+        });
+
+        check("PM52 SUB0 rejects a declared 272-byte payload in a 36-byte info reply", () =>
+        {
+            var reply = TrccProtocol.InfoRequest()[..36];
+            reply[5] = 52;
+            reply[16] = 16;
+            Equal(((byte)52, (byte)0, PanelFormat.Classic), TrccPanel.Identify(reply));
+            reply[17] = 1;
+            Throws<InvalidDataException>(() => TrccPanel.Identify(reply));
+            Throws<InvalidDataException>(() => TrccProtocol.Identify(reply));
+        });
+
+        check("TRCC validates all four bytes of the command and payload size before format selection", () =>
+        {
+            foreach (var (pm, sub, format) in new[]
+            {
+                (51, 0, PanelFormat.Classic), (52, 0, PanelFormat.Classic),
+                (53, 0, PanelFormat.Classic), (58, 0, PanelFormat.Classic),
+                (36, 0, PanelFormat.Square), (128, 1, PanelFormat.Wide)
+            })
+            {
+                var reply = TrccProtocol.InfoRequest()[..36];
+                reply[4] = (byte)sub;
+                reply[5] = (byte)pm;
+                reply[16] = 16;
+                Equal(((byte)pm, (byte)sub, format), TrccPanel.Identify(reply));
+                if (format == PanelFormat.Classic) Equal(((byte)pm, (byte)sub), TrccProtocol.Identify(reply));
+                else Throws<InvalidDataException>(() => TrccProtocol.Identify(reply));
+                for (int offset = 12; offset < 20; offset++)
+                {
+                    var invalid = reply.ToArray();
+                    invalid[offset] ^= 1;
+                    Throws<InvalidDataException>(() => TrccProtocol.Identify(invalid));
+                    Throws<InvalidDataException>(() => TrccPanel.Identify(invalid));
+                }
             }
         });
 

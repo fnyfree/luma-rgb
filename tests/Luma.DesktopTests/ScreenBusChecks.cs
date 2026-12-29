@@ -22,6 +22,7 @@ internal static class ScreenBusChecks
         internal volatile bool WrongThread;
         internal volatile bool Black;
         internal int FirstPixel;
+        internal byte[][]? Capture;
         internal volatile bool ThermalActive;
         internal int ThermalRequests;
         internal Action? DuringConnect, OnDisplayOrClose, DuringSample;
@@ -74,6 +75,8 @@ internal static class ScreenBusChecks
                 if (bus.Black) Interlocked.Increment(ref bus.BlackWrites);
                 LastTransfer = bus.Transfer;
                 Volatile.Write(ref bus.FirstPixel, BitConverter.ToUInt16(frame[TrccProtocol.Header..]));
+                if (bus.Capture is { } frames && bus.Writes < frames.Length)
+                    frames[bus.Writes] = frame.ToArray();
                 Interlocked.Increment(ref bus.Writes);
                 bus.OnDisplayOrClose?.Invoke();
             }
@@ -269,10 +272,19 @@ internal static class ScreenBusChecks
     public static async Task Exercise()
     {
         await ReplayChecks();
-        var usb = new SimulatedBus();
+        var clockFrames = new byte[3][];
+        var usb = new SimulatedBus { Capture = clockFrames };
+        // Advance wall time only after a simulated transfer. USB deadlines still use Stopwatch.
+        var nextMinute = new DateTime(2026, 1, 1, 12, 35, 0);
+        DateTime Clock() => usb.Writes switch
+        {
+            0 => nextMinute.AddMilliseconds(-250),
+            1 => nextMinute,
+            _ => nextMinute.AddSeconds(1)
+        };
         ScreenReport report = ScreenReport.Initial;
         ScreenReport Read() => Volatile.Read(ref report);
-        await using var worker = new ScreenRuntime(r => Volatile.Write(ref report, r), usb);
+        await using var worker = new ScreenRuntime(r => Volatile.Write(ref report, r), usb, localNow: Clock);
         async Task Until(string what, Func<bool> ready, int budget = 3000)
         {
             long start = Stopwatch.GetTimestamp();
@@ -289,18 +301,27 @@ internal static class ScreenBusChecks
         worker.Update(request with { Options = options with { Face = ScreenFace.Monitor, DirectCpu = true } });
         await Until("no direct CPU without output", () => !Read().Connected && Read().Preview != null);
         if (usb.ThermalRequests != 0 || usb.ThermalActive) throw new Exception("Preview used direct CPU");
+        var monitorPreview = Read().Preview;
+        int monitorRenders = worker.Renders;
         worker.Update(request);
-        await Until("preview", () => Read().Preview is { PixelWidth: 320, PixelHeight: 240 });
+        await Until("clock preview", () => Read().Preview is { PixelWidth: 320, PixelHeight: 240 } preview &&
+            !ReferenceEquals(preview, monitorPreview));
+        if (worker.Renders != monitorRenders + 1) throw new Exception("Expected one new clock preview");
         if (usb.Opens != 0 || usb.Writes != 0 || Read().Connected) throw new Exception("Preview used USB");
 
         request = request with { AllowOutput = true, Observe = false };
         worker.Update(request);
-        await Until("live", () => Read().Connected && Read().Preview == null && usb.Writes >= 2);
+        await Until("live clock", () => Read().Connected && Read().Preview == null &&
+            Volatile.Read(ref usb.Writes) >= clockFrames.Length);
         if (Read().Diagnostic is not { Area: LogArea.Display, State: LogState.Written })
             throw new Exception("Missing display transfer status");
         if (Read().LastTransfer != new ScreenTransfer(51, 0, 32))
             throw new Exception("Missing successful screen transport values");
-        if (usb.Black || worker.Renders > 2) throw new Exception("Clock was redrawn unnecessarily");
+        if (usb.Black || worker.Renders != monitorRenders + 2 ||
+            clockFrames[0].AsSpan().SequenceEqual(clockFrames[1]) ||
+            !clockFrames[1].AsSpan().SequenceEqual(clockFrames[2]))
+            throw new Exception("Clock must redraw exactly once at 12:35 and reuse the new frame at 12:35:01");
+        Console.WriteLine("PASS clock preview replaces the monitor, redraws once across a minute and reuses the new packet");
         worker.Update(request with { LightsOn = false });
         await Until("follow black", () => usb.Black && Read().Diagnostic?.State == LogState.Dark);
         int darkRenders = worker.Renders;
@@ -308,7 +329,7 @@ internal static class ScreenBusChecks
         int repeats = worker.RepeatedFrames;
         await Until("black keep-alive", () => usb.Writes >= darkFrames + 2 && worker.RepeatedFrames >= repeats + 2);
         if (usb.Refreshes != 1) throw new Exception("Steady frames must not force extra process scans");
-        if (worker.RepeatedFrames > worker.Frames - 2) throw new Exception("First clock or blackout counted as repeat");
+        if (worker.RepeatedFrames > worker.Frames - 3) throw new Exception("New clock or blackout counted as repeat");
         if (!usb.Black || worker.Renders != darkRenders) throw new Exception("Hidden black display rendered pixels");
         // Each Observe transition is confirmed by its published preview. The
         // live panel must stay black, even though the editor needs the clock.

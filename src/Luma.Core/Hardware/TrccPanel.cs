@@ -16,15 +16,22 @@ internal static class TrccPanel
 
     internal static (byte Model, byte Variant, PanelFormat Format) Identify(ReadOnlySpan<byte> reply)
     {
-        if (reply.Length == 36 && reply[..4].SequenceEqual(Magic) &&
-            BinaryPrimitives.ReadUInt32LittleEndian(reply[12..]) == 1 &&
-            BinaryPrimitives.ReadUInt32LittleEndian(reply[16..]) == 16)
+        // One complete info reply is required before any PM/SUB can select an encoder.
+        if (reply.Length != 36 || !reply[..4].SequenceEqual(Magic) ||
+            BinaryPrimitives.ReadUInt32LittleEndian(reply[12..]) != 1 ||
+            BinaryPrimitives.ReadUInt32LittleEndian(reply[16..]) != 16)
+            throw new InvalidDataException("屏幕未返回有效的型号信息，未发送画面。");
+
+        byte model = reply[5], variant = reply[4];
+        var format = (model, variant) switch
         {
-            if (reply[5] == 36 && reply[4] == 0) return (36, 0, PanelFormat.Square);
-            if (reply[5] == 128 && reply[4] == 1) return (128, 1, PanelFormat.Wide);
-        }
-        var (model, variant) = TrccProtocol.Identify(reply);
-        return (model, variant, PanelFormat.Classic);
+            (36, 0) => PanelFormat.Square,
+            (128, 1) => PanelFormat.Wide,
+            // Only SUB0 of the BA120 Vision (PM52) shares the classic RGB565 layout.
+            (51 or 53 or 58, _) or (52, 0) => PanelFormat.Classic,
+            _ => throw new InvalidDataException($"此屏幕的型号码为 {model}，未验证像素格式，已暂停发送。")
+        };
+        return (model, variant, format);
     }
 
     internal static (int Width, int Height) Canvas(PanelFormat format, int angle)

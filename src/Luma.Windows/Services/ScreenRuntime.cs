@@ -144,6 +144,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly Action<ScreenReport> _notify;
     private readonly Action? _blackEncoded;
+    private readonly Func<DateTime>? _localNow;
     private readonly Task _pump;
     private readonly Playback _playback = new();
     private readonly ScreenRenderer.Background _background = new();
@@ -180,10 +181,12 @@ internal sealed class ScreenRuntime : IAsyncDisposable
     internal OutputActivity? Transfers => Volatile.Read(ref _transfers);
     private OutputActivity? _transfers;
 
-    internal ScreenRuntime(Action<ScreenReport> notify, IScreenBus? bus = null, Action? blackEncoded = null)
+    internal ScreenRuntime(Action<ScreenReport> notify, IScreenBus? bus = null, Action? blackEncoded = null,
+        Func<DateTime>? localNow = null)
     {
         _notify = notify;
         _blackEncoded = blackEncoded;
+        _localNow = localNow;
         _bus = bus ?? new ScreenBus();
         // A frame performs hundreds of ordered USB transfers. Keep the
         // complete stream on one worker, independent of the pool used by RGB and IPC.
@@ -470,7 +473,7 @@ internal sealed class ScreenRuntime : IAsyncDisposable
         // canvas on preview, edits or reconnection, never on a keep-alive.
         bool packetOnly = !view && !black && _panel != null && opt.Face == ScreenFace.Picture && !opt.Overlay;
         bool showTime = opt.Face is ScreenFace.Monitor or ScreenFace.Clock || opt.Overlay;
-        var clock = showTime ? DateTime.Now : default;
+        var clock = showTime ? _localNow?.Invoke() ?? DateTime.Now : default;
         long minute = showTime ? clock.Ticks / TimeSpan.TicksPerMinute : -1;
         bool render = _pixels == null && (!packetOnly || _frame == null || _brightness != opt.Brightness) ||
             _last == null || _last.Face != opt.Face || _last.Angle != opt.Angle ||
