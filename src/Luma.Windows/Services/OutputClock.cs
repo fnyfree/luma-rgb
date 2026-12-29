@@ -8,8 +8,8 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
 {
     private readonly Lock _gate = new();
     private Timer? _timer;
-    private FrameAlarm? _precise;
-    private bool _coarseOnly;
+    private BreathAlarm? _precise;
+    private bool _coarseOnly, _expired;
     private TimeSpan _interval;
     private int _windowMs, _nextWindowMs, _slicesLeft;
     private long _windowStart;
@@ -46,8 +46,10 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
             _nextWindowMs = windowMs;
             // A new latency estimate is not a new effect. Finish the current
             // window without rearming the timer halfway through a ramp.
-            if (sameRamp && _windowMs > 0 && windowMs > 0) return;
-            if (interval == _interval && windowMs == _windowMs) return;
+            if (!_expired && sameRamp && _windowMs > 0 && windowMs > 0) return;
+            if (!_expired && (sameRamp || interval == TimeSpan.Zero) &&
+                interval == _interval && windowMs == _windowMs) return;
+            _expired = false;
             _slicesLeft = 0;
             _windowMs = windowMs;
             _interval = interval;
@@ -77,33 +79,37 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
     {
         lock (_gate)
         {
-            if (_closed || _animated == null || !ReferenceEquals(sender, _precise)) return;
+            if (_closed || _expired || _animated == null || !ReferenceEquals(sender, _precise)) return;
             // Only the background pulse is bounded by the deadline. An explicit publish
             // from a user action must always go through, even in the instant its window
-            // has just closed. A stale snapshot stays quiet but keeps the timer armed,
-            // so a later schedule with an unchanged interval resumes without a gap.
-            var delay = _interval;
+            // has just closed. A blocked dispatcher cannot refresh this snapshot.
+            // Park until the next Schedule, even if its interval stays unchanged.
             long tick = Stopwatch.GetTimestamp();
-            bool stale = tick >= _deadline;
-            if (!stale)
+            if (tick >= _deadline)
             {
-                double seconds = Stopwatch.GetElapsedTime(_origin, tick).TotalSeconds;
-                var color = _state.ColorAt(seconds);
-                delay = NextDelay(seconds, tick, out bool intermediate);
-                // On a board the first and last ports are latched at different
-                // times. Target the middle of the transfer, bounded by the next
-                // rule change. Never predict manual commands or blackouts.
-                if (!intermediate)
-                {
-                    double lead = Math.Min(_windowMs * .0005, .060);
-                    _windowColor = lead > 0 && _phase == HeaderPhase.None && color != Rgb.Black &&
-                        tick + (long)(lead * Stopwatch.Frequency) < _deadline
-                        ? _state.ColorAt(seconds + lead) : color;
-                }
-                Send(_animated, color, false, new AnimationSample(_state.Scene.Effect, _windowMs > 0 ? _windowColor : null));
+                _expired = true;
+                _slicesLeft = 0;
+                ReleaseAlarm();
+                return;
             }
-            else _slicesLeft = 0;
-            // Never queue catch-up ticks. Skip to the current point in the effect.
+            double seconds = Stopwatch.GetElapsedTime(_origin, tick).TotalSeconds;
+            var color = _state.ColorAt(seconds);
+            var delay = NextDelay(seconds, tick, out bool intermediate);
+            // On a board the first and last ports are latched at different
+            // times. Target the middle of the transfer, bounded by the next
+            // rule change. Never predict manual commands or blackouts.
+            if (!intermediate)
+            {
+                double lead = Math.Min(_windowMs * .0005, .060);
+                _windowColor = lead > 0 && _phase == HeaderPhase.None && color != Rgb.Black &&
+                    tick + (long)(lead * Stopwatch.Frequency) < _deadline
+                    ? _state.ColorAt(seconds + lead) : color;
+            }
+            Send(_animated, color, false, new AnimationSample(_state.Scene.Effect, _windowMs > 0 ? _windowColor : null));
+            // Normal publishing work belongs inside the sample interval.
+            // A stall must never produce a burst of late catch-up ticks.
+            var spent = Stopwatch.GetElapsedTime(tick);
+            if (_precise != null && spent.Ticks * 5 < delay.Ticks * 2) delay -= spent;
             Arm(delay);
         }
     }
@@ -141,7 +147,7 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
             if (_precise == null)
             {
                 _timer?.Change(Timeout.Infinite, Timeout.Infinite);
-                _precise = new FrameAlarm(Pulse);
+                _precise = new BreathAlarm(this);
             }
             if (_precise.Start(delay)) return;
             _coarseOnly = true;
@@ -154,6 +160,49 @@ internal sealed class OutputClock(OutputRouter output) : IDisposable
     {
         _precise?.Dispose();
         _precise = null;
+    }
+
+    // Wait directly on the high-resolution timer while breathing. This keeps
+    // short ticks off the pool used by USB writes and their continuations.
+    // Retiring under _gate never joins a callback waiting on the same lock.
+    private sealed class BreathAlarm(OutputClock owner) : IDisposable
+    {
+        private readonly FrameAlarm _timer = new();
+        private readonly ManualResetEvent _stop = new(false);
+        private bool _started;
+        private int _closing;
+
+        internal bool Start(TimeSpan delay)
+        {
+            if (!_timer.Start(delay)) return false;
+            if (!_started)
+            {
+                new Thread(Run) { IsBackground = true, Name = "Luma RGB" }.UnsafeStart();
+                _started = true;
+            }
+            return true;
+        }
+
+        private void Run()
+        {
+            using (_stop)
+            using (_timer)
+            {
+                WaitHandle[] signals = [_stop, _timer];
+                while (WaitHandle.WaitAny(signals) == 1) owner.Pulse(this);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _closing, 1) != 0) return;
+            if (_started) _stop.Set();
+            else
+            {
+                _timer.Dispose();
+                _stop.Dispose();
+            }
+        }
     }
 
     private void Send(Preferences settings, Rgb color, bool refresh, AnimationSample? sample = null)

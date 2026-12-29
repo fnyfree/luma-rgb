@@ -13,6 +13,7 @@ internal static class ScreenEfficiencyChecks
     {
         CheckRefresh(verify);
         CheckReadings(verify);
+        CheckLoopPackets(verify);
         CheckBackground(verify);
         CheckPlaybackPixels(verify);
     }
@@ -50,6 +51,39 @@ internal static class ScreenEfficiencyChecks
             refresh.HoldMilliseconds(2001, 58, true, false) == 0,
             "new packets, pausing and unverified panel models never wait for a repeated PM51 frame");
         ScreenTransfer grouped = new(51, 0, 32);
+        var playback = new Playback();
+        playback.Start(2000, 1000);
+        playback.Update(2000, false, true, 75);
+        playback.Update(2001, false, true, 50);
+        verify(playback.Until(125) == 249 &&
+            refresh.NextCell(2001, playback.Until(125)) == 249 &&
+            refresh.NextCell(2000, 1000) == 250 && refresh.NextCell(2199, 1000) == 51 &&
+            refresh.NextCell(2000, 173) == 173 && refresh.NextCell(2000, 60) == 125,
+            "fractional GIF position preserves short frames, slow holds and the PM51 keep-alive");
+        playback.Update(2020, true, true, 100, 999);
+        playback.Update(8020, false, true, 200);
+        verify(playback.Until(1000) == 1 && playback.Update(8021, false, true, 100) == 1 &&
+            playback.Until(125) == 124, "paused seeks, rate changes and the loop edge keep their own deadline");
+        var cadence = new ScreenRefresh();
+        int elapsed = 36;
+        for (int i = 0; i < 8; ++i)
+        {
+            cadence.Sent(elapsed);
+            int remaining = (i + 1) * 125 - elapsed;
+            int wait = cadence.NextCell(elapsed, remaining, true);
+            if (wait is < 120 or > 125) throw new Exception("Burst after a delayed frame");
+            elapsed += wait;
+        }
+        cadence.Sent(1000);
+        verify(elapsed == 1000 && cadence.NextCell(1000, 110) == 125 &&
+            cadence.NextCell(1110, 15, true) == 15 && cadence.NextCell(1247, 220, true) == 3,
+            "a delayed grouped PM51 frame recovers without a burst or moving a keep-alive");
+        cadence.Sent(2036);
+        verify(cadence.NextCell(2000, 125, true) == 156 &&
+            cadence.NextCell(2000, 400, true) == 286 &&
+            cadence.NextCell(2090, 35, true) == 66 &&
+            cadence.NextCell(2285, 125, true) == 1,
+            "preparing a frame for 36 ms cannot compress the following grouped packet below 120 ms");
         verify(ScreenRefresh.StaticInterval(grouped) == 500 &&
             ScreenRefresh.StaticInterval(null) == 250 &&
             ScreenRefresh.StaticInterval(grouped with { Variant = 1 }) == 250 &&
@@ -63,6 +97,72 @@ internal static class ScreenEfficiencyChecks
             refresh.HoldStill(2500, grouped, false) == 0 &&
             refresh.HoldStill(2001, null, false) == 0,
             "changed monitoring pixels go out immediately and idle early wakes cannot extend a still frame");
+        var blackFrames = new List<int>();
+        var physical = new ScreenRefresh();
+        for (int t = 0; t <= 2000; t += 125)
+        {
+            int hold = physical.HoldFrame(t, 51, grouped, true, true, t == 0);
+            if (hold == 0)
+            {
+                blackFrames.Add(t);
+                physical.Sent(t);
+            }
+            else if (hold != 125) throw new Exception("A black screen slowed the video preview.");
+        }
+        verify(blackFrames.SequenceEqual([0, 500, 1000, 1500, 2000]) &&
+            physical.HoldFrame(2001, 51, grouped, true, false, true) == 0 &&
+            physical.HoldFrame(2001, 51, grouped, true, true, true) == 0 &&
+            physical.HoldFrame(2250, 51, grouped with { GroupSize = 1 }, true, true, false) == 0 &&
+            physical.HoldFrame(2250, 51, grouped, true, false, false) == 0,
+            "black PM51 keeps the 125 ms editor ticks, halves repeats and sends power changes immediately");
+        var events = new List<int>();
+        var hidden = new ScreenRefresh();
+        for (int t = 0; t <= 1000; t += 10)
+        {
+            int hold = hidden.HoldStill(t, grouped, t == 0);
+            if (hold == 0) { events.Add(t); hidden.Sent(t); }
+            else if (hold != 500 - t % 500) throw new Exception("Black refresh deadline drifted.");
+        }
+        verify(events.SequenceEqual([0, 500, 1000]), "repeated settings wakes share a single black-frame deadline");
+    }
+
+    private static void CheckLoopPackets(Action<bool, string> verify)
+    {
+        var options = new ScreenSettings { Face = ScreenFace.Motion, Loop = true };
+        var random = new Random(42);
+        foreach (var format in new[] { PanelFormat.Classic, PanelFormat.Square, PanelFormat.Wide })
+        {
+            int size = format == PanelFormat.Square ? TrccPanel.SquareFrame : TrccProtocol.FrameBytes;
+            var reference = new byte[size];
+            random.NextBytes(reference);
+            var frames = Enumerable.Range(0, 6).Select(_ => reference.ToArray()).ToArray();
+            frames[1][0] ^= 1;
+            frames[1][^1] ^= 128;
+            random.NextBytes(frames[2]); // a dense packet takes ownership of the previous scratch
+            frames[4][127] ^= 2;
+            frames[4][128] ^= 4;
+            random.NextBytes(frames[5].AsSpan(321, 2048));
+            if (format == PanelFormat.Wide) frames[4] = frames[4][..512];
+
+            var cache = new ScreenRuntime.LoopPackets(options, frames.Length);
+            foreach (var i in new[] { 3, 0, 2, 4, 1, 5 })
+            {
+                if (cache.Get(i) != null) throw new Exception("Unexpected packet cache hit");
+                var buffer = cache.TakeBuffer();
+                if (buffer?.Length != frames[i].Length) buffer = new byte[frames[i].Length];
+                frames[i].CopyTo(buffer, 0);
+                cache.Store(i, buffer, format);
+            }
+            for (int round = 0; round < 160; ++round)
+            {
+                int i = random.Next(frames.Length);
+                if (!frames[i].AsSpan().SequenceEqual(cache.Get(i)))
+                    throw new Exception($"Stale pixels on {format} seek to {i}");
+            }
+            verify(cache.Complete && (format == PanelFormat.Wide
+                ? cache.RetainedBytes == frames.Sum(f => f.Length) : cache.RetainedBytes < size * 4),
+                $"{format} packet cache preserves every byte across sparse, dense, repeated and out-of-order frames");
+        }
     }
 
     private static void CheckReadings(Action<bool, string> verify)
@@ -118,6 +218,8 @@ internal static class ScreenEfficiencyChecks
                 }
 
                 using var clip = new ScreenClip(folder.FullName, info.Hash);
+                verify(clip.FrameEnd(0) == 100 && clip.FrameEnd(1) == 200 && clip.FrameEnd(2) == 300,
+                    "the last frame ends at the duration, including variable-length clips");
                 for (int frame = 0; frame < info.Count; frame++)
                 foreach (int angle in new[] { 0, 90, 180, 270 })
                 foreach (bool overlay in new[] { false, true })
@@ -176,6 +278,23 @@ internal static class ScreenEfficiencyChecks
             verify(Matches(picture, sample, now) && Matches(picture, default, now.AddMinutes(2)) &&
                 cache.Builds == 4 && Matches(picture with { FitImage = true }, sample, now) && cache.Builds == 5,
                 "photo overlays reuse scaled pixels across minutes and rebuild on fit changes");
+
+            foreach (var format in new[] { PanelFormat.Classic, PanelFormat.Square, PanelFormat.Wide })
+            {
+                using var runtime = new ScreenRenderer.Background();
+                byte[] reference = new byte[TrccPanel.PixelBytes(format)], rendered = new byte[reference.Length];
+                foreach (int angle in new[] { 0, 90, 180, 270 })
+                foreach (var options in new[] { monitor with { Angle = angle }, picture with { Angle = angle } })
+                foreach (var reading in new[] { sample, default, sample with { CpuTemp = 100, CpuUsage = 0, GpuUsage = 100 } })
+                {
+                    using var art = ScreenRenderer.Draw(options, reading, now, folder.FullName, format: format);
+                    ScreenRenderer.Pixels(art, reference);
+                    ScreenRenderer.RenderPixels(options, reading, now, folder.FullName, null, -1, runtime, rendered, format);
+                    if (!reference.AsSpan().SequenceEqual(rendered))
+                        throw new InvalidOperationException($"Mismatched telemetry pixels at {format}/{angle}/{options.Face}");
+                }
+                verify(runtime.Builds == 8, $"{format} live monitor and picture readouts match fresh pixels at four angles");
+            }
 
             File.AppendAllText(Path.Combine(folder.FullName, "screen.png"), "changed");
             try

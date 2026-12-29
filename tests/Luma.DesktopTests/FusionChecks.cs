@@ -11,6 +11,7 @@ internal static class FusionChecks
     {
         internal readonly List<byte[]> Requests = [];
         public bool Invalid, Closed;
+        public void CancelFeature() { }
         public void Set(byte[] report) => Requests.Add(report.ToArray());
         public void Get(byte[] report)
         {

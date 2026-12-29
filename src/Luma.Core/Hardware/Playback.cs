@@ -39,4 +39,8 @@ public sealed class Playback
         int index = Array.BinarySearch(times, position);
         return index >= 0 ? index : Math.Max(0, ~index - 1);
     }
+
+    // Use the fractional playhead after Update. A rounded-down timestamp
+    // would wake a slow clip too late, especially after a speed change.
+    internal int Until(int end) => (int)Math.Ceiling((end - _position) * 100 / _rate);
 }

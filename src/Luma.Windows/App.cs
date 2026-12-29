@@ -23,10 +23,9 @@ public sealed partial class App
     private PanelStartup? _panelStartup;
     private bool _showPending;
     private PanelClient? _view;
-    private EventWaitHandle? _activation;
-    private RegisteredWaitHandle? _registration;
-    private UpdateGate? _updates;
+    private DesktopOwnership? _ownership;
     private bool _exiting;
+    private DesktopRetirement? _retirement;
     private bool _preview;
     private string? _notice;
     private readonly DispatcherTimer _retire = new(DispatcherPriority.ApplicationIdle)
@@ -40,6 +39,7 @@ public sealed partial class App
     [STAThread]
     public static int Main(string[] args)
     {
+        using var participant = DesktopOwnership.MarkProcess();
         var app = new App();
         try
         {
@@ -72,8 +72,6 @@ public sealed partial class App
             return;
         }
         if (!await AcquireOwnerAsync(owner, intent, silent)) return;
-        _registration = ThreadPool.RegisterWaitForSingleObject(_activation!,
-            (_, _) => _dispatcher.BeginInvoke(ShowWindow), null, Timeout.Infinite, false);
 
         var store = _preview ? null : DesktopPackage.OpenSettings();
         var load = store?.Load() ?? new LoadResult(new Preferences
@@ -83,7 +81,10 @@ public sealed partial class App
         _notice = load.Notice;
         Theme.TrayOnly = true;
         Theme.Apply(load.Settings.Theme);
-        _session = new Session(load.Settings, store);
+        _session = new Session(load.Settings, store)
+        {
+            Desktop = _preview ? null : new(PawnBus.Elevated, _ownership!.TookOver, silent)
+        };
         if (store is { HasData: false })
         {
             _session.Flush();
@@ -95,8 +96,18 @@ public sealed partial class App
             _tray.Unavailable += TrayUnavailable;
         }
         _retire.Tick += (_, _) => ReleaseHiddenPanel();
-        if (!_preview && !DesktopPackage.Installed)
-            _updates = UpdateGate.Listen(owner, RequestRetirementAsync);
+        if (!_ownership!.CanStart)
+        {
+            ExitApp();
+            return;
+        }
+        _retirement = new(_session, () => _ownership.ShouldRetire, () => _ownership.CanStart,
+            () => _panels?.CanRetireAsync() ?? Task.FromResult(true), ExitApp);
+        _ownership.Publish(() => _dispatcher.BeginInvoke(() =>
+        {
+            if (!_exiting && !_retirement.Pending && _ownership.CanStart && !_session.DesktopPaused) DisplayPanel();
+        }), RequestRetirementAsync);
+        if (!_preview) _session.CheckDesktop += _retirement.CheckDesktop;
         _session.Start(foreground: !silent);
         if (!_preview)
         {
@@ -121,71 +132,91 @@ public sealed partial class App
     {
         // A delayed UI thread must not exit later on a stale update request.
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
-        return await _dispatcher.InvokeAsync(() => RetireAsync(deadline.Token),
+        return await _dispatcher.InvokeAsync(() => _retirement!.RetireAsync(deadline.Token),
             DispatcherPriority.Normal, deadline.Token).Task.Unwrap().ConfigureAwait(false);
     }
 
-    private async Task<bool> RetireAsync(CancellationToken token)
+    internal sealed class DesktopRetirement(Session session, Func<bool> shouldRetire, Func<bool> attached,
+        Func<Task<bool>> confirm, Action exit)
     {
-        if (_exiting) return true;
-        if (_session?.CanRetire != true || _panels != null && !await _panels.CanRetireAsync()) return false;
-        if (_exiting) return true;
-        if (token.IsCancellationRequested || !_session.SaveForHandoff() || token.IsCancellationRequested) return false;
-        ExitApp();
-        return true;
+        internal bool Pending { get; private set; }
+        private bool _closing;
+
+        internal void BeginClose()
+        {
+            _closing = true;
+            // No more heartbeats after this point. Even a switch since the
+            // last tick (or a transient unknown console) vetoes exit writes.
+            if (!attached()) session.PauseDesktop(true);
+        }
+
+        private bool SampleDesktop()
+        {
+            // Coalesce requests, not console samples. A slow panel may be
+            // deciding an ordinary upgrade while the active account changes.
+            bool away = shouldRetire();
+            if (away) session.PauseDesktop(true);
+            // The debounce window may have restarted after a brief return.
+            // Only a current positive console ID can resume a paused writer.
+            else if (!Pending && session.DesktopPaused && attached()) session.PauseDesktop(false);
+            return away;
+        }
+
+        internal async void CheckDesktop()
+        {
+            if (!_closing && SampleDesktop() && !Pending)
+                await RetireAsync(CancellationToken.None, detached: true);
+        }
+
+        internal async Task<bool> RetireAsync(CancellationToken token, bool detached = false)
+        {
+            if (_closing) return true;
+            if (Pending || !session.CanRetire) return false;
+            Pending = true;
+            try
+            {
+                if (!await confirm()) return false;
+                if (_closing) return true;
+                if (token.IsCancellationRequested || !session.SaveForHandoff() || token.IsCancellationRequested ||
+                    detached && !shouldRetire()) return false;
+                exit();
+                return true;
+            }
+            finally
+            {
+                Pending = false;
+                // A veto, cancellation or failed save can outlive the switch
+                // in either direction. Resume only after the console is back.
+                if (!_closing) SampleDesktop();
+            }
+        }
     }
 
     private async Task<bool> AcquireOwnerAsync(string owner, LaunchIntent intent, bool silent)
     {
-        bool End(Handoff result)
-        {
-            if (!silent && intent != LaunchIntent.Prepare && result is not (Handoff.Ready or Handoff.Cancelled))
-                MessageBox.Show(UpdateGate.Explain(result), "Luma RGB", MessageBoxButton.OK, MessageBoxImage.Information);
-            Shutdown((int)result);
-            return false;
-        }
+        _ownership = new(owner, Environment.ProcessPath ?? "", PawnBus.Elevated, DesktopPackage.Installed,
+            _preview ? null : ConsoleSeat.Current(), DesktopOwnership.Machine, DesktopOwnership.HasLegacyDesktop);
+        var result = await _ownership.EnterAsync(intent, silent, AskToSwitch, WindowsLogin.PreferAdminAsync);
+        if (result == null && _ownership.CanStart) return true;
+        result ??= Handoff.OtherDesktop;
+        bool authorized = _ownership.RequestedAdmin || intent != LaunchIntent.Normal;
+        _ownership.Dispose();
+        _ownership = null;
 
-        if (intent == LaunchIntent.Admin && !PawnBus.Elevated)
-            return End(await UpdateGate.ElevateAsync(LaunchIntent.Switch, UpdateGate.CurrentScope()));
-        bool replacing = intent != LaunchIntent.Normal;
-        for (int attempt = 0; attempt < 2; attempt++)
+        if (result == Handoff.Access && !silent && !_preview && !PawnBus.Elevated && !DesktopPackage.Installed)
         {
-            if (replacing)
-            {
-                var result = await UpdateGate.PrepareAsync(owner);
-                if (result == Handoff.Access && !PawnBus.Elevated)
-                    return End(await UpdateGate.ElevateAsync(intent == LaunchIntent.Prepare ?
-                        LaunchIntent.Prepare : LaunchIntent.Switch, UpdateGate.CurrentScope()));
-                if (intent == LaunchIntent.Prepare || result != Handoff.Ready) return End(result);
-            }
-            try
-            {
-                _activation = new EventWaitHandle(false, EventResetMode.AutoReset, owner, out var first);
-                if (first) return true;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                if (!replacing && !silent && !_preview && !PawnBus.Elevated && !DesktopPackage.Installed &&
-                    MessageBox.Show("已有高权限的 Luma RGB 正在运行。是否请求管理员权限并切换到当前程序？\n\n" +
-                        "取消将保留原程序。", "Luma RGB · 切换程序", MessageBoxButton.OKCancel,
-                        MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK)
-                    return End(await UpdateGate.ElevateAsync(LaunchIntent.Switch, UpdateGate.CurrentScope()));
-                return End(replacing ? Handoff.Access : Handoff.Cancelled);
-            }
-            catch (Exception error) when (error is IOException or WaitHandleCannotBeOpenedException)
-            { return End(Handoff.Failed); }
-            // Never let an old request displace a newer owner that won the race.
-            if (replacing) return End(Handoff.Busy);
-            if (silent || _preview || DesktopPackage.Installed || !AskToSwitch())
-            {
-                if (!silent) _activation.Set();
-                return End(Handoff.Ready);
-            }
-            _activation.Dispose();
-            _activation = null;
-            replacing = true;
+            // The requester drops every ticket before opening UAC. The elevated
+            // child checks the account, session and console all over again.
+            if (authorized || MessageBox.Show("当前程序需要管理员权限才能打开已有的控制窗口。是否继续？",
+                "Luma RGB", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK)
+                result = await UpdateGate.ElevateAsync(intent == LaunchIntent.Normal ? LaunchIntent.Admin : intent,
+                    UpdateGate.CurrentScope());
+            else result = Handoff.Cancelled;
         }
-        return End(Handoff.Busy);
+        if (!silent && intent != LaunchIntent.Prepare && result is not (Handoff.Ready or Handoff.Cancelled))
+            MessageBox.Show(UpdateGate.Explain(result.Value), "Luma RGB", MessageBoxButton.OK, MessageBoxImage.Information);
+        Shutdown((int)result.Value);
+        return false;
     }
 
     private static bool AskToSwitch()
@@ -393,17 +424,24 @@ public sealed partial class App
             return;
         }
         _exiting = true;
+        _retirement?.BeginClose();
+        _ownership?.BeginClose();
         _retire.Stop();
         if (_panels == null) ReleasePanelImage();
         _tray?.Dispose();
         _tray = null;
         _window?.ClosePanel();
-        try
-        {
-            if (_panels != null) await _panels.StopAsync();
-            if (_session != null) await _session.DisposeAsync();
-        }
+        try { await StopSessionAsync(_session, _panels == null ? null : _panels.StopAsync); }
         finally { Shutdown(); }
+    }
+
+    internal static async Task StopSessionAsync(Session? session, Func<Task>? stopPanel)
+    {
+        // The panel can be finishing a login change. Retire the owner's
+        // transports now and keep the machine lease until both have stopped.
+        var stopping = session?.DisposeAsync() ?? ValueTask.CompletedTask;
+        try { if (stopPanel != null) await stopPanel(); }
+        finally { await stopping; }
     }
 
     private void Shutdown(int code = 0)
@@ -415,11 +453,9 @@ public sealed partial class App
 
     private void Cleanup()
     {
-        _updates?.Dispose();
         ReleasePanelImage();
-        _registration?.Unregister(null);
-        _activation?.Dispose();
         _tray?.Dispose();
         _session?.Flush();
+        _ownership?.HoldThroughExit();
     }
 }

@@ -9,7 +9,8 @@ namespace Luma.Core.Hardware;
 public enum SkipCause
 {
     Unknown, Hidden, InactiveHeaders, ZeroLength, AutoSave, NoMode, InvalidDescriptor,
-    Rejected, LampUnavailable, NoLights, InvalidLayout, ReservedMsi, MemoryFirmware, MemoryLayout, MemoryProtocol
+    Rejected, LampUnavailable, NoLights, InvalidLayout, ReservedMsi, MemoryFirmware, MemoryLayout, MemoryProtocol,
+    FeatureRejected, DuplicateModel
 }
 
 public sealed record SkippedLight(LightDevice Device, string Reason, SkipCause Cause = SkipCause.Unknown, int Code = 0)
@@ -33,6 +34,8 @@ public sealed record SkippedLight(LightDevice Device, string Reason, SkipCause C
         SkipCause.MemoryFirmware => "已识别 ENE 特征，固件尚未适配。",
         SkipCause.MemoryLayout => "已识别 ENE 固件，灯珠数量与已知布局不符。",
         SkipCause.MemoryProtocol => "控制器使用其他内存灯控协议。",
+        SkipCause.FeatureRejected => "灯控回执无效或接口正忙，请退出原厂灯控后重新连接。",
+        SkipCause.DuplicateModel => "有多个相同的灯控接口，无法区分设备，已跳过该型号。",
         _ => "控制器未提供可用的跳过原因。"
     };
 }

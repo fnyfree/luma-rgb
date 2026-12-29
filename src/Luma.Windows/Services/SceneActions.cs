@@ -87,7 +87,7 @@ internal static class SceneActions
             var picker = new OpenFileDialog
             {
                 Title = "导入灯光参数", CheckFileExists = true,
-                Filter = "灯光参数 (*.json;*.txt;*.hex;*.luma)|*.json;*.txt;*.hex;*.luma|所有文件 (*.*)|*.*"
+                Filter = "灯光参数 (*.json;*.orp;*.txt;*.hex;*.luma)|*.json;*.orp;*.txt;*.hex;*.luma|所有文件 (*.*)|*.*"
             };
             if (picker.ShowDialog(window) != true) return;
             path = picker.FileName;

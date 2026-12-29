@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Luma.Windows.Hardware;
 
-internal interface IFusionHid : IDisposable
+internal interface IFusionHid : IFeaturePort
 {
     void Set(byte[] report);
     void Get(byte[] report);
@@ -65,10 +65,9 @@ internal sealed class FusionOutput : ILightOutput
             token.ThrowIfCancellationRequested();
             var buffer = new byte[FusionProtocol.Bytes];
             FusionProtocol.Request(buffer);
-            port.Set(buffer);
-            token.ThrowIfCancellationRequested();
+            port.Transfer(buffer, token, static (p, data) => p.Set(data));
             buffer.AsSpan(1).Clear();
-            port.Get(buffer);
+            port.Transfer(buffer, token, static (p, data) => p.Get(data));
             return new(port, model, FusionProtocol.Identify(buffer));
         }
         catch { port.Dispose(); throw; }
@@ -81,15 +80,13 @@ internal sealed class FusionOutput : ILightOutput
         if (_sent == target) return;
         cancellation.ThrowIfCancellationRequested();
         _protocol.Color(_frame, target);
-        _port.Set(_frame);
-        cancellation.ThrowIfCancellationRequested();
+        _port.Transfer(_frame, cancellation, static (p, data) => p.Set(data));
         _protocol.Latch(_frame);
-        _port.Set(_frame);
+        _port.Transfer(_frame, cancellation, static (p, data) => p.Set(data));
         if (_sent == null)
         {
-            cancellation.ThrowIfCancellationRequested();
             FusionProtocol.FollowEffect(_frame);
-            _port.Set(_frame);
+            _port.Transfer(_frame, cancellation, static (p, data) => p.Set(data));
             await Task.Delay(50, cancellation).ConfigureAwait(false);
         }
         Devices[0].Command!.Completed(target);
@@ -150,6 +147,7 @@ internal sealed class FusionOutput : ILightOutput
             if (!HidD_GetFeature(_handle, report, report.Length)) throw new Win32Exception();
         }
 
+        public void CancelFeature() => HidFeature.Cancel(_handle);
         public void Dispose() => _handle.Dispose();
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

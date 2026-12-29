@@ -6,7 +6,11 @@
     <SupportedOSPlatformVersion>10.0.22000.0</SupportedOSPlatformVersion>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Offscreen pixel checks must still render on a detached build desktop.
+         Keep the real application on WPF's normal power-saving defaults. -->
+    <RuntimeHostConfigurationOption Include="Switch.System.Windows.Media.ShouldRenderEvenWhenNoDisplayDevicesAreAvailable" Value="true" />
     <ProjectReference Include="../../src/Luma.Windows/Luma.Windows.csproj" />
     <Compile Include="../Luma.Tests/SdkFixtures.cs" Link="SdkFixtures.cs" />
+    <None Update="VirtualRig.html" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

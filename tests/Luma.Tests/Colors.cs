@@ -200,6 +200,39 @@ internal static class Colors
             }
             True(count is >= 1300 and <= 1430 && largest <= 2 && darkJump <= 1);
         });
+        test("All 100 breath speeds respect the transport budget and the smooth ramp's maximum slope", () =>
+        {
+            int[] levels = [1, 10, 27, 40, 65, 100];
+            int[] windows = [31, 47, 70, 83, 89, 94, 120, 165];
+            for (int speed = 1; speed <= 100; ++speed)
+            {
+                var scene = Scene.Default with { Effect = Effect.Breathe, Color = new(137, 255, 202), Speed = speed };
+                double period = 16 * Math.Pow(.1, (speed - 1) / 99d);
+                foreach (var level in levels)
+                {
+                    var minimum = Effects.Interval(scene, level);
+                    // A half ramp has a linear middle with derivative 4/3.
+                    // The two quarter turns ease to zero and never exceed it.
+                    double perSecond = 255 * level / 100d * .92 * 4 / 3 / (period / 2);
+                    foreach (var window in windows)
+                    for (int phase = 0; phase < 96; ++phase)
+                    {
+                        double t = period * phase / 96;
+                        int parts = Effects.BreathSlices(scene, level, t, minimum, window);
+                        True(parts >= 1 && parts <= Math.Max(1, (int)(window / minimum.TotalMilliseconds)));
+                        double dt = window / (1000d * parts);
+                        int bound = (int)Math.Ceiling(perSecond * dt + 1e-9);
+                        int previous = Effects.Sample(scene, level, t).G;
+                        for (int j = 1; j <= parts; ++j)
+                        {
+                            int next = Effects.Sample(scene, level, t + dt * j).G;
+                            True(Math.Abs(next - previous) <= bound);
+                            previous = next;
+                        }
+                    }
+                }
+            }
+        });
         test("Animation brightness never exceeds configured cap", () =>
         {
             foreach (var effect in Enum.GetValues<Effect>())

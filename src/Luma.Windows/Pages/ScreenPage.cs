@@ -144,6 +144,12 @@ internal sealed class ScreenPage : UserControl, IPage
                 if (speed.SelectedIndex >= 0) Edit(Options with { UpdateSeconds = Seconds[speed.SelectedIndex] });
             };
             controls.Children.Add(Row("", "数据刷新", null, speed));
+            if (!Model.IsPackaged)
+            {
+                controls.Children.Add(Separator(media));
+                controls.Children.Add(Row("", "直读 CPU 温度", "需要管理员权限和已运行的 PawnIO",
+                    Switch("直读 CPU 温度", Options.DirectCpu, v => Edit(Options with { DirectCpu = v }))));
+            }
         }
         if (Options.Face is ScreenFace.Picture or ScreenFace.Motion)
         {
@@ -281,8 +287,15 @@ internal sealed class ScreenPage : UserControl, IPage
         _source.Visibility = showSources ? Visibility.Visible : Visibility.Collapsed;
         if (showSources)
             _source.Text = (stats.Afterburner ? "MSI Afterburner" : "Windows 与显卡驱动") +
+                (stats.Adl ? "  ·  AMD ADL" : "") +
                 (stats.HwInfo ? "  ·  HWiNFO" : "") +
                 (stats.CoreTemp ? "  ·  Core Temp 核心峰值" : "") +
+                (stats.CpuDirect switch
+                {
+                    MemoryChipset.Amd => "  ·  AMD Tctl",
+                    MemoryChipset.Intel => "  ·  Intel 封装温度",
+                    _ => ""
+                }) +
                 (stats.Graphics == null ? "" : $"  ·  {stats.Graphics}") +
                 (stats.CpuTemp.HasValue ? "" : "  ·  CPU 温度不可用");
         if (_play == null) return;

@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace Luma.Core;
 
 public enum Reason { Manual, Schedule, ManualOverride, PoweredOff, ScheduledOff, Idle, Locked }
@@ -17,7 +19,18 @@ public readonly record struct LightingState(Scene Scene, int Level, Reason Reaso
 
 public static class Effects
 {
-    private static double Period(Scene scene) => 16 * Math.Pow(.1, (scene.Speed - 1) / 99d);
+    // All validated scenes share the same 100 speeds. The fast output sample,
+    // board prediction and window subdivision must use precisely the same period.
+    private static readonly double[] Periods = BuildPeriods();
+    private static double CalculatePeriod(int speed) => 16 * Math.Pow(.1, (speed - 1) / 99d);
+    private static double[] BuildPeriods()
+    {
+        var periods = new double[100];
+        for (int i = 0; i < periods.Length; i++) periods[i] = CalculatePeriod(i + 1);
+        return periods;
+    }
+    private static double Period(Scene scene) => scene.Speed is >= 1 and <= 100
+        ? Periods[scene.Speed - 1] : CalculatePeriod(scene.Speed);
     private const double BreathSlope = .92 * 8 / 3;
     private static double Peak(Scene scene, int level) =>
         Math.Max(scene.Color.R, Math.Max(scene.Color.G, scene.Color.B)) * level / 100d;
@@ -138,17 +151,24 @@ public static class Effects
 
 public static class Automation
 {
-    public static ScheduleRule? ActiveRule(Preferences settings, DateTime now) =>
-        settings.ScheduleEnabled ? settings.Rules.LastOrDefault(rule => rule.Includes(now)) : null;
+    public static ScheduleRule? ActiveRule(Preferences settings, DateTime now)
+    {
+        if (!settings.ScheduleEnabled) return null;
+        for (int i = settings.Rules.Length - 1; i >= 0; i--)
+            if (settings.Rules[i].Includes(now)) return settings.Rules[i];
+        return null;
+    }
 
     public static LightingState Evaluate(Preferences settings, DateTime localNow, TimeSpan idle, bool locked)
     {
         var rule = ActiveRule(settings, localNow);
         var held = rule != null && settings.OverrideUntil > localNow;
-        var preset = held || rule?.PresetId is not Guid id ? null
-            : settings.Presets.FirstOrDefault(p => p.Id == id);
+        Preset? preset = null;
+        if (!held && rule?.PresetId is Guid id)
+            foreach (var entry in settings.Presets)
+                if (entry.Id == id) { preset = entry; break; }
         var scene = preset?.Scene ?? settings.Current;
-        if (preset != null && rule?.Brightness is int level)
+        if (preset != null && rule?.Brightness is int level && scene.Brightness != level)
             scene = scene with { Brightness = level };
 
         if (!settings.Power) return new(scene, 0, Reason.PoweredOff, rule);
@@ -160,27 +180,36 @@ public static class Automation
         return new(scene, scene.Brightness, reason, rule);
     }
 
-    // Check actual boundary candidates, not every minute of the next week. Skip hidden overlap edges.
+    // Last matching rule wins. Only its end or the start of a higher-priority
+    // rule can change the winner. An overnight end belongs to the active span,
+    // even when today's weekday is disabled. Work in local wall-clock ticks.
     public static DateTime? NextChange(Preferences settings, DateTime now)
     {
         if (!settings.ScheduleEnabled || settings.Rules.Length == 0) return null;
-        var events = new SortedSet<DateTime>();
-        for (var day = -1; day <= 7; day++)
+        const long day = TimeSpan.TicksPerDay;
+        var clock = TimeOnly.FromDateTime(now);
+        int weekday = ((int)now.DayOfWeek + 6) % 7;
+        long earliest = long.MaxValue;
+        for (int i = settings.Rules.Length - 1; i >= 0; i--)
         {
-            var date = now.Date.AddDays(day);
-            foreach (var rule in settings.Rules)
+            var rule = settings.Rules[i];
+            uint mask = (uint)(rule.Days & ScheduleRule.Daily);
+            if (!rule.Enabled || mask == 0 || rule.Start == rule.End) continue;
+            if (rule.Includes(now))
             {
-                if (!rule.Enabled || (rule.Days & ScheduleRule.DayBit(date.DayOfWeek)) == 0) continue;
-                var start = date.Add(rule.Start.ToTimeSpan());
-                var end = date.AddDays(rule.End < rule.Start ? 1 : 0).Add(rule.End.ToTimeSpan());
-                if (start > now) events.Add(start);
-                if (end > now) events.Add(end);
+                earliest = Math.Min(earliest, rule.End.Ticks + (rule.End > clock ? 0 : day));
+                break;
             }
+            // Duplicate the seven-bit week before shifting today to bit 0.
+            // Bit 7 keeps next week's start if today's start already passed.
+            uint days = (mask | (mask << 7)) >> weekday;
+            if (rule.Start <= clock) days &= ~1u;
+            long start = day * BitOperations.TrailingZeroCount(days) + rule.Start.Ticks;
+            earliest = Math.Min(earliest, start);
         }
-        var before = ActiveRule(settings, now)?.Id;
-        foreach (var candidate in events)
-            if (ActiveRule(settings, candidate)?.Id != before) return candidate;
-        return null;
+        // Preferences.Validate guarantees distinct rule IDs and nonempty intervals.
+        var date = now.Date;
+        return earliest > DateTime.MaxValue.Ticks - date.Ticks ? null : date.AddTicks(earliest);
     }
 
     public static Preferences ManualScene(Preferences settings, Scene scene, DateTime now, bool turnOn = false)
@@ -206,7 +235,8 @@ public static class Automation
     public static Preferences Expire(Preferences settings, DateTimeOffset now)
     {
         if (settings.SleepAt <= now) settings = settings with { Power = false, SleepAt = null };
-        if (settings.OverrideUntil <= now.LocalDateTime) settings = settings with { OverrideUntil = null };
+        if (settings.OverrideUntil is { } end && end <= now.LocalDateTime)
+            settings = settings with { OverrideUntil = null };
         return settings;
     }
 }

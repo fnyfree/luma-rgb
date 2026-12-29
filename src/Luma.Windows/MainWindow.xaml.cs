@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Windows.Input;
 using System.Windows.Threading;
 using Luma.Core.Hardware;
+using Luma.Windows.Hardware;
 using Luma.Windows.Pages;
 using Luma.Windows.Services;
 
@@ -18,7 +19,7 @@ public partial class MainWindow : Window
     private readonly RadioButton[] _navigation;
     private readonly Dictionary<string, UserControl> _pages = [];
     private bool _allowClose;
-    private bool _compact;
+    private bool _compact, _requestingAdmin;
 
     internal Session Session { get; }
     internal Action? RequestExit { get; set; }
@@ -135,7 +136,9 @@ public partial class MainWindow : Window
 
     private void PreviewVisibility()
     {
-        bool active = IsVisible && WindowState != WindowState.Minimized && (IsActive || Session.IsPreviewSession);
+        bool visible = IsVisible && WindowState != WindowState.Minimized;
+        if (!visible && PageHost.Content is HomePage home) home.Preview.DropLayers();
+        bool active = visible && (IsActive || Session.IsPreviewSession);
         Session.SetPreviewVisible(active && HomeLink.IsChecked == true);
         Session.WatchScreen(active && ScreenLink.IsChecked == true);
     }
@@ -164,6 +167,32 @@ public partial class MainWindow : Window
 
     internal void Go(int page) => _navigation[page == 5 && !Session.HasScreen ? 3 : page].IsChecked = true;
     internal void PageTop() => Scroller.ScrollToTop();
+
+    internal Button AdministratorButton()
+    {
+        var button = Elements.Button("以管理员身份重启", "Lock", RestartAsAdministrator);
+        button.IsEnabled = !Session.IsPreviewSession && !Session.IsPackaged && !PawnBus.Elevated;
+        return button;
+    }
+
+    private async void RestartAsAdministrator()
+    {
+        if (_requestingAdmin || Session.IsPreviewSession || Session.IsPackaged || PawnBus.Elevated) return;
+        if (!Session.SaveForHandoff())
+        {
+            ToastMessage(UpdateGate.Explain(Handoff.Busy));
+            return;
+        }
+        _requestingAdmin = true;
+        try
+        {
+            // The successor checks the tray's save and drain verdict. A cancelled
+            // prompt leaves both the current process and the login preference alone.
+            var result = await Task.Run(() => UpdateGate.ElevateAsync(LaunchIntent.Admin, UpdateGate.CurrentScope()));
+            if (result != Handoff.Ready) ToastMessage(UpdateGate.Explain(result));
+        }
+        finally { _requestingAdmin = false; }
+    }
 
     internal void ToastMessage(string message)
     {

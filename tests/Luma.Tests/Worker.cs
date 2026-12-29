@@ -21,6 +21,8 @@ internal static class Worker
         internal volatile bool Busy, Fail, Block, WaitForConnection, AbortAsIoError, BatchTimeout, AbortAsInvalidData,
             FailDisposal, FailDisposalAsCom, FailDisposalAsTimeout, ReservedBoard;
         internal int Opens, Disposals, Conflicts;
+        internal bool BoardCadence;
+        internal int DuplicateChecks;
         internal bool Reusable;
         internal bool UnsupportedMemory;
         internal Action<CancellationToken>? OnToken;
@@ -55,7 +57,9 @@ internal static class Worker
 
         private sealed class Output(Backend parent) : IHeaderOutput
         {
-            public IReadOnlyList<LightDevice> Devices { get; } = parent.ReservedBoard ? [] : [new("a", "Test", "Mock", 2)];
+            public IReadOnlyList<LightDevice> Devices { get; } = parent.ReservedBoard ? [] :
+                [new("a", "Test", "Mock", 2) { Cadence = parent.BoardCadence ? new(board: true) : null }];
+            public bool NeedsWrite { get { Interlocked.Increment(ref parent.DuplicateChecks); return false; } }
             public IReadOnlyList<SkippedLight> Skipped { get; } = parent.ReservedBoard ?
                 [SkippedLight.Known(new("b", "Board", "MSI", 0, DeviceClass.Motherboard), SkipCause.ReservedMsi)] : [];
             public string Description => "Mock";
@@ -231,6 +235,45 @@ internal static class Worker
             Equal(1, b.Opens);
             Equal(1, b.Disposals);
             True(b.Colors.IsEmpty && b.Reports.All(r => r.Fault == null));
+        });
+        test("Repeated board windows still honor fast colors, periodic checks, edits, diagnostics and final off", async () =>
+        {
+            var routes = new Routes();
+            var board = routes.Board;
+            board.BoardCadence = true;
+            var time = new FakeTime();
+            var target = new Rgb(51, 82, 60);
+            var sample = new AnimationSample(Effect.Breathe, target);
+            var regular = settings with { Output = OutputKind.Auto };
+            await using (var router = new OutputRouter(routes, routes.Reports.Enqueue, time))
+            {
+                router.Send(regular, Rgb.White);
+                await Until(() => routes.Reports.Any(r => r.Devices.Count == 2));
+                for (byte g = 1; g <= 8; g++)
+                {
+                    router.Send(regular, new(5, g, 12), animation: sample);
+                    await Until(() => routes.Gpu.Colors.Count == g + 1 && board.Colors.Count >= 2);
+                }
+                Equal(target, board.Colors.Last());
+                Equal(0, board.DuplicateChecks);
+                time.Advance(1);
+                router.Send(regular, new(5, 9, 12), animation: sample);
+                await Until(() => board.DuplicateChecks == 1);
+                router.Send(regular, Rgb.Black, animation: sample);
+                await Until(() => board.Colors.Last() == Rgb.Black);
+                router.Send(regular, new(5, 10, 12), animation: sample);
+                await Until(() => board.Colors.Last() == target);
+                router.Send(regular with { Excluded = ["a"] }, new(5, 11, 12), animation: sample);
+                await Until(() => board.Colors.Last() == Rgb.Black);
+                router.Send(regular, target, phase: HeaderPhase.Colors);
+                await Until(() => board.Phases.Last() == HeaderPhase.Colors);
+                router.Send(regular, new(5, 12, 12), animation: sample);
+                await Until(() => board.Phases.Last() == HeaderPhase.None);
+                router.Send(regular, Rgb.Black);
+            }
+            Equal(Rgb.Black, board.Colors.Last());
+            Equal(Rgb.Black, routes.Gpu.Colors.Last());
+            Equal(1, board.Opens);
         });
         test("A stable animated route observes timed conflict checks, refresh, pause, preview and the last blackout", async () =>
         {

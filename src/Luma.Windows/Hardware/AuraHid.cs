@@ -11,6 +11,10 @@ internal sealed record AuraInterface(string Path, ushort Product, ushort UsagePa
 {
     internal bool Compatible => (AuraProtocol.Supported(Product) || AuraProtocol.Addressable(Product)) &&
         HidProfile.Aura.Matches(new HidShape(UsagePage, Usage, InputSize, OutputSize, Error: Error));
+
+    // A connected writer already has the exact interface path. Probe that path
+    // afresh so removal or a descriptor change still triggers full rediscovery.
+    internal bool StillPresent(Func<string, HidShape> read) => Compatible && HidProfile.Aura.Matches(read(Path));
 }
 
 internal static class AuraHid
@@ -23,6 +27,7 @@ internal static class AuraHid
         [FieldOffset(4)] internal ushort InputLength;
         [FieldOffset(6)] internal ushort OutputLength;
         [FieldOffset(8)] internal ushort FeatureLength;
+        [FieldOffset(58)] internal ushort FeatureButtons;
         [FieldOffset(60)] internal ushort FeatureValues;
     }
 
@@ -49,6 +54,9 @@ internal static class AuraHid
 
     [DllImport("hid.dll")]
     private static extern int HidP_GetCaps(IntPtr data, out Caps caps);
+
+    [DllImport("hid.dll")]
+    private static extern int HidP_InitializeReportForID(int type, byte id, nint data, [Out] byte[] buffer, int length);
 
     [DllImport("hid.dll")]
     private static extern int HidP_GetValueCaps(int type, [Out] ValueCaps[] values, ref ushort length, nint data);
@@ -80,9 +88,48 @@ internal static class AuraHid
     }
 
     // Metadata only. No read/write access, feature report, input event or serial number.
+    // Feature-only access never requests GENERIC_READ or GENERIC_WRITE and
+    // cannot read input events. Check report zero against the live descriptor.
+    internal static SafeFileHandle OpenFeatureZero(string path, int length)
+    {
+        var file = CreateFileW(path, 0, FileShare.ReadWrite, 0, FileMode.Open, 0, 0);
+        try
+        {
+            if (file.IsInvalid || !HidD_GetPreparsedData(file, out var data)) throw new Win32Exception();
+            try
+            {
+                if (HidP_GetCaps(data, out var caps) < 0 || caps.FeatureLength != length ||
+                    HidP_InitializeReportForID(2, 0, data, new byte[length], length) < 0)
+                    throw new InvalidDataException("灯控特征报告不匹配。");
+                return file;
+            }
+            finally { HidD_FreePreparsedData(data); }
+        }
+        catch { file.Dispose(); throw; }
+    }
+
     internal static HidShape Shape(string path) => Shape(path, false);
 
-    private static HidShape Shape(string path, bool features)
+    // HidP initialises an in-memory packet from the descriptor. This sends
+    // nothing to the device. A maximum length alone cannot prove an ID exists.
+    internal static bool AcceptsRgbReports(SafeFileHandle file, UsbOwner owner)
+    {
+        if (owner is not (UsbOwner.UniHub or UsbOwner.Wooting or UsbOwner.Keychron)) return true;
+        if (!HidD_GetPreparsedData(file, out var data)) return false;
+        try
+        {
+            bool Report(int kind, byte id, int bytes) =>
+                HidP_InitializeReportForID(kind, id, data, new byte[bytes], bytes) >= 0;
+            if (owner == UsbOwner.Keychron)
+                return Report(0, 0, KeychronProtocol.Bytes) && Report(1, 0, KeychronProtocol.Bytes);
+            return owner == UsbOwner.UniHub
+                ? Report(1, UniHubProtocol.Report, UniHubProtocol.Size)
+                : Report(2, 1, 8) && Report(1, WootingProtocol.OutputReport, WootingProtocol.Size);
+        }
+        finally { HidD_FreePreparsedData(data); }
+    }
+
+    internal static HidShape Shape(string path, bool features)
     {
         using var handle = CreateFileW(path, 0, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0, IntPtr.Zero);
         return Metadata(handle, features);
@@ -101,6 +148,8 @@ internal static class AuraHid
             const int hidFeature = 2;
             var fields = new ValueCaps[count];
             if (HidP_GetValueCaps(hidFeature, fields, ref count, data) < 0 || count > fields.Length) return shape;
+            if (HidProfile.Mystic.Matches(shape) && (caps.FeatureButtons != 0 || count != fields.Length ||
+                fields.Any(f => f.Alias != 0))) return shape;
             return shape with { Fields = HidFields.From(caps.FeatureLength, fields.Take(count)
                 .Where(f => f.Alias == 0).Select(f => (f.ReportId, f.Bits, f.Count))) };
         }

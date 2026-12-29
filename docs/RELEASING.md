@@ -12,7 +12,9 @@ Get-FileHash .\dist\compact\Luma.exe -Algorithm SHA256
 Get-AuthenticodeSignature .\dist\compact\Luma.exe
 ```
 
-默认生成精简版 `compact`、便携版 `portable` 和源码归档。便携版自带 .NET 运行时。两个基础版本均不附带安装程序。四种桌面构建都内嵌两份通过 SHA-256 校验的 PawnIO 总线模块，随包附上对应许可。
+默认生成精简版 `compact`、便携版 `portable` 和源码归档。便携版自带 .NET 运行时。两个基础版本均不附带安装程序。四种桌面构建都内嵌两份 PawnIO 总线模块和两份 CPU 测温模块，随包附上对应许可。打包时依据 `Native.json` 分别校验四个原始文件的长度和 SHA-256。
+
+自 1.3.2 起，四种 Windows 包都会带上 [CHANGELOG.md](CHANGELOG.md)。发布前将 `UNRELEASED.md` 中对应条目归入更新日志，保留相对链接指向包内同级文件。仅存在于仓库的资料请链接到对应标签。
 
 归档按固定顺序和时间戳写入，逐个条目读回并核对哈希。运行目录中可能保存用户自己的 `Data`，**只分发脚本生成的归档**。不要直接压缩运行目录。
 
@@ -21,6 +23,8 @@ Get-AuthenticodeSignature .\dist\compact\Luma.exe
 从源码 ZIP 解压到空目录，用相同版本的工具再次生成未签名包。对照 `SHA256SUMS.txt` 与 `EXECUTABLES.sha256`。时间戳签名会改变二进制文件，签名版本应另行检查签名者、时间戳、文件哈希以及源代码构建记录。
 
 ## 离线包
+
+仅供本地验证时，在打包命令中加 `-LocalTest`。测试包输出到 `artifacts/local-test`，ZIP 文件名和解压根目录含 `-local`，程序包内附 `UNRELEASED.md`。不会更改程序集版本或覆盖正式发布的 `dist` 目录。
 
 新电脑离线接入硬件时，推荐使用 `full`。先在联网的构建机上获取原始文件，再生成两份额外的离线归档。这两条命令不会安装驱动，也不会启动硬件扫描。
 
@@ -37,6 +41,8 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Offline
 两份离线包都要保留主程序旁的 `Components` 目录，其中有未修改的 PawnIO 安装程序和 `manifest.json`。不得混入旧版 OpenRGB MSI、解包后的兼容引擎、配置、测量数据或本地验证工具。驱动安装包保留上游签名，不参与 Luma 的签名。使用者自行决定是否安装。单独验证旧版兼容引擎时才使用 `components.ps1 -IncludeEngine`。
 
 默认缓存目录是 `.tools/official`。改用已有目录时，分别传入 `-Cache` 和 `-ComponentCache`。脚本校验两份离线包的必需文件，打包后再用 [桌面测试](TESTING.md) 检查 `dist/full/Components` 中的实际文件。仅在整个构建成功后使用本次产物。此时 `SHA256SUMS.txt` 列出五份 ZIP，`EXECUTABLES.sha256` 列出四个目录的主程序。
+
+复现 GitHub 正式发布时还需生成第六份 ZIP，即第三方源码。完整命令见下方的[本地预检](#本地预检)。
 
 ## GitHub 自动发布
 
@@ -57,9 +63,9 @@ pwsh -NoProfile -File .\scripts\build.ps1 -Package -Offline
 - 同一提交的自动草稿可补传缺少的文件。若草稿来自人工、提交已变、已有附件校验失败或标签指向其他提交，任务会停止。先核实草稿与标签归属，再决定如何处理。已公开的版本不会被覆盖。
 - 上游安装程序、签名或源码摘要变化时，先核对[第三方说明](../NOTICE.md)和[来源清单](../scripts/third-party-sources.json)，保留校验。需要复现旧版时，可从对应 Release 的 `third-party-sources` 归档恢复原始源码文件。
 
-### 本地复核
+### 本地预检
 
-可在本地运行以下步骤预检发布文件，默认不会上传或发布。
+以下步骤构建四种 Windows 包，运行测试并核对发布说明、下载文件名和摘要。默认不会上传或发布。
 
 ```powershell
 pwsh -NoProfile -File .\scripts\components.ps1 -Fetch

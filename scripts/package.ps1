@@ -4,7 +4,8 @@ using namespace System.IO
 using namespace System.IO.Compression
 using namespace System.Security.Cryptography
 [CmdletBinding()]
-param([Parameter(Mandatory)] [string] $Staging, [switch] $Offline, [string] $ComponentCache, [switch] $ThirdPartySources)
+param([Parameter(Mandatory)] [string] $Staging, [switch] $Offline, [string] $ComponentCache,
+    [switch] $ThirdPartySources, [switch] $LocalTest)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $env:DOTNET_PROCESSOR_COUNT = '1'
@@ -18,10 +19,13 @@ if ([Path]::GetDirectoryName($stagingPath) -ne $publishRoot -or
     throw 'Unexpected staging directory.'
 }
 
-$dist = [Directory]::CreateDirectory((Join-Path $root 'dist')).FullName
+# A private build must not replace files that the release script can pick up.
+$folder = if ($LocalTest) { 'artifacts/local-test' } else { 'dist' }
+$dist = [Directory]::CreateDirectory((Join-Path $root $folder)).FullName
 $props = [xml][File]::ReadAllText((Join-Path $root 'Directory.Build.props'))
 $version = $props.SelectSingleNode('/Project/PropertyGroup/Version').InnerText
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a three-component version.' }
+if ($LocalTest) { $version += '-local' }
 $hashes = [Collections.Generic.List[string]]::new()
 $executables = [Collections.Generic.List[string]]::new()
 
@@ -127,11 +131,14 @@ foreach ($flavor in 'compact', 'portable') {
         'LICENSE' = Join-Path $root 'LICENSE'
         'NOTICE.md' = Join-Path $root 'NOTICE.md'
         '快速开始.md' = Join-Path $root 'docs/快速开始.md'
+        'CHANGELOG.md' = Join-Path $root 'docs/CHANGELOG.md'
         'HARDWARE.md' = Join-Path $root 'docs/HARDWARE.md'
         'BOARDS.md' = Join-Path $root 'docs/BOARDS.md'
         'SCREEN.md' = Join-Path $root 'docs/SCREEN.md'
+        'INTEGRATIONS.md' = Join-Path $root 'docs/INTEGRATIONS.md'
         'examples/scene.schema.json' = Join-Path $root 'docs/scene.schema.json'
     }
+    if ($LocalTest) { $items['UNRELEASED.md'] = Join-Path $root 'docs/UNRELEASED.md' }
     foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'examples') -File) {
         if ($file.Extension -in '.json', '.hex', '.txt') { $items["examples/$($file.Name)"] = $file.FullName }
     }
@@ -174,15 +181,18 @@ function Add-LumaSource([string] $Folder) {
             if ($item.Name -notin 'obj','bin','.vs','.git','.tools','artifacts','dist') { Add-LumaSource $item.FullName }
             continue
         }
-        if ($item.Extension -notin '.cs','.xaml','.csproj','.manifest','.ico','.md','.png','.json',
-            '.hex','.txt','.ps1','.yml','.yaml') { continue }
         $key = [Path]::GetRelativePath($root, $item.FullName).Replace('\', '/')
+        # Include only the empty virtual replay template, never generated HTML reports.
+        if ($key -cne 'tests/Luma.DesktopTests/VirtualRig.html' -and
+            $item.Extension -notin '.cs','.xaml','.csproj','.manifest','.ico','.md','.png','.json',
+            '.hex','.txt','.ps1','.yml','.yaml') { continue }
         $source[$key] = $item.FullName
     }
 }
-# Two unmodified, hash-pinned PawnIO modules are required to rebuild the executable.
-if ($manifest.Modules.Count -ne 2) { throw 'Unexpected module count.' }
-foreach ($name in 'SmbusPIIX4.bin', 'SmbusI801.bin') {
+# Only these unmodified, hash-pinned PawnIO modules are needed to rebuild the executable.
+$requiredModules = 'SmbusPIIX4.bin', 'SmbusI801.bin', 'AMDFamily17.bin', 'IntelMSR.bin'
+if ($manifest.Modules.Count -ne $requiredModules.Count) { throw 'Unexpected module count.' }
+foreach ($name in $requiredModules) {
     $key = "src/Luma.Windows/Hardware/Modules/$name"
     $file = Get-Item -LiteralPath (Join-Path $root $key)
     $expected = @($manifest.Modules | Where-Object Path -CEQ $name)

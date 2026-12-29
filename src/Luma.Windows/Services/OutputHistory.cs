@@ -129,6 +129,7 @@ internal sealed class OutputHistory
                 "igame" => OutputKind.Colorful,
                 "nv" => OutputKind.Nvidia,
                 "lamp" => OutputKind.Windows,
+                "wled" => OutputKind.Wled,
                 "asus" => OutputKind.AuraSdk,
                 _ => OutputKind.Auto
             };
@@ -142,9 +143,26 @@ internal sealed class OutputHistory
             {
                 "fusion" when pid is 0x5702 or 0x5711 => OutputKind.Fusion,
                 "aerox" when SteelSeriesUsb.Direct(pid) => OutputKind.SteelSeries,
+                "steel" when SteelSeriesUsb.Extra(pid) => OutputKind.SteelSeries,
+                "chroma" when ChromaProtocol.Find(pid) != null => OutputKind.Chroma,
+                "woot" when WootingProtocol.Supported(pid) => OutputKind.Wooting,
+                "kcvia" when KeychronProtocol.Supported(pid) => OutputKind.Keychron,
                 _ => OutputKind.Auto
             };
-        if (prefix is not "aura" || value[4] != '-' || value[5] is < '0' or > '4') return OutputKind.Auto;
+        if (value[4] != '-') return OutputKind.Auto;
+        if (prefix is "unisl" && UniHubProtocol.Supported(pid) && value[5] is >= '1' and <= '4')
+            return OutputKind.UniHub;
+        if (prefix is "logi" && LogitechProtocol.Supported(pid) && value[5] is >= '0' and <= '7')
+            return OutputKind.Logitech;
+        if (prefix is "mystic" && pid == MysticProtocol.Product && value[5] is >= '0' and <= '4')
+            return OutputKind.Mystic;
+        if (prefix is "nzxt" && value[5] is >= '1' and <= '6' && value[5] - '0' <= NzxtProtocol.Channels(pid))
+            return NzxtProtocol.Kraken(pid) ? OutputKind.Kraken : OutputKind.Nzxt;
+        if (prefix is "poly" && PolychromeProtocol.Supported(pid) && value[5] is >= '0' and <= '7')
+            return OutputKind.Polychrome;
+        if (prefix is "corsair" && value[5] is '1' or '2' && value[5] - '0' <= CorsairProtocol.Ports(pid))
+            return OutputKind.Corsair;
+        if (prefix is not "aura" || value[5] is < '0' or > '4') return OutputKind.Auto;
         if (AuraProtocol.Supported(pid)) return OutputKind.Aura;
         return value[5] != '4' && AuraProtocol.Addressable(pid) ? OutputKind.AuraAddressable : OutputKind.Auto;
     }

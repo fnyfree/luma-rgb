@@ -21,7 +21,12 @@ internal sealed class TransferCadence(bool board = false)
         _used = 0;
         _samples.AsSpan().Sort();
         int ms = _samples[5];
-        int recommended = Math.Min(165, ms + Math.Max(2, ms / 12));
+        // Pacing a whole board also sets the sampling windows for RAM and
+        // graphics. If the middle of the batch is already spread out, its
+        // upper quartile includes some scheduling slack. Keep at least
+        // two milliseconds of padding before applying the existing cap.
+        int spread = Board ? ms - _samples[2] : 0;
+        int recommended = Math.Min(165, ms + Math.Max(2, ms / 12 - spread));
         if (_period == 0 || Math.Abs(recommended - _period) >= Math.Max(3, _period / 12))
             Volatile.Write(ref _period, recommended);
     }

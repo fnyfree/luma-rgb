@@ -13,6 +13,30 @@ internal static class Schedules
     private static LightingState At(Preferences p, DateTime time, int idleSeconds = 0, bool locked = false) =>
         Automation.Evaluate(p, time, TimeSpan.FromSeconds(idleSeconds), locked);
 
+    // Independent oracle. Enumerate the weekly timeline and test the effective
+    // winner at every start/end, including yesterday's overnight intervals.
+    private static DateTime? ReferenceEdge(Preferences p, DateTime now)
+    {
+        Guid? Winner(DateTime t) => p.Rules.LastOrDefault(rule => rule.Includes(t))?.Id;
+        var initial = Winner(now);
+        DateTime? edge = null;
+        void Consider(DateTime t)
+        {
+            if (t > now && (edge == null || t < edge) && Winner(t) != initial) edge = t;
+        }
+        for (int d = -1; d <= 7; d++)
+        {
+            var date = now.Date.AddDays(d);
+            foreach (var rule in p.Rules)
+            {
+                if (!rule.Enabled || (rule.Days & ScheduleRule.DayBit(date.DayOfWeek)) == 0) continue;
+                Consider(date + rule.Start.ToTimeSpan());
+                Consider(date.AddDays(rule.End < rule.Start ? 1 : 0) + rule.End.ToTimeSpan());
+            }
+        }
+        return edge;
+    }
+
     public static void Register(Action<string, Action> test)
     {
         test("Schedule includes start and excludes end", () =>
@@ -138,6 +162,40 @@ internal static class Schedules
             var now = Monday.AddHours(13);
             True(!At(p, now).IsLit);
             True(At(Automation.Power(p, true, now), now).IsLit);
+        });
+        test("Next boundary matches the full weekly timeline across all masks and overlapping priorities", () =>
+        {
+            var random = new Random(129872);
+            for (int pass = 0; pass < 512; pass++)
+            {
+                int count = pass < 254 ? 1 : random.Next(2, Preferences.MaxRules + 1);
+                var rules = new ScheduleRule[count];
+                for (int i = 0; i < count; i++)
+                {
+                    var seed = (i + pass) % 2 == 0 ? Night : Work;
+                    var start = i == 0 ? seed.Start : new TimeOnly(random.Next(24), random.Next(4) * 15);
+                    var end = i == 0 ? seed.End : start.AddMinutes(random.Next(1, 96) * 15);
+                    rules[i] = seed with { Id = Guid.NewGuid(), Enabled = i == 0 || random.Next(4) != 0,
+                        Days = i == 0 ? (pass % 127) + 1 : random.Next(1, 128), Start = start, End = end };
+                }
+                var p = (Defaults with { Rules = rules }).Validate();
+                var date = DateTime.SpecifyKind(Monday.AddDays(pass % 7), (DateTimeKind)(pass % 3));
+                var chosen = rules[^1];
+                foreach (var t in new[] { date + chosen.Start.ToTimeSpan(), date + chosen.End.ToTimeSpan(),
+                    date.AddTicks(random.NextInt64(TimeSpan.TicksPerDay)) })
+                foreach (var now in new[] { t.AddTicks(-1), t, t.AddTicks(1) })
+                {
+                    var edge = Automation.NextChange(p, now);
+                    Equal(ReferenceEdge(p, now), edge);
+                    True(edge == null || edge > now && edge.Value.Kind == now.Kind);
+                }
+            }
+        });
+        test("Scheduling at the DateTime limits does not wrap or invent unreachable dates", () =>
+        {
+            var p = Defaults with { Rules = [Work] };
+            Equal(DateTime.MinValue.AddHours(9), Automation.NextChange(p, DateTime.MinValue));
+            Equal(null, Automation.NextChange(p, DateTime.MaxValue));
         });
         test("Every weekday mask agrees with a reference timeline", () =>
         {

@@ -11,7 +11,7 @@ internal enum PawnLibrary { Missing, Unreadable, Different, Verified }
 
 // No third-party executable, socket, permanent helper, writable plugin folder
 // or new kernel component. Use the x64 library from the signed PawnIO setup.
-internal sealed class PawnBus : IEneBus
+internal sealed partial class PawnBus : IEneBus
 {
     private const string LockName = @"Global\Access_SMBUS.HTP.Method";
     private readonly MemoryChipset _host;
@@ -70,6 +70,11 @@ internal sealed class PawnBus : IEneBus
             MemoryChipset.Intel => "SmbusI801.bin",
             _ => throw Unsupported()
         };
+        return ReadPinnedModule(file);
+    }
+
+    private static byte[] ReadPinnedModule(string file)
+    {
         var expected = ComponentStore.Native.Modules.Single(f => f.Path == file);
         using var stream = typeof(PawnBus).Assembly.GetManifestResourceStream("Luma.PawnIO." + file);
         if (stream == null || stream.Length != expected.Size) throw BadModule();
@@ -85,7 +90,7 @@ internal sealed class PawnBus : IEneBus
     private static OutputIOException BadModule() =>
         new(OutputProblem.MemoryModule, "无法验证或加载内置的 PawnIO 总线模块。");
     private static OutputIOException Access() =>
-        new(OutputProblem.MemoryAccess, "请完全退出 Luma，再以管理员身份启动以控制内存。");
+        new(OutputProblem.MemoryAccess, "请在「设置」中选择「以管理员身份重启」以控制内存。");
     private static OutputIOException Driver() =>
         new(OutputProblem.DriverVersion, "未匹配到 PawnIO 2.2.0 x64 组件，请在硬件扩展中检查驱动。");
 

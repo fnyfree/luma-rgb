@@ -54,9 +54,12 @@ internal static class BoardIndex
             }
             else
             {
-                True(route == "无" && vid is "0DB0" or "1462", line);
                 bool shared = vid == "0DB0";
+                True((vid is "0DB0" or "1462") && route == (shared ? "直控实验" : "无"), line);
                 string board = shared ? name : $"Board ({name})";
+                True(MysticProtocol.PortCount(board) == (shared ? zones : 0), line);
+                True(MysticProtocol.PortCount(board + " unknown revision") == 0, line);
+                if (shared) True(product == MysticProtocol.Product && MysticProtocol.PortCount("MSI " + board) == zones, line);
                 layout = MsiHeaders.Match(board, shared ? "MSI Mystic Light Device (761-byte)" :
                     "MSI Mystic Light Device (185-byte)", path, zones, modes, 0);
                 ushort vendor = ushort.Parse(vid, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);

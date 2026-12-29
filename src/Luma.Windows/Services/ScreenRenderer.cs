@@ -24,10 +24,46 @@ internal static class ScreenRenderer
     internal sealed class Background : IDisposable
     {
         private D.Bitmap? _image;
+        private PanelFormat _format;
         private (int Angle, long Minute, string? Folder, string? Hash, bool Fit, long Size, long WriteTime) _key;
+        private Dictionary<float, D.Font>? _fonts;
+        private D.StringFormat? _center;
+        private D.SolidBrush? _ink;
+        private D.Pen? _stroke;
         internal int Builds { get; private set; }
 
-        internal D.Bitmap Copy(ScreenSettings settings, DateTime now, string? folder)
+        // Only the fixed sizes of the dynamic readouts use this cache. They
+        // belong to this worker, never the UI or a process-wide font table.
+        internal D.Font Font(float size)
+        {
+            _fonts ??= [];
+            if (!_fonts.TryGetValue(size, out var font))
+                _fonts.Add(size, font = new D.Font("Segoe UI", size, D.FontStyle.Bold, D.GraphicsUnit.Pixel));
+            return font;
+        }
+        internal D.StringFormat Center => _center ??= Centered();
+
+        // The LCD owner draws each primitive synchronously. Share just one
+        // brush and one rounded pen, including while overlaying a video.
+        internal D.SolidBrush Ink(D.Color color)
+        {
+            if (_ink == null) _ink = new(color);
+            else if (_ink.Color != color) _ink.Color = color;
+            return _ink;
+        }
+
+        internal D.Pen Stroke(D.Color color, float width)
+        {
+            if (_stroke == null) _stroke = Rounded(color, width);
+            else
+            {
+                _stroke.Color = color;
+                _stroke.Width = width;
+            }
+            return _stroke;
+        }
+
+        private D.Bitmap Get(ScreenSettings settings, DateTime now, string? folder, PanelFormat format)
         {
             bool picture = settings.Face == ScreenFace.Picture;
             if (picture && (folder == null || settings.ImageHash == null))
@@ -37,21 +73,47 @@ internal static class ScreenRenderer
             var key = (settings.Angle, picture ? -1L : now.Ticks / TimeSpan.TicksPerMinute,
                 picture ? folder : null, picture ? settings.ImageHash : null, picture && settings.FitImage,
                 file?.Length ?? 0, file?.LastWriteTimeUtc.Ticks ?? 0);
-            if (_image == null || _key != key)
+            if (_image == null || _key != key || _format != format)
             {
-                Clear();
-                _image = DrawBase(settings, now, folder, null, 0);
+                ClearImage();
+                _image = DrawBase(settings, now, folder, null, 0, format);
+                _format = format;
                 _key = key;
                 Builds++;
             }
-            return _image.Clone(new D.Rectangle(0, 0, _image.Width, _image.Height), PixelFormat.Format32bppArgb);
+            return _image;
         }
 
-        internal void Clear()
+        internal D.Bitmap Copy(ScreenSettings settings, DateTime now, string? folder, PanelFormat format = PanelFormat.Classic)
+        {
+            var image = Get(settings, now, folder, format);
+            return image.Clone(new D.Rectangle(0, 0, image.Width, image.Height), PixelFormat.Format32bppArgb);
+        }
+
+        internal void CopyTo(ScreenSettings settings, DateTime now, string folder, PanelFormat format, byte[] output)
+            => Pixels(Get(settings, now, folder, format), output);
+
+        internal void ClearImage()
         {
             _image?.Dispose();
             _image = null;
             _key = default;
+        }
+
+        internal void Clear()
+        {
+            ClearImage();
+            if (_fonts != null)
+            {
+                foreach (var font in _fonts.Values) font.Dispose();
+                _fonts = null;
+            }
+            _center?.Dispose();
+            _center = null;
+            _ink?.Dispose();
+            _ink = null;
+            _stroke?.Dispose();
+            _stroke = null;
         }
 
         public void Dispose() => Clear();
@@ -67,38 +129,46 @@ internal static class ScreenRenderer
     }
 
     public static D.Bitmap Draw(ScreenSettings settings, MonitorSample sample, DateTime now, string? folder,
-        ScreenClip? clip = null, int frame = 0, Background? background = null)
+        ScreenClip? clip = null, int frame = 0, Background? background = null, PanelFormat format = PanelFormat.Classic)
     {
         bool monitor = settings.Face == ScreenFace.Monitor;
         bool overlay = settings.Overlay && settings.Face is ScreenFace.Picture or ScreenFace.Motion;
         bool cache = monitor || overlay && settings.Face == ScreenFace.Picture;
         if (!cache) background?.Clear();
         var bitmap = cache && background != null
-            ? background.Copy(settings, now, folder)
-            : DrawBase(settings, now, folder, clip, frame);
+            ? background.Copy(settings, now, folder, format)
+            : DrawBase(settings, now, folder, clip, frame, format);
         if (!monitor && !overlay) return bitmap;
         try
         {
             using var g = D.Graphics.FromImage(bitmap);
             Configure(g);
-            if (overlay) Overlay(g, bitmap.Width, bitmap.Height, sample, now);
-            else if (bitmap.Width > bitmap.Height)
-            {
-                Gauge(g, 82, 134, 59, sample.CpuTemp, Ice);
-                Gauge(g, 238, 134, 59, sample.GpuTemp, Apricot);
-                Load(g, 82, 192, 113, sample.CpuUsage, Ice);
-                Load(g, 238, 192, 113, sample.GpuUsage, Apricot);
-            }
-            else
-            {
-                Gauge(g, 66, 125, 51, sample.CpuTemp, Ice);
-                Gauge(g, 66, 250, 51, sample.GpuTemp, Apricot);
-                Load(g, 175, 118, 84, sample.CpuUsage, Ice);
-                Load(g, 175, 243, 84, sample.GpuUsage, Apricot);
-            }
+            Readings(g, bitmap.Width, bitmap.Height, format, sample, now, overlay, background);
             return bitmap;
         }
         catch { bitmap.Dispose(); throw; }
+    }
+
+    private static void Readings(D.Graphics g, int width, int height, PanelFormat format,
+        MonitorSample sample, DateTime now, bool overlay, Background? cache)
+    {
+        if (overlay) Overlay(g, width, height, sample, now, cache);
+        else if (format != PanelFormat.Classic)
+            AdaptedMonitor(g, format, width, now, sample, cache);
+        else if (width > height)
+        {
+            Gauge(g, 82, 134, 59, sample.CpuTemp, Ice, cache);
+            Gauge(g, 238, 134, 59, sample.GpuTemp, Apricot, cache);
+            Load(g, 82, 192, 113, sample.CpuUsage, Ice, cache);
+            Load(g, 238, 192, 113, sample.GpuUsage, Apricot, cache);
+        }
+        else
+        {
+            Gauge(g, 66, 125, 51, sample.CpuTemp, Ice, cache);
+            Gauge(g, 66, 250, 51, sample.GpuTemp, Apricot, cache);
+            Load(g, 175, 118, 84, sample.CpuUsage, Ice, cache);
+            Load(g, 175, 243, 84, sample.GpuUsage, Apricot, cache);
+        }
     }
 
     private static void Configure(D.Graphics g)
@@ -109,9 +179,50 @@ internal static class ScreenRenderer
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
     }
 
-    private static D.Bitmap DrawBase(ScreenSettings settings, DateTime now, string? folder, ScreenClip? clip, int frame)
+    // Draw wide telemetry at native resolution using a 2× logical grid. The
+    // two outer gauges stay independent of the time in the centre.
+    private static void AdaptedMonitor(D.Graphics g, PanelFormat format, int width, DateTime now, MonitorSample? values,
+        Background? cache = null)
     {
-        var (width, height) = TrccProtocol.Canvas(settings.Angle);
+        bool square = format == PanelFormat.Square;
+        bool landscape = !square && width == TrccPanel.WideWidth;
+        if (!square) g.ScaleTransform(2, 2);
+        if (values == null)
+        {
+            float x = landscape ? 320 : 120;
+            Label(g, now.ToString("HH:mm", CultureInfo.InvariantCulture), x, landscape ? 103 : square ? 29 : 47,
+                landscape ? 62 : square ? 35 : 54, Snow);
+            if (!square)
+            {
+                Label(g, now.ToString("MM 月 dd 日", CultureInfo.InvariantCulture), x, landscape ? 152 : 92, 18, Muted, true);
+                Track(g, x - 76, landscape ? 186 : 123, 152, now.Minute / 59f, Ice, 4);
+            }
+            else
+            {
+                using var rule = new D.Pen(Line);
+                g.DrawLine(rule, 16, 54, 224, 54);
+            }
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            int x = square ? 62 + 116 * i : landscape ? 107 + 426 * i : 120;
+            int y = square ? 126 : landscape ? 103 : 231 + 244 * i;
+            int r = square ? 47 : landscape ? 71 : 77;
+            D.Color color = i == 0 ? Ice : Apricot;
+            if (values is not { } sample) GaugeBase(g, x, y, r, i == 0 ? "CPU" : "GPU", color);
+            else
+            {
+                Gauge(g, x, y, r, i == 0 ? sample.CpuTemp : sample.GpuTemp, color, cache);
+                Load(g, x, y + r + (square ? 5 : 12), square ? 80 : 130,
+                    i == 0 ? sample.CpuUsage : sample.GpuUsage, color, cache);
+            }
+        }
+    }
+
+    private static D.Bitmap DrawBase(ScreenSettings settings, DateTime now, string? folder, ScreenClip? clip, int frame,
+        PanelFormat format)
+    {
+        var (width, height) = TrccPanel.Canvas(format, settings.Angle);
         var bitmap = new D.Bitmap(width, height, PixelFormat.Format32bppArgb);
         try
         {
@@ -140,6 +251,17 @@ internal static class ScreenRenderer
             using var fill = new LinearGradientBrush(new D.Rectangle(0, 0, width, height),
                 D.Color.FromArgb(17, 26, 40), D.Color.FromArgb(5, 10, 18), 74f);
             g.FillRectangle(fill, 0, 0, width, height);
+            if (format != PanelFormat.Classic && settings.Face == ScreenFace.Monitor)
+            {
+                AdaptedMonitor(g, format, width, now, null);
+                return bitmap;
+            }
+            if (format == PanelFormat.Wide)
+            {
+                g.ScaleTransform(2, 2);
+                width /= 2;
+                height /= 2;
+            }
             var time = now.ToString("HH:mm", CultureInfo.InvariantCulture);
             var date = now.ToString("MM 月 dd 日", CultureInfo.InvariantCulture);
             string day = "周" + "日一二三四五六"[(int)now.DayOfWeek];
@@ -184,78 +306,101 @@ internal static class ScreenRenderer
         g.DrawImage(photo, (width - w) / 2, (height - h) / 2, w, h);
     }
 
-    private static void Overlay(D.Graphics g, int width, int height, MonitorSample sample, DateTime now)
+    private static void Overlay(D.Graphics g, int width, int height, MonitorSample sample, DateTime now, Background? cache)
     {
-        using var shade = new D.SolidBrush(D.Color.FromArgb(194, 4, 9, 16));
-        g.FillRectangle(shade, 0, height - 32, width, 32);
-        int size = width == 320 ? 17 : 14;
+        if (width == TrccPanel.WideWidth || height == TrccPanel.WideWidth)
+        {
+            g.ScaleTransform(2, 2);
+            width /= 2;
+            height /= 2;
+        }
+        var shadow = D.Color.FromArgb(194, 4, 9, 16);
+        using var shade = cache == null ? new D.SolidBrush(shadow) : null;
+        g.FillRectangle(shade ?? cache!.Ink(shadow), 0, height - 32, width, 32);
+        int size = width > 320 ? 20 : width == 320 ? 17 : 14;
         static string Temp(int? value) => value != null ? $"{value}°" : "—";
-        Label(g, "CPU " + Temp(sample.CpuTemp), width * .17f, height - 17, size, Ice);
-        Label(g, "GPU " + Temp(sample.GpuTemp), width * .51f, height - 17, size, Apricot);
-        Label(g, now.ToString("HH:mm", CultureInfo.InvariantCulture), width * .85f, height - 17, size, Snow);
+        Label(g, "CPU " + Temp(sample.CpuTemp), width * .17f, height - 17, size, Ice, cache: cache);
+        Label(g, "GPU " + Temp(sample.GpuTemp), width * .51f, height - 17, size, Apricot, cache: cache);
+        Label(g, now.ToString("HH:mm", CultureInfo.InvariantCulture), width * .85f, height - 17, size, Snow, cache: cache);
     }
+
+    private static D.Pen Rounded(D.Color color, float width) =>
+        new(color, width) { StartCap = LineCap.Round, EndCap = LineCap.Round };
 
     private static void GaugeBase(D.Graphics g, int x, int y, int r, string name, D.Color color)
     {
-        using var pen = new D.Pen(Line, 8) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        using var pen = Rounded(Line, 8);
         g.DrawArc(pen, new D.Rectangle(x - r, y - r, r * 2, r * 2), 142, 256);
         Label(g, name, x, y - 23, 16, color);
     }
 
-    private static void Gauge(D.Graphics g, int x, int y, int r, int? temp, D.Color color)
+    private static void Gauge(D.Graphics g, int x, int y, int r, int? temp, D.Color color, Background? cache)
     {
         if (temp is > 0)
         {
             var bounds = new D.Rectangle(x - r, y - r, r * 2, r * 2);
-            using var pen = new D.Pen(color, 8) { StartCap = LineCap.Round, EndCap = LineCap.Round };
-            g.DrawArc(pen, bounds, 142f, 256f * Math.Min(temp.Value, 100) / 100f);
+            using var pen = cache == null ? Rounded(color, 8) : null;
+            g.DrawArc(pen ?? cache!.Stroke(color, 8), bounds, 142f, 256f * Math.Min(temp.Value, 100) / 100f);
         }
-        Label(g, temp is int t ? $"{t}°" : "—", x + 2, y + 8, temp >= 100 ? 32 : r > 55 ? 42 : 36, Snow);
+        Label(g, temp is int t ? $"{t}°" : "—", x + 2, y + 8, temp >= 100 ? 32 : r > 55 ? 42 : 36, Snow, cache: cache);
     }
 
-    private static void Load(D.Graphics g, int x, int y, int width, int? percent, D.Color color)
+    private static void Load(D.Graphics g, int x, int y, int width, int? percent, D.Color color, Background? cache)
     {
-        Label(g, percent is int p ? $"{p}%" : "—", x, y + 3, 25, Snow);
-        Track(g, x - width / 2f, y + 26, width, (percent ?? 0) / 100f, color, 6);
+        Label(g, percent is int p ? $"{p}%" : "—", x, y + 3, 25, Snow, cache: cache);
+        Track(g, x - width / 2f, y + 26, width, (percent ?? 0) / 100f, color, 6, cache);
     }
 
-    private static void Track(D.Graphics g, float x, float y, float width, float fraction, D.Color color, float thickness)
+    private static void Track(D.Graphics g, float x, float y, float width, float fraction, D.Color color, float thickness,
+        Background? cache = null)
     {
-        using var pen = new D.Pen(Line, thickness) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        using var local = cache == null ? Rounded(Line, thickness) : null;
+        var pen = local ?? cache!.Stroke(Line, thickness);
         g.DrawLine(pen, x, y, x + width, y);
         if (fraction <= 0) return;
         pen.Color = color;
         g.DrawLine(pen, x, y, x + width * Math.Clamp(fraction, 0, 1), y);
     }
 
-    private static void Label(D.Graphics g, string text, float x, float y, float size, D.Color color, bool chinese = false)
+    private static D.StringFormat Centered() => new()
     {
-        using var font = new D.Font(chinese ? "Microsoft YaHei UI" : "Segoe UI", size,
+        Alignment = D.StringAlignment.Center, LineAlignment = D.StringAlignment.Center,
+        FormatFlags = D.StringFormatFlags.NoWrap
+    };
+
+    private static void Label(D.Graphics g, string text, float x, float y, float size, D.Color color,
+        bool chinese = false, Background? cache = null)
+    {
+        using var font = cache != null && !chinese ? null : new D.Font(chinese ? "Microsoft YaHei UI" : "Segoe UI", size,
             chinese ? D.FontStyle.Regular : D.FontStyle.Bold, D.GraphicsUnit.Pixel);
-        using var brush = new D.SolidBrush(color);
-        using var format = new D.StringFormat
-        {
-            Alignment = D.StringAlignment.Center, LineAlignment = D.StringAlignment.Center,
-            FormatFlags = D.StringFormatFlags.NoWrap
-        };
-        g.DrawString(text, font, brush, x, y, format);
+        using var brush = cache == null ? new D.SolidBrush(color) : null;
+        using var format = cache == null ? Centered() : null;
+        g.DrawString(text, font ?? cache!.Font(size), brush ?? cache!.Ink(color), x, y, format ?? cache!.Center);
     }
 
     internal static void RenderPixels(ScreenSettings settings, MonitorSample sample, DateTime now, string folder,
-        ScreenClip? clip, int index, Background background, byte[] pixels)
+        ScreenClip? clip, int index, Background background, byte[] pixels, PanelFormat format = PanelFormat.Classic)
     {
-        if (pixels.Length != TrccProtocol.PixelBytes) throw new ArgumentException(nameof(pixels));
-        if (settings.Face != ScreenFace.Motion || clip == null)
+        if (pixels.Length != TrccPanel.PixelBytes(format)) throw new ArgumentException(nameof(pixels));
+        var (width, height) = TrccPanel.Canvas(format, settings.Angle);
+        bool readings = settings.Face == ScreenFace.Monitor || settings.Face == ScreenFace.Picture && settings.Overlay;
+        if (readings)
         {
-            using var art = Draw(settings, sample, now, folder, clip, index, background);
+            // Copy the base once, then paint directly into the worker's buffer.
+            // Avoid cloning a 32-bit native bitmap on every sensor update.
+            background.CopyTo(settings, now, folder, format, pixels);
+        }
+        else if (settings.Face != ScreenFace.Motion || clip == null)
+        {
+            using var art = Draw(settings, sample, now, folder, clip, index, background, format);
             Pixels(art, pixels);
             return;
         }
+        else if (settings.Overlay) background.ClearImage();
+        else background.Clear();
 
-        background.Clear();
-        var (width, height) = TrccProtocol.Canvas(settings.Angle);
-        using var stream = clip.OpenFrame(index);
-        using var frame = D.Image.FromStream(stream, false, false);
+        using var stream = readings ? null : clip!.OpenFrame(index);
+        using var frame = stream == null ? null : D.Image.FromStream(stream, false, false);
         if (!settings.Overlay && frame is D.Bitmap bitmap && bitmap.PixelFormat == PixelFormat.Format24bppRgb &&
             bitmap.Width == width && bitmap.Height == height)
         {
@@ -274,9 +419,13 @@ internal static class ScreenRenderer
                 pin.AddrOfPinnedObject());
             using var g = D.Graphics.FromImage(surface);
             Configure(g);
-            g.Clear(D.Color.Black);
-            PaintImage(g, frame, width, height, settings.FitImage);
-            if (settings.Overlay) Overlay(g, width, height, sample, now);
+            if (frame != null)
+            {
+                g.Clear(D.Color.Black);
+                PaintImage(g, frame, width, height, settings.FitImage);
+            }
+            if (readings || settings.Overlay)
+                Readings(g, width, height, format, sample, now, settings.Face != ScreenFace.Monitor, background);
         }
         finally { pin.Free(); }
     }

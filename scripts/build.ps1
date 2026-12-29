@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [switch] $Package,
+    [switch] $LocalTest,
     [switch] $Offline,
     [switch] $ThirdPartySources,
     [string] $ComponentCache,
@@ -16,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $IsWindows) { throw 'WPF builds and desktop checks require Windows.' }
 if ($Offline -and -not $Package) { throw '-Offline requires -Package.' }
+if ($LocalTest -and -not $Package) { throw '-LocalTest requires -Package.' }
 if ($ThirdPartySources -and -not $Offline) { throw '-ThirdPartySources requires -Offline.' }
 if ($ComponentCache -and -not $Offline) { throw '-ComponentCache requires -Offline.' }
 
@@ -115,6 +117,7 @@ try {
         if (-not $SignThumbprint) { Write-Warning 'Local unsigned build. No verified publisher. SmartScreen may warn.' }
         $env:DOTNET_PROCESSOR_COUNT = '1'
         $archive = @('-NoProfile', '-File', 'scripts/package.ps1', '-Staging', $staging)
+        if ($LocalTest) { $archive += '-LocalTest' }
         if ($Offline) {
             $archive += '-Offline'
             if ($ThirdPartySources) { $archive += '-ThirdPartySources' }
@@ -123,7 +126,7 @@ try {
         Invoke-LumaProcess 1 $pwshPath $archive
         if ($Offline) {
             # Verify only the shipped driver and the embedded native manifest.
-            $components = Join-Path $root 'dist/full/Components'
+            $components = Join-Path $root $(if ($LocalTest) { 'artifacts/local-test/full/Components' } else { 'dist/full/Components' })
             Invoke-LumaProcess 4 $sdk @($desktopTests, '--verify-components', $components, '--driver-only')
         }
     }

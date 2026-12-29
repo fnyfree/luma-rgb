@@ -64,6 +64,13 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
     {
         if (other.Fusion) throw new DeviceBusyException("扩展扫描前请先退出 RGB Fusion 或 GCC。", OutputProblem.Fusion);
         if (other.SteelSeries) throw new DeviceBusyException("扩展扫描前请先退出 SteelSeries GG 和 Engine。", OutputProblem.SteelSeries);
+        // The temporary engine scans USB and RAM even when the corresponding
+        // Luma route is disabled. Reuse the native conflict checks before
+        // preparing it and again after draining the previous transports.
+        foreach (var family in LightingPort.Independent)
+            if (OutputFactory.ExtensionConflict(family.Kind, other) is { } conflict) throw conflict;
+        if (other.OtherMemory)
+            throw new DeviceBusyException("扩展扫描前请先退出其他内存灯控软件。", OutputProblem.MemoryConflict);
         if (!other.MysticLight) return preserveMsi;
         if (preserveMsi == false)
             throw new DeviceBusyException("请先开启「由微星控制主板灯光」，或退出 Mystic Light。");
@@ -89,7 +96,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
     public Task InstallAsync(ComponentPackage package)
     {
         if (package != ComponentStore.Driver) throw new InvalidDataException("仅支持安装 PawnIO 驱动。");
-        if (_closing || Busy || Running || session.ChangingHeaders) return _operation;
+        if (_closing || session.DesktopPaused || Busy || Running || session.ChangingHeaders) return _operation;
         _pending = new CancellationTokenSource();
         Installing = true;
         return _operation = ShowSetupAsync(package, _pending);
@@ -134,7 +141,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
 
     private Task Request(bool start)
     {
-        if (_closing || Busy || session.ChangingHeaders || start == Running) return _operation;
+        if (_closing || start && session.DesktopPaused || Busy || session.ChangingHeaders || start == Running) return _operation;
         _pending = new CancellationTokenSource();
         return _operation = ChangeAsync(start, _pending);
     }
@@ -156,7 +163,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                 if (PawnBus.Elevated) throw new DeviceBusyException("仅可在普通权限下启动临时兼容引擎。");
                 session.Record(new(LogArea.Engine, LogState.Start));
                 int port = session.Settings.SdkPort;
-                bool? preserveMsi = session.Settings.PreserveMsiBoard;
+                bool? preserveMsi = session.Settings.ReserveMsiForSdk;
                 var output = session.Settings.Output;
                 if (output is not (OutputKind.Auto or OutputKind.OpenRgb))
                     throw new DeviceBusyException("先把输出方式切换为「自动连接」或「OpenRGB SDK」。");
@@ -176,7 +183,7 @@ internal sealed class HardwareEngine(Session session, OutputRouter router, Outpu
                         await Task.Run(() => AuraHid.Enumerate().Any(CanReserveAura), token)));
                 using var gate = await router.PauseAsync("正在移交灯光控制权…", token);
                 token.ThrowIfCancellationRequested();
-                if (session.Settings.SdkPort != port || session.Settings.PreserveMsiBoard != preserveMsi ||
+                if (session.Settings.SdkPort != port || session.Settings.ReserveMsiForSdk != preserveMsi ||
                     session.Settings.Output != output)
                     throw new DeviceBusyException("输出方式已改变，取消本次启动。");
                 Show("正在查找更多设备，可随时取消…");

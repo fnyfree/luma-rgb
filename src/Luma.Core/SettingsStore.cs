@@ -187,11 +187,43 @@ public sealed class SettingsStore
             Folder = winner.Folder;
             LegacyEngineRequested = winner.LegacyEngine;
             if (winner.Backup) _invalid.Add(winner.Folder);
-            // Announce a recovery only when a fallback really happened: a file that would
-            // have outranked the winner is damaged. A stale broken copy beside a healthy,
-            // newer main file must not raise the recovery notice at all.
-            return new(restored, winner.Backup ? "设置文件不可用，已从上一次备份恢复。" :
-                damaged.Any(time => time > winner.Written) ? "已从另一配置目录恢复设置。原文件仍保留。" : null);
+            // A damaged file may carry a later revocation. An unreadable timestamp
+            // or a tie on a coarse filesystem cannot establish that it is older.
+            // A demonstrably stale broken copy does not invalidate a healthy main.
+            var recovery = winner.Backup ? "设置文件不可用，已从上一次备份恢复。" :
+                damaged.Any(time => time == DateTime.MinValue || time >= winner.Written)
+                    ? "已从另一配置目录恢复设置。原文件仍保留。" : null;
+            if (recovery != null)
+            {
+                // Retain wiring, scenes and the effective MSI reservation. A stale
+                // opt-in must not change which new interfaces are opened at login.
+                if (restored.DirectUsb != UsbLighting.None)
+                {
+                    // On the legacy manual route, clearing SteelExtra alone would
+                    // implicitly select a different family of receivers.
+                    bool extraOnly = restored.Output == OutputKind.SteelSeries && !restored.DirectSteelSeries &&
+                        (restored.DirectUsb & UsbLighting.SteelExtra) != 0;
+                    restored = restored with
+                    {
+                        Output = extraOnly ? OutputKind.Preview : restored.Output,
+                        DirectUsb = UsbLighting.None,
+                        PreserveMsiBoard = restored.ReserveMsiForSdk
+                    };
+                    recovery += extraOnly ? "已切换到仅预览。请在「自动连接」中重新确认赛睿鼠标和 USB 直连。" :
+                        "请重新确认 USB 直连。";
+                }
+                if (restored.Screen.DirectCpu)
+                {
+                    restored = restored with { Screen = restored.Screen with { DirectCpu = false } };
+                    recovery += "请重新确认 CPU 测温直读。";
+                }
+                if (restored.WledAddress != null)
+                {
+                    restored = restored with { WledAddress = null };
+                    recovery += "请重新确认 WLED 地址。";
+                }
+            }
+            return new(restored, recovery);
         }
         return new(HasData ? new Preferences { Output = OutputKind.Preview } : new Preferences(),
             HasData ? "未能读取设置，已安全切换到仅预览。原文件会保留。" : null);

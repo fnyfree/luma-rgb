@@ -8,5 +8,6 @@
     <None Include="../../examples/*" Link="examples/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../docs/scene.schema.json" Link="scene.schema.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../docs/BOARDS.md" Link="BOARDS.md" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../docs/INTEGRATIONS.md" Link="INTEGRATIONS.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

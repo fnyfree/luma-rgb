@@ -24,7 +24,7 @@ internal sealed class LibraryPage : UserControl, IPage
         var paste = Button("粘贴", "Paste", () => SceneActions.Paste(window));
         paste.ToolTip = "粘贴色值、JSON 或 SignalRGB 分享链接  (Ctrl+V)";
         var import = Button("导入参数", "Import", () => SceneActions.Import(window), "Primary");
-        import.ToolTip = "支持 JSON、HEX、TXT，可直接拖入文件  (Ctrl+I)";
+        import.ToolTip = "支持 Luma、OpenRGB 和 WLED 的 JSON，也可拖入 ORP、HEX 或 TXT 文件  (Ctrl+I)";
         stack.Children.Add(Header("场景库", _export, paste, import));
         _summary = Text("", "Hint", new(0, -5, 0, 12));
         stack.Children.Add(_summary);

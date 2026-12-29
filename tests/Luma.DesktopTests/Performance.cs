@@ -4,6 +4,7 @@ using System.Windows.Threading;
 using Luma.Core;
 using Luma.Core.Hardware;
 using Luma.Windows.Controls;
+using Luma.Windows.Hardware;
 using Luma.Windows.Services;
 
 namespace Luma.DesktopTests;
@@ -36,6 +37,36 @@ internal sealed class Performance : IOutputFactory, ILightOutput
     }
 
     public void Dispose() { }
+
+    // Explicit, metadata-only comparison. No RGB transport, device name or path output.
+    internal static void ComparePolling()
+    {
+        var port = AuraHid.Enumerate().FirstOrDefault(d => d.Compatible);
+        if (port == null) throw new IOException("No compatible Aura motherboard interface.");
+        bool All() => AuraHid.Enumerate().Any(d => d.Compatible && d.Path == port.Path);
+        bool One() => port.StillPresent(AuraHid.Shape);
+        void Measure(string label, Func<bool> probe)
+        {
+            const int count = 32;
+            var elapsed = new long[count];
+            if (!probe()) throw new IOException("Interface unavailable.");
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < count; ++i)
+            {
+                long start = Stopwatch.GetTimestamp();
+                if (!probe()) throw new IOException("Device changed during measurement.");
+                elapsed[i] = Stopwatch.GetTimestamp() - start;
+            }
+            long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            Array.Sort(elapsed);
+            Console.WriteLine($"{label} ({count} checks): median {elapsed[15] * 1e6 / Stopwatch.Frequency:F1} us, " +
+                $"p95 {elapsed[30] * 1e6 / Stopwatch.Frequency:F1} us, {bytes / count} B/check");
+        }
+        Measure("Full scan", All);
+        Measure("Connected interface", One);
+        Measure("Connected interface", One);
+        Measure("Full scan", All);
+    }
 
     internal static void TrayAnimation(Action<bool, string> check)
     {
@@ -158,6 +189,8 @@ internal sealed class Performance : IOutputFactory, ILightOutput
         Console.WriteLine($"Recolored {frames} retained frames, {watch.Elapsed.TotalMilliseconds / frames:F3} ms/frame, " +
             $"{bytes / 1024d / frames:F1} KiB/frame on the UI thread.");
         GC.KeepAlive(visual);
+        MeasureBreath(847, 205);
+        MeasureBreath(1694, 410);
 
         // Exercise the wire encoder separately from rendering, decoding and USB.
         var pixels = new byte[TrccProtocol.PixelBytes];
@@ -171,6 +204,69 @@ internal sealed class Performance : IOutputFactory, ILightOutput
         bytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
         Console.WriteLine($"Packed {frames} RGB565 frames, {watch.Elapsed.TotalMilliseconds / frames:F3} ms/frame, " +
             $"{bytes} managed bytes total, no USB.");
+        // Separate the first batch (which may still be tiering) from sustained
+        // playback. Repeat each rotation, then the same interleaved workload.
+        for (int i = 0; i < 1920; i++) TrccProtocol.Encode(pixels, packet, i % 4 * 90, i % 100 + 1);
+        const int batch = 640;
+        var times = new double[9];
+        foreach (int angle in new[] { 0, 90, 180, 270, -1 })
+        {
+            allocated = GC.GetAllocatedBytesForCurrentThread();
+            for (int run = 0; run < times.Length; run++)
+            {
+                watch.Restart();
+                for (int i = 0; i < batch; i++)
+                    TrccProtocol.Encode(pixels, packet, angle < 0 ? i % 4 * 90 : angle, i % 100 + 1);
+                watch.Stop();
+                times[run] = watch.Elapsed.TotalMicroseconds / batch;
+            }
+            bytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
+            Array.Sort(times);
+            string rotation = angle < 0 ? "mixed" : $"{angle} deg";
+            Console.WriteLine($"RGB565 {rotation} (AVX2={System.Runtime.Intrinsics.X86.Avx2.IsSupported}): " +
+                $"median {times[4]:F2} us/frame over 9 x {batch}, {bytes} managed bytes total, no USB.");
+        }
+    }
+
+    private static void MeasureBreath(int width, int height)
+    {
+        var preview = new RigPreview();
+        preview.Measure(new System.Windows.Size(width, height));
+        preview.Arrange(new System.Windows.Rect(0, 0, width, height));
+        var scene = Scene.Default with { Effect = Effect.Breathe, Color = new Rgb(137, 255, 202) };
+        var state = new LightingState(scene, 40, Reason.Manual, null);
+        var colors = Enumerable.Range(0, 160).Select(i =>
+            scene.Color.Scale((9 + Math.Abs(i - 80)) / 255d)).ToArray();
+        foreach (var color in colors) preview.Display(color, state, false);
+        if (!preview.UsingLayers) throw new Exception("Breathing artwork did not warm up.");
+        var times = new double[9];
+        long startBytes = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < times.Length; i++)
+        {
+            long start = Stopwatch.GetTimestamp();
+            foreach (var color in colors) preview.Display(color, state, false);
+            times[i] = Stopwatch.GetElapsedTime(start).TotalMicroseconds / colors.Length;
+        }
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - startBytes;
+        Array.Sort(times);
+        Console.WriteLine($"Breathing {width}x{height}: median {times[4]:F2} us/frame over 9 x {colors.Length}, " +
+            $"{bytes / (double)(times.Length * colors.Length):F1} B/frame, UI thread only.");
+        // Compare full output between implementations on the same machine,
+        // including the rounded corners and the last partial strip.
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        byte[] frame = new byte[width * height * 4];
+        var target = new System.Windows.Media.Imaging.RenderTargetBitmap(width, height, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+        var visual = new System.Windows.Media.DrawingVisual();
+        foreach (var color in colors.Take(81))
+        {
+            preview.Display(color, state, false);
+            using (var dc = visual.RenderOpen()) preview.Paint(dc, width, height);
+            target.Clear();
+            target.Render(visual);
+            target.CopyPixels(frame, width * 4, 0);
+            hash.AppendData(frame);
+        }
+        Console.WriteLine($"Breathing {width}x{height} pixels (81 frames): {Convert.ToHexString(hash.GetHashAndReset())}");
     }
 
     // Explicit opt-in only. Exercise the actual Explorer notification area with a bounded

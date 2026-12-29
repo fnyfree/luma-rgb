@@ -16,7 +16,7 @@ internal sealed class BreathProfile : IOutputFactory, ILightOutput
 
     // Short, low-load measurements can span very few processor-time ticks.
     // Compare cycles on one machine and include the loopback server's work.
-    private static ulong Cycles(Process process) => QueryProcessCycleTime(process.Handle, out ulong value)
+    internal static ulong Cycles(Process process) => QueryProcessCycleTime(process.Handle, out ulong value)
         ? value : throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
 
     private readonly List<(long At, byte Value)> _frames = new(1024);
