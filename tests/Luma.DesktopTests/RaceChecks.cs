@@ -99,6 +99,9 @@ internal static class RaceChecks
         await Exercise("Manual SDK conflict", () => RoutingChecks.ManualHandoff(check));
         await Exercise("Mixed boards", () => { RoutingChecks.MixedBoards(check); return Task.CompletedTask; });
         await Exercise("Chroma hotplug", () => RoutingChecks.ChromaHotplug(check));
+        await Exercise("HID inventory", () => { RoutingChecks.HidInventory(check); return Task.CompletedTask; });
+        foreach (bool survivor in new[] { false, true })
+            await Exercise($"Chroma planner scan (survivor={survivor})", () => RoutingChecks.ChromaInventoryFailure(check, survivor));
         await Exercise("Chroma same-path replug", () => RoutingChecks.ChromaReplug(check));
         await Exercise("Static Chroma replug", () => RoutingChecks.StaticReplug(check, new(10, 13, 15)));
         await Exercise("Black Chroma replug", () => RoutingChecks.StaticReplug(check, Luma.Core.Rgb.Black));

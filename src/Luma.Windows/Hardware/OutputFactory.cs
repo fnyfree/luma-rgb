@@ -20,11 +20,9 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
     private bool _ramPlan;
     private volatile UsbOwner _usbOwners;
     private volatile SteelOutput? _receiver;
-    private bool _steelMouse;
     private bool _fusionBoard;
     private bool _addressable;
-    private UsbOwner _extensions;
-    private readonly LightingPort.ChromaScan _chroma = new();
+    private readonly LightingPort.HidInventory _hid = new();
     private (bool Fusion, bool Addressable, bool Steel, UsbLighting Extra, bool ReserveMsi)? _lastScan;
 
     internal sealed record EnvironmentState(bool Signal, bool OpenRgb, bool Lighting, bool IGame, bool IdleGroup)
@@ -70,7 +68,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         !refresh && available && (kind == OutputKind.OpenRgb ||
             kind == OutputKind.Auto && !splitMemory && reserved == 0);
 
-    public void ResetRetries() => _chroma.ResetRetries();
+    public void ResetRetries() => _hid.Chroma.ResetRetries();
 
     public OutputPlan Plan(Preferences settings, bool refresh)
     {
@@ -100,31 +98,23 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
             _nextInventory = Environment.TickCount64 + 60_000;
             _lastScan = null;
         }
-        if (_lastScan != settings.UsbScan)
+        bool full = _lastScan != settings.UsbScan;
+        bool hidChanged = _hid.Refresh(settings, _inventory.Board, full, AuraHid.PresentPaths);
+        if (full)
         {
             _fusionBoard = settings.DirectFusion && GigabyteHeaders.Product(_inventory.Board) != 0;
-            _steelMouse = false;
-            _extensions = UsbOwner.None;
-            var requested = LightingPort.Requested(settings, _inventory.Board);
-            if (settings.DirectSteelSeries || requested != UsbOwner.None)
-            {
-                try
-                {
-                    var paths = AuraHid.PresentPaths();
-                    _steelMouse = settings.DirectSteelSeries && paths.Any(SteelOutput.Candidate);
-                    if (requested != UsbOwner.None) _extensions = LightingPort.Present(paths, requested, _chroma);
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
-            }
             _addressable = false;
             if (settings.DirectAddressable && !_inventory.Aura && !_fusionBoard)
             {
                 try { _addressable = AuraHid.Enumerate(addressable: true).Any(d => d.Compatible || d.Error is 5 or 32); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
             }
+        }
+        if (full || hidChanged)
+        {
             var reserved = (_inventory.Aura ? UsbOwner.Aura : UsbOwner.None) |
-                (_fusionBoard ? UsbOwner.Fusion : UsbOwner.None) | (_steelMouse ? UsbOwner.Steel : UsbOwner.None) |
-                (_addressable ? UsbOwner.Addressable : UsbOwner.None) | _extensions;
+                (_fusionBoard ? UsbOwner.Fusion : UsbOwner.None) | (_hid.Steel ? UsbOwner.Steel : UsbOwner.None) |
+                (_addressable ? UsbOwner.Addressable : UsbOwner.None) | _hid.Extensions;
             _windowsLights = LampOutput.HasDevices(reserved);
             _lastScan = settings.UsbScan;
         }
@@ -132,9 +122,9 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         return Automatic(state, _inventory.Aura, _inventory.Adapters.Any(a => a.IsColorful), _windowsLights,
             vendorLeds, _ramPlan, keepBoard,
             DirectMemoryEligible(allowDirectMemory, PawnBus.Elevated, _inventory.Memory, settings.DirectMemory) &&
-            (settings.DirectMemory == true || HasNativeDriver(refresh)), _fusionBoard, _steelMouse, _addressable,
-            _extensions, settings.PreserveMsiBoard == true, allowLan && settings.WledAddress != null)
-            with { ChromaRevision = _chroma.Revision };
+            (settings.DirectMemory == true || HasNativeDriver(refresh)), _fusionBoard, _hid.Steel, _addressable,
+            _hid.Extensions, settings.PreserveMsiBoard == true, allowLan && settings.WledAddress != null)
+            with { ChromaRevision = _hid.Chroma.Revision };
     }
 
     private long _nextDriver;
@@ -264,7 +254,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
 
     public string? Conflict(OutputKind kind) => FindConflict(kind)?.Message;
     public bool WaitForInventory(OutputKind kind, OutputStage stage, Exception error) =>
-        _chroma.WaitForInventory(kind, stage, error);
+        _hid.Chroma.WaitForInventory(kind, stage, error);
 
     public void CheckConflict(OutputKind kind)
     {
@@ -543,7 +533,7 @@ internal sealed class OutputFactory(bool allowDirectMemory = true, bool allowLan
         OutputKind.Corsair when (settings.DirectUsb & UsbLighting.Corsair) != 0 =>
             await CorsairOutput.ConnectAsync(settings.CorsairLeds, cancellation).ConfigureAwait(false),
         OutputKind.Chroma when (settings.DirectUsb & UsbLighting.Chroma) != 0 =>
-            await ChromaOutput.ConnectAsync(cancellation, _chroma).ConfigureAwait(false),
+            await ChromaOutput.ConnectAsync(cancellation, _hid.Chroma).ConfigureAwait(false),
         OutputKind.Logitech when (settings.DirectUsb & UsbLighting.Logitech) != 0 =>
             await LogitechOutput.ConnectAsync(cancellation).ConfigureAwait(false),
         OutputKind.UniHub when (settings.DirectUsb & UsbLighting.UniHub) != 0 =>

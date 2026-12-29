@@ -49,6 +49,45 @@ internal static class LightingPort
         return allowed;
     }
 
+    // The router owns this snapshot. Only Chroma's retry state is shared with its writer.
+    internal sealed class HidInventory
+    {
+        internal ChromaScan Chroma { get; } = new();
+        internal bool Steel { get; private set; }
+        internal UsbOwner Extensions { get; private set; }
+        private bool _retry;
+
+        // Return whether LampArray exclusions changed. A Chroma-only path change
+        // travels separately via Chroma.Revision, even if the owner set is unchanged.
+        internal bool Refresh(Preferences settings, string board, bool full, Func<string[]> readPaths)
+        {
+            if (!full && !_retry) return false;
+            _retry = false;
+            var before = (Steel, Extensions);
+            var requested = Requested(settings, board);
+            // A failed list read is not evidence of removal. Keep only previously
+            // detected devices that are still authorized by the current settings.
+            Steel &= settings.DirectSteelSeries;
+            Extensions &= requested;
+            if ((requested & UsbOwner.Chroma) == 0) Chroma.Update(null);
+            if (settings.DirectSteelSeries || requested != UsbOwner.None)
+            {
+                try
+                {
+                    var paths = readPaths();
+                    Steel = settings.DirectSteelSeries && paths.Any(SteelOutput.Candidate);
+                    if (requested != UsbOwner.None) Extensions = Present(paths, requested, Chroma);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    // Retry once on the next routing check, then wait for normal discovery.
+                    _retry = full;
+                }
+            }
+            return before != (Steel, Extensions);
+        }
+    }
+
     // Keep HID instance paths local to discovery. The router only needs to know
     // whether the set of eligible collections changed since the last scan.
     internal sealed class ChromaScan

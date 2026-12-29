@@ -31,29 +31,34 @@ internal static class RoutingChecks
         internal int PadAttempts, FailAttempts;
         internal int Checked;
         internal UsbOwner Filter { get { lock (_sync) return _filter; } }
-        private readonly LightingPort.ChromaScan _scan = new();
+        private readonly LightingPort.HidInventory _hid = new();
+        internal volatile bool FailInventory;
         internal bool Overlap;
         private UsbOwner _filter;
 
         public string? Conflict(OutputKind kind) => null;
         public bool WaitForInventory(OutputKind kind, OutputStage stage, Exception error) =>
-            _scan.WaitForInventory(kind, stage, error);
-        public void ResetRetries() => _scan.ResetRetries();
+            _hid.Chroma.WaitForInventory(kind, stage, error);
+        public void ResetRetries() => _hid.Chroma.ResetRetries();
 
         public OutputPlan Plan(Preferences s, bool refresh)
         {
             Interlocked.Increment(ref Plans);
             if (refresh) Interlocked.Increment(ref Forced);
-            var ext = LightingPort.Requested(s, "MPG B850 EDGE TI WIFI (MS-7E62)");
+            const string board = "MPG B850 EDGE TI WIFI (MS-7E62)";
             var state = new OutputFactory.EnvironmentState(false, SdkRunning, AsusService, false, AsusIdle)
             {
                 OtherUsb = ReserveChroma ? UsbOwner.Chroma : UsbOwner.None
             };
             if (s.Output != Auto) return OutputFactory.Manual(state, s.Output, s.PreserveMsiBoard == true);
-            if (ChromaPaths is { } paths) ext = LightingPort.Present(paths, ext, _scan);
+            var paths = ChromaPaths;
+            if (paths != null)
+                _hid.Refresh(s, board, true, () => FailInventory
+                    ? throw new System.IO.IOException("HID list changed during enumeration") : paths);
             return OutputFactory.Automatic(state, !s.MysticEnabled, true, true, memory: s.DirectMemory != false,
-                steel: s.DirectSteelSeries, extensions: ext, wled: s.WledAddress != null)
-                with { ChromaRevision = _scan.Revision };
+                steel: paths != null ? _hid.Steel : s.DirectSteelSeries,
+                extensions: paths != null ? _hid.Extensions : LightingPort.Requested(s, board), wled: s.WledAddress != null)
+                with { ChromaRevision = _hid.Chroma.Revision };
         }
 
         public void Activate(OutputPlan plan)
@@ -87,7 +92,7 @@ internal static class RoutingChecks
                         if (InitialPadFailure == PadFault.ScanFailed) throw new System.IO.IOException("Mock scan");
                         if (InitialPadFailure == PadFault.PathGap) paths = [];
                     }
-                    chroma = ChromaChecks.Connect(paths, Open, _scan);
+                    chroma = ChromaChecks.Connect(paths, Open, _hid.Chroma);
                 }
                 return Task.FromResult<ILightOutput>(new Port(this, kind, chroma));
             }
@@ -410,6 +415,116 @@ internal static class RoutingChecks
         check(rig.Opens(Chroma) == allowed + 1 && !rig.Overlap && rig.Pad is { Closed: false } pad &&
             pad.Requests[^1].AsSpan(15, 3).IndexOfAnyExcept((byte)0) == -1,
             $"{fault} resets on {(pair ? "topology change" : "manual refresh")} and restores only the latest intent");
+    }
+
+    internal static void HidInventory(Action<bool, string> check)
+    {
+        const string pad = @"\\?\HID#VID_1532&PID_0C04&MI_00#pad";
+        string[] paths = [pad, @"\\?\HID#VID_1038&PID_1838&MI_03#original", @"\\?\HID#VID_1038&PID_1830&MI_03#extra"];
+        var hid = new LightingPort.HidInventory();
+        var settings = new Preferences { DirectSteelSeries = true, DirectUsb = UsbLighting.Chroma | UsbLighting.SteelExtra };
+        int reads = 0;
+        Exception? error = new UnauthorizedAccessException();
+        string[] Read()
+        {
+            reads++;
+            if (error != null) throw error;
+            return paths;
+        }
+        bool Scan(bool full = false) => hid.Refresh(settings, "", full, Read);
+
+        check(!Scan(true) && !hid.Steel && hid.Extensions == UsbOwner.None && hid.Chroma.Revision == 0,
+            "a failed first HID list cannot grant ownership");
+        error = null;
+        check(Scan() && hid.Steel && hid.Extensions == (UsbOwner.Chroma | UsbOwner.SteelExtra) &&
+            !Scan() && reads == 2, "HID retry discovers devices on the next plan and stops after success");
+
+        hid.Chroma.RetryOnScan();
+        long revision = hid.Chroma.Revision;
+        error = new System.Security.SecurityException();
+        settings = settings with { DirectSteelSeries = false, DirectUsb = UsbLighting.Chroma | UsbLighting.Logitech };
+        check(Scan(true) && !hid.Steel && hid.Extensions == UsbOwner.Chroma && hid.Chroma.Revision == revision,
+            "failed HID inventory drops revoked receivers and cannot grant newly requested ones");
+        error = null;
+        check(!Scan() && hid.Chroma.Revision == revision + 1 && !Scan() && reads == 4,
+            "HID recovery consumes one pending Chroma retry without changing Windows exclusions");
+
+        error = new System.IO.IOException();
+        check(!Scan(true) && !Scan() && !Scan() && reads == 6 && hid.Extensions == UsbOwner.Chroma &&
+            hid.Chroma.Revision == revision + 1, "a persistent HID list error gets one early retry per full scan");
+        error = null;
+        paths = [];
+        check(Scan(true) && hid.Extensions == UsbOwner.None && hid.Chroma.PathCount == 0 &&
+            hid.Chroma.Revision == revision + 2, "a successful empty HID list releases the previous device");
+        paths = [pad];
+        check(Scan(true) && hid.Extensions == UsbOwner.Chroma, "HID recovery restores a reattached device");
+        settings = settings with { DirectUsb = UsbLighting.Logitech };
+        error = new System.IO.IOException();
+        check(Scan(true) && hid.Extensions == UsbOwner.None && hid.Chroma.PathCount == 0,
+            "disabling Chroma during an inventory failure forgets its paths immediately");
+        settings = settings with { DirectUsb = UsbLighting.None };
+        check(!Scan(true) && !Scan() && reads == 9, "no HID list reads or pending retries after opting out");
+    }
+
+    internal static async Task ChromaInventoryFailure(Action<bool, string> check, bool survivor)
+    {
+        var rig = Pair();
+        rig.FailEveryModel = !survivor;
+        rig.InitialPadFailure = PadFault.Busy;
+        rig.FailAttempts = int.MaxValue;
+        var clock = new Clock();
+        var prefs = new Preferences { DirectUsb = UsbLighting.Chroma };
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var report = DeviceReport.Searching;
+        await using var router = new OutputRouter(rig, next => Volatile.Write(ref report, next), clock);
+        bool retained = true;
+        // Exhaust the budget. Lose the list (not the devices) twice, then return identical paths.
+        for (int step = 0; step < 8; step++)
+        {
+            rig.FailInventory = step is 4 or 6;
+            Volatile.Write(ref clock.Tick, step * 60);
+            var color = new Rgb(17, 23, (byte)(step + 1));
+            router.Send(prefs, color);
+            while (!rig.ColorIs(Colorful, color) || !rig.ColorIs(OutputKind.Windows, color))
+                await Task.Delay(5, limit.Token);
+            if (rig.FailInventory)
+            {
+                if (survivor)
+                {
+                    while (rig.Has(Chroma) && !rig.ColorIs(Chroma, color)) await Task.Delay(5, limit.Token);
+                    check(rig.ColorIs(Chroma, color), $"failed HID inventory {step} keeps the working keyboard current");
+                }
+                retained &= rig.Filter.HasFlag(UsbOwner.Chroma) && rig.Has(Chroma) == survivor;
+                continue;
+            }
+            while (survivor ? !rig.All(color, 5) :
+                rig.Opens(Chroma) < Math.Min(step + 1, 4) || rig.Has(Chroma) ||
+                !Volatile.Read(ref report).Sources.Any(s => s.Kind == Chroma && s.State == ConnectionState.Unavailable))
+                await Task.Delay(5, limit.Token);
+            if (step >= 4)
+                check(rig.Opens(Chroma) == 4 && rig.PadAttempts == 4 && retained &&
+                    rig.Opens(OutputKind.Windows) == 1 && rig.Opens(Aura) == 1 && !rig.Overlap,
+                    $"HID recovery {step} preserves the retry limit and Windows exclusion (survivor={survivor}, opens={rig.Opens(Chroma)})");
+        }
+        rig.FailAttempts = 4;
+        if (survivor) rig.ChromaPaths = [rig.ChromaPaths![0], rig.ChromaPaths[1] + "-new"];
+        Volatile.Write(ref clock.Tick, 480);
+        router.Send(prefs, Rgb.Black, refresh: !survivor);
+        while (!rig.All(Rgb.Black, 5)) await Task.Delay(5, limit.Token);
+        check(rig.Opens(Chroma) == 5 && rig.Pad is { Closed: false } pad &&
+            pad.Requests[^1].AsSpan(15, 3).IndexOfAnyExcept((byte)0) < 0 && !rig.Overlap,
+            $"HID recovery allows a new handshake after {(survivor ? "replacement" : "manual reconnect")}");
+
+        // A cached match must still yield to the live vendor conflict check.
+        int writes = rig.ChromaWrites;
+        rig.FailInventory = rig.ReserveChroma = true;
+        Volatile.Write(ref clock.Tick, 540);
+        var next = new Rgb(13, 57, 90);
+        router.Send(prefs, next);
+        while (!rig.All(next, 4)) await Task.Delay(5, limit.Token);
+        check(rig.ChromaWrites == writes && !rig.Has(Chroma) && rig.Filter.HasFlag(UsbOwner.Chroma) &&
+            Volatile.Read(ref report).Sources.Any(s => s.Kind == Chroma && s.State == ConnectionState.Paused),
+            "failed HID inventory still yields to vendor control without letting Windows take over");
     }
 
     internal static async Task ChromaHotplug(Action<bool, string> check)
