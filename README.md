@@ -37,6 +37,8 @@ Get-FileHash .\Luma-RGB-win-x64-full.zip -Algorithm SHA256
 
 本版 `Luma.exe` 未签名，Windows 可能提示「未知发布者」。校验值只能核对文件内容。请保留系统保护，无法确认来源时先取消运行。[安全提示](docs/快速开始.md#windows-安全提示) · [第三方说明](NOTICE.md)
 
+签名范围与审批人见 [Code signing policy](docs/CODE_SIGNING_POLICY.md)。本地数据、可选联网功能和清除方法见 [Privacy policy](docs/PRIVACY.md)。
+
 ## 第一次使用
 
 1. **完整解压**到固定目录，保留随包提供的 DLL 和 `Components` 文件夹。双击 `Luma.exe`，查看左下角的连接状态。只想看界面时可以运行 `Luma.exe --preview`，本次不连接设备、不保存设置。
